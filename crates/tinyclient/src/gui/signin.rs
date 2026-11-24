@@ -446,9 +446,14 @@ impl Sheet {
         let password = cx.new(|cx| TextInput::new("", cx));
         let url = cx.new(|cx| TextInput::new("tiny.example.com", cx));
         let invite = cx.new(|cx| TextInput::new("Paste the code", cx));
-        let login = cx.new(|cx| TextInput::new("Username or email", cx));
-        let mm_password = cx.new(|cx| TextInput::secret("Password", cx));
-        let mm_code = cx.new(|cx| TextInput::new("6-digit code", cx));
+        // The field's card draws the focus ring, so the input does not draw a second one inside.
+        let ringed = |mut input: TextInput| {
+            input.set_focus_ring(false);
+            input
+        };
+        let login = cx.new(|cx| ringed(TextInput::new("Username or email", cx)));
+        let mm_password = cx.new(|cx| ringed(TextInput::secret("Password", cx)));
+        let mm_code = cx.new(|cx| ringed(TextInput::new("6-digit code", cx)));
         for input in [&country, &number] {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::Submit => this.send_phone(cx),
