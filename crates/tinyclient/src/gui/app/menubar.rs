@@ -215,10 +215,30 @@ pub fn set_main_window(handle: gpui::AnyWindowHandle) {
     }
 }
 
+/// The window that has the keyboard. AppKit's main window can be another one, or none yet
+/// right after a window closes.
+fn front_window(cx: &mut App) -> Option<gpui::AnyWindowHandle> {
+    let keyed = cx
+        .windows()
+        .into_iter()
+        .find(|handle| handle.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false));
+    keyed.or_else(|| cx.active_window())
+}
+
+/// ⌘W. The window the action was sent to is held until the handler returns, so updating it
+/// here fails and nothing closes: the close waits for the end of the dispatch.
+fn close_front_window(cx: &mut App) {
+    cx.defer(|cx| {
+        if !close_secondary(cx) {
+            close_window(cx);
+        }
+    });
+}
+
 /// ⌘W with another window in front closes that window and nothing else. False when the main
 /// window (or no window) is in front, and the app's own close rules apply.
 fn close_secondary(cx: &mut App) -> bool {
-    let Some(active) = cx.active_window() else {
+    let Some(active) = front_window(cx) else {
         return false;
     };
     let main = MAIN_WINDOW.lock().ok().and_then(|main| *main);
@@ -280,11 +300,7 @@ pub fn app_actions(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &CloseWindow, cx| {
-        if !close_secondary(cx) {
-            close_window(cx);
-        }
-    });
+    cx.on_action(|_: &CloseWindow, cx| close_front_window(cx));
     cx.on_action(|_: &ShowWindow, cx| cx.activate(true));
     cx.on_action(|_: &Settings, cx| settings::open(settings::Section::last(), cx));
     cx.on_action(|_: &About, cx| settings::open(settings::Section::About, cx));
