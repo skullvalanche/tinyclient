@@ -916,7 +916,7 @@ impl TextInput {
             Pasted::Image(image) => cx.emit(InputPaste::Image(image)),
             Pasted::Text => {
                 if let Some(text) = item.text() {
-                    if self.markup == super::composer::format::Markup::Discord && !self.secret {
+                    if self.markup.links() && !self.secret {
                         if let Some((next, range)) = super::composer::format::mask_link(self.editor.text(), self.editor.selection(), &text) {
                             let end = self.editor.text().len();
                             self.editor.replace(0..end, &next);
