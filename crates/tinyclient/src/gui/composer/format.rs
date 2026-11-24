@@ -45,6 +45,11 @@ impl Markup {
         }
     }
 
+    /// Whether a URL pasted over a selection becomes a link on this network.
+    pub(in crate::gui) fn links(self) -> bool {
+        matches!(self, Markup::Discord | Markup::Slack)
+    }
+
     pub(in crate::gui) fn on(self) -> bool {
         self != Markup::Off
     }
@@ -949,15 +954,17 @@ fn flatten(hits: &[Hit], len: usize) -> Vec<Look> {
 
 /// Takes the markers out of `text` and returns the styles they asked for, with `spans`
 /// (mentions, emoji) moved to the shorter text. A masked `[label](url)` keeps its brackets:
-/// there is no link span to carry the address.
+/// there is no link span to carry the address, unless `links` says the network has one.
 fn fold_with(
     text: String,
     spans: Vec<protocol::Span>,
     inline: Inline,
+    links: bool,
 ) -> (String, Vec<protocol::Span>) {
     let (hits, pairs) = analyze(&text, inline);
     let masked: Vec<&Range<usize>> = hits
         .iter()
+        .filter(|_| !links)
         .filter(|hit| matches!(hit.style, Style::Link) && text[hit.range.end..].starts_with("]("))
         .map(|hit| &hit.range)
         .collect();
@@ -1024,6 +1031,12 @@ fn fold_with(
                 }
                 None => protocol::Style::Code,
             },
+            Style::Link if links && text[hit.range.end..].starts_with("](") => {
+                let target = &text[hit.range.end + 2..];
+                let raw = target.split(')').next().unwrap_or_default();
+                let url = raw.trim_matches(|ch| ch == '<' || ch == '>');
+                protocol::Style::Link { url: url.split_whitespace().next().unwrap_or_default().to_owned() }
+            }
             _ => continue,
         };
         let (start, end) = (map(hit.range.start), map(hit.range.end));
@@ -1041,7 +1054,7 @@ pub(in crate::gui) fn fold(
     text: String,
     spans: Vec<protocol::Span>,
 ) -> (String, Vec<protocol::Span>) {
-    fold_with(text, spans, scan_inline)
+    fold_with(text, spans, scan_inline, false)
 }
 
 /// Slack draft formatting. Slack writes `*bold*`, `_italic_`, `~strike~`, `` `code` `` and `> `
@@ -1097,7 +1110,7 @@ pub(in crate::gui) mod slack {
         text: String,
         spans: Vec<protocol::Span>,
     ) -> (String, Vec<protocol::Span>) {
-        super::fold_with(text, spans, scan_inline)
+        super::fold_with(text, spans, scan_inline, true)
     }
 
     fn scan_inline(text: &str, from: usize, to: usize, hits: &mut Vec<Hit>, pairs: &mut Vec<Pair>) {
@@ -1106,6 +1119,18 @@ pub(in crate::gui) mod slack {
             let Some(first) = text[at..to].chars().next() else {
                 break;
             };
+            if first == '[' {
+                if let Some((label_end, taken)) = masked(text, at, to) {
+                    hits.push(Hit { range: at..at + 1, style: Style::Marker });
+                    hits.push(Hit { range: label_end..taken, style: Style::Marker });
+                    if at + 1 < label_end {
+                        hits.push(Hit { range: at + 1..label_end, style: Style::Link });
+                        scan_inline(text, at + 1, label_end, hits, pairs);
+                    }
+                    at = taken;
+                    continue;
+                }
+            }
             let kind = match first {
                 '*' => Some(Kind::Bold),
                 '_' => Some(Kind::Italic),
@@ -1411,6 +1436,17 @@ mod tests {
         assert!(spans
             .iter()
             .any(|s| s.style == (protocol::Style::CodeBlock { language: "rs".into() })));
+    }
+
+    #[test]
+    fn slack_folds_a_masked_link_into_a_link_span() {
+        let (text, spans) = Markup::Slack.fold("see [docs](https://example.com/a) now".to_owned(), Vec::new());
+        assert_eq!(text, "see docs now");
+        let link = spans.iter().find(|s| matches!(s.style, protocol::Style::Link { .. })).unwrap();
+        assert_eq!((link.start, link.end), (4, 8));
+        assert_eq!(link.style, protocol::Style::Link { url: "https://example.com/a".into() });
+        let bare = "go https://example.com";
+        assert_eq!(Markup::Slack.fold(bare.to_owned(), Vec::new()), (bare.to_owned(), Vec::new()));
     }
 
     #[test]
