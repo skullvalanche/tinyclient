@@ -1150,6 +1150,7 @@ pub(crate) fn run_with(application: gpui::Application, invite: Option<String>, a
             let tray = prefs.choices.tray;
             let opened = cx.open_window(options, |window, cx| {
                 theme::set_system_appearance(window.appearance());
+                app::menubar::set_main_window(window.window_handle());
                 window
                     .observe_window_appearance(|window, cx| {
                         theme::set_system_appearance(window.appearance());

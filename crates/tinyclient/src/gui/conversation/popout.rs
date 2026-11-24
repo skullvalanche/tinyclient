@@ -305,11 +305,29 @@ impl ConversationWindow {
     }
 }
 
+/// ⌘W on one of these windows: what its close button does, then the window goes.
+/// Room for the traffic lights, which start 12 pt in and run to about 64 pt.
+const MAC_LIGHTS: f32 = 80.;
+
+pub(in crate::gui) fn close_popout(handle: gpui::AnyWindowHandle, cx: &mut gpui::App) -> bool {
+    let Some(window) = handle.downcast::<ConversationWindow>() else {
+        return false;
+    };
+    let _ = window.update(cx, |this, window, cx| {
+        let key = this.key.clone();
+        let _ = this.shell.update(cx, |shell, cx| shell.forget_conversation_window(&key, cx));
+        window.remove_window();
+    });
+    true
+}
+
 impl Render for ConversationWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(shell) = self.shell.upgrade() else {
             return div().into_any_element();
         };
+        // macOS draws the traffic lights over the strip's left end.
+        let lead = if cfg!(target_os = "macos") && !window.is_fullscreen() { MAC_LIGHTS } else { theme::PANE_PAD };
         let thread_key = self.thread.as_ref().and_then(|pane| pane.read(cx).key().cloned());
         let (title, service, thread_has_draft) = {
             let shell = shell.read(cx);
@@ -384,7 +402,8 @@ impl Render for ConversationWindow {
                         drags_window(
                             div()
                                 .h(px(TOP_BAR))
-                                .px(px(theme::PANE_PAD))
+                                .pl(px(lead))
+                                .pr(px(theme::PANE_PAD))
                                 .flex_none()
                                 .flex()
                                 .items_center()

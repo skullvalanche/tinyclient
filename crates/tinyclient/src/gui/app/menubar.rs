@@ -206,6 +206,31 @@ pub fn stop_chatd_on_quit(cx: &mut App) {
     .detach();
 }
 
+/// The main window, so ⌘W can tell it from the pop-outs, the logs and the settings.
+static MAIN_WINDOW: std::sync::Mutex<Option<gpui::AnyWindowHandle>> = std::sync::Mutex::new(None);
+
+pub fn set_main_window(handle: gpui::AnyWindowHandle) {
+    if let Ok(mut main) = MAIN_WINDOW.lock() {
+        *main = Some(handle);
+    }
+}
+
+/// ⌘W with another window in front closes that window and nothing else. False when the main
+/// window (or no window) is in front, and the app's own close rules apply.
+fn close_secondary(cx: &mut App) -> bool {
+    let Some(active) = cx.active_window() else {
+        return false;
+    };
+    let main = MAIN_WINDOW.lock().ok().and_then(|main| *main);
+    if main.is_none_or(|main| main.window_id() == active.window_id()) {
+        return false;
+    }
+    if !super::super::conversation::close_popout(active, cx) && !super::super::call::popout::close_popout(active, cx) {
+        let _ = active.update(cx, |_, window, _| window.remove_window());
+    }
+    true
+}
+
 /// Closing the main window quits on Linux and Windows, where application hiding is not
 /// implemented — unless the tray holds it (G3, Windows only so far). On macOS, Keep receiving
 /// hides the window and leaves chatd receiving; otherwise closing quits there too.
@@ -255,7 +280,11 @@ pub fn app_actions(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &CloseWindow, cx| close_window(cx));
+    cx.on_action(|_: &CloseWindow, cx| {
+        if !close_secondary(cx) {
+            close_window(cx);
+        }
+    });
     cx.on_action(|_: &ShowWindow, cx| cx.activate(true));
     cx.on_action(|_: &Settings, cx| settings::open(settings::Section::last(), cx));
     cx.on_action(|_: &About, cx| settings::open(settings::Section::About, cx));
