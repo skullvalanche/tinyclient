@@ -47,7 +47,7 @@ impl Markup {
 
     /// Whether a URL pasted over a selection becomes a link on this network.
     pub(in crate::gui) fn links(self) -> bool {
-        matches!(self, Markup::Discord | Markup::Slack)
+        self.on()
     }
 
     pub(in crate::gui) fn on(self) -> bool {
@@ -1054,7 +1054,7 @@ pub(in crate::gui) fn fold(
     text: String,
     spans: Vec<protocol::Span>,
 ) -> (String, Vec<protocol::Span>) {
-    fold_with(text, spans, scan_inline, false)
+    fold_with(text, spans, scan_inline, true)
 }
 
 /// Slack draft formatting. Slack writes `*bold*`, `_italic_`, `~strike~`, `` `code` `` and `> `
@@ -1428,9 +1428,10 @@ mod tests {
     }
 
     #[test]
-    fn fold_keeps_a_masked_link_literal_and_a_fence_language() {
-        let plain = "see [docs](https://example.com) now";
-        assert_eq!(fold(plain.to_owned(), Vec::new()), (plain.to_owned(), Vec::new()));
+    fn fold_makes_a_masked_link_a_span_and_keeps_a_fence_language() {
+        let (text, spans) = fold("see [docs](https://example.com) now".to_owned(), Vec::new());
+        assert_eq!(text, "see docs now");
+        assert!(spans.iter().any(|s| s.style == (protocol::Style::Link { url: "https://example.com".into() }) && (s.start, s.end) == (4, 8)));
         let (text, spans) = fold("```rs\nlet a = 1;\n```".to_owned(), Vec::new());
         assert_eq!(text, "let a = 1;");
         assert!(spans
