@@ -136,10 +136,12 @@ pub enum Network {
     Messages,
     /// A Tiny server the owner already runs. Optional, and separate from the others.
     Tiny,
+    /// A Mattermost server the owner signs in to with a personal access token.
+    Mattermost,
 }
 
 impl Network {
-    pub const ALL: [Network; 7] = [
+    pub const ALL: [Network; 8] = [
         Network::Telegram,
         Network::Discord,
         Network::Slack,
@@ -147,6 +149,7 @@ impl Network {
         Network::Signal,
         Network::Messages,
         Network::Tiny,
+        Network::Mattermost,
     ];
 
     /// The label the shell shows on a row. The network is a label, never a different layout.
@@ -159,6 +162,7 @@ impl Network {
             Network::Signal => "Signal",
             Network::Messages => "Messages",
             Network::Tiny => "Tiny server",
+            Network::Mattermost => "Mattermost",
         }
     }
 }
