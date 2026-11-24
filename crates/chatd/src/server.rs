@@ -4011,6 +4011,7 @@ impl Chat {
             Network::Signal => adapters::signal::signin::step(&self.hub, input, Box::new(adopt)),
             Network::Messages => adapters::messages::signin::step(&self.hub, input, Box::new(adopt)),
             Network::Tiny => adapters::tiny::signin::step(&self.hub, input, Box::new(adopt)),
+            Network::Mattermost => adapters::mattermost::signin::step(input, Box::new(adopt)),
             _ => Err(format!("{} signs in in its own window.", network.label())),
         };
         match step {
@@ -6506,6 +6507,7 @@ impl Chat {
                     Network::Signal => adapters::signal::signin::cancel(),
                     Network::Messages => adapters::messages::signin::cancel(),
                     Network::Tiny => adapters::tiny::signin::cancel(),
+                    Network::Mattermost => adapters::mattermost::signin::cancel(),
                     _ => {}
                 }
                 Response::Ok
@@ -8062,6 +8064,7 @@ fn merged(network: Network, session: &str) -> Result<String, String> {
         Network::Tiny => adapters::tiny::combine as fn(&str, &str) -> Result<String, String>,
         Network::Discord => adapters::discord::combine,
         Network::Teams => adapters::teams::combine,
+        Network::Mattermost => adapters::mattermost::combine,
         _ => return Ok(session.to_owned()),
     };
     // A scratch directory has no keychain item to fold into. The session just signed in is the

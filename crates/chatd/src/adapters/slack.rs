@@ -10,7 +10,7 @@
 //! the user has direct conversations with, and frames waiting for the socket. The sidebar, people
 //! and messages go to the store as they are parsed.
 
-mod emoji;
+pub(super) mod emoji;
 mod info;
 mod message;
 mod people;
