@@ -415,6 +415,7 @@ pub struct TextInput {
     edit_menu: Option<EditMenu>,
     /// Discord drafts paint markdown in place. Other fields keep the plain marker dimming.
     format_discord: bool,
+    focus_ring: bool,
 }
 
 #[derive(Clone)]
@@ -463,6 +464,7 @@ impl TextInput {
             checking: false,
             edit_menu: None,
             format_discord: false,
+            focus_ring: true,
         }
     }
 
@@ -486,6 +488,11 @@ impl TextInput {
     /// Underline misspellings. Only the composer asks for this.
     pub fn set_checking(&mut self, on: bool) {
         self.checking = on;
+    }
+
+    /// For a field inside a card that already draws its own focus ring.
+    pub fn set_focus_ring(&mut self, on: bool) {
+        self.focus_ring = on;
     }
 
     pub fn text(&self) -> &str {
@@ -1747,7 +1754,7 @@ impl Render for TextInput {
             .aria_label(if self.editor.is_multiline() { "Message".into() } else { self.placeholder.clone() })
             .aria_placeholder(self.placeholder.clone())
             .when(!self.secret, |input| input.aria_value(self.editor.text().to_owned()))
-            .focus_visible(|style| style.shadow(crate::gui::theme::focus_ring_inset()))
+            .when(self.focus_ring, |input| input.focus_visible(|style| style.shadow(crate::gui::theme::focus_ring_inset())))
             .flex()
             .flex_1()
             .min_w_0()
