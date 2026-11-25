@@ -18,7 +18,7 @@ use protocol::settings::{
     self as keys, account_scope, DeviceChoice, Values, AUTO_GAIN, AUTO_WATCH_SHARE, CACHE_MB, CAMERA, CAMERA_BLUR, CAMERA_MIRROR, CAMERA_QUALITY, CAMERA_QUALITY_CHOICES,
     CACHE_MB_CHOICES, CUE_CONNECTION, CUE_JOINS, CUE_MINE, CUE_VOLUME, ECHO_CANCELLATION, GLOBAL, INPUT, INPUT_VOLUME, JOIN_MUTED, KEEP_DAYS,
     KEEP_DAYS_CHOICES, KEEP_RUNNING, NOISE_CHOICES, NOISE_SUPPRESSION, OUTPUT, PTT_RELEASE_CHOICES, PTT_RELEASE_MS, PUSH_TO_TALK, PRESENCE_ACTIVITY, QUALITY_CHOICES,
-    RECEIPTS, REQUIRE_CALL_E2EE, SENSITIVITY, SIGNAL_ALWAYS_RELAY, SOUNDS, SOUNDBOARD_VOLUME, STREAMER_DETECT_OBS, STREAMER_HIDE_WINDOW, STREAMER_MODE, STREAMER_MODE_CHOICES, TRANSLATE_TO, TRANSLATE_TO_CHOICES, TYPING, VOICE_QUALITY, VOICE_VOLUME,
+    RECEIPTS, REQUIRE_CALL_E2EE, SENSITIVITY, SIGNAL_ALWAYS_RELAY, SOUNDS, SOUNDBOARD_VOLUME, STREAMER_DETECT_OBS, STREAMER_HIDE_WINDOW, MATTERMOST_NAMES, MATTERMOST_NAMES_CHOICES, STREAMER_MODE, STREAMER_MODE_CHOICES, TRANSLATE_TO, TRANSLATE_TO_CHOICES, TYPING, VOICE_QUALITY, VOICE_VOLUME,
 };
 use protocol::{AccountStatus, Link, Network, Request, Response};
 use std::rc::Rc;
@@ -101,6 +101,7 @@ fn choice_list(id: &str) -> Option<(Vec<(String, String)>, usize, usize)> {
     let pairs = |labels: &[&str]| labels.iter().map(|label| ((*label).to_owned(), (*label).to_owned())).collect::<Vec<_>>();
     Some(match id {
         "M5" => (pairs(&["Automatically", "On hover", "Never"]), anim::autoplay() as usize, 0),
+        "M10" => (pairs(&["Full names", "Usernames"]), MATTERMOST_NAMES_CHOICES.iter().position(|word| *word == values.word(GLOBAL, MATTERMOST_NAMES)).unwrap_or(0), 0),
         "P4" => {
             let days = values.number(KEEP_DAYS);
             let at = KEEP_DAYS_CHOICES.iter().position(|d| *d == days).unwrap_or(2);
@@ -426,7 +427,15 @@ impl SettingsWindow {
                     .when(!phone::active(), |group| group.child(caption(crate::host::APPEARANCE_CAPTION))),
             ],
             // A phone has no Return key to choose: its keyboard's own key sends.
-            Section::Messages => vec![self.group(if phone::active() { &["M2", "M3", "M4", "M5", "M6", "M9", "M7", "M8"] } else { &["M1", "M2", "M3", "M4", "M5", "M6", "M9", "M7", "M8"] }, None, window, cx)],
+            Section::Messages => {
+                let mut ids: Vec<&'static str> = if phone::active() { vec!["M2", "M3", "M4", "M5", "M6", "M9", "M7", "M8"] } else { vec!["M1", "M2", "M3", "M4", "M5", "M6", "M9", "M7", "M8"] };
+                // Only for someone with a Mattermost server: it names people, and no other network lets you choose.
+                let mattermost = self.shell.upgrade().is_some_and(|shell| shell.read(cx).snapshot.as_ref().is_some_and(|snapshot| snapshot.accounts.iter().any(|account| account.key.network == Network::Mattermost)));
+                if mattermost {
+                    ids.push("M10");
+                }
+                vec![self.group(&ids, None, window, cx)]
+            }
             Section::Privacy => {
                 let lock_rows: &[&str] = if cfg!(target_os = "linux") { &["LK", "LS", "LP"] } else { &["LK", "LS"] };
                 let mut groups = vec![self.group(lock_rows, Some("Lock"), window, cx).child(caption(crate::gui::lock::CAPTION))];
@@ -1324,6 +1333,11 @@ impl SettingsWindow {
         }
         match id {
             "M5" => self.set_autoplay([Autoplay::Always, Autoplay::Hover, Autoplay::Never][ix], cx),
+            "M10" => {
+                let word = MATTERMOST_NAMES_CHOICES[ix.min(MATTERMOST_NAMES_CHOICES.len() - 1)];
+                let stored = (word != Values::default().word(GLOBAL, MATTERMOST_NAMES)).then(|| word.to_owned());
+                self.set(id, GLOBAL.into(), MATTERMOST_NAMES, stored, cx);
+            }
             "P4" => self.pick_retention(KEEP_DAYS_CHOICES[ix], cx),
             "PS1" => {
                 let word = STREAMER_MODE_CHOICES[ix.min(STREAMER_MODE_CHOICES.len() - 1)];

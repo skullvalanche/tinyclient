@@ -1520,6 +1520,7 @@ impl Demo {
             | Command::CallJoinVideo(_)
             | Command::Played { .. }
             | Command::CallIce { .. }
+            | Command::NamesChanged
             | Command::Stop => {}
             Command::GroupCallSchedule { reply, .. }
             | Command::GroupCallStart { reply, .. }
