@@ -886,9 +886,11 @@ impl Chat {
 
     /// A row as the shell is told it: what is stored, and who is in it right now.
     fn row(&self, mut conversation: Conversation) -> Conversation {
+        // A Slack conversation can hold a huddle, which is handed off rather than native, so
+        // the network names it here.
         if conversation.kind == ConversationKind::Voice
             || conversation.call == CallSupport::Native
-            || conversation.key.network == Network::Telegram
+            || matches!(conversation.key.network, Network::Telegram | Network::Slack)
         {
             conversation.occupants = self.hub.occupants(&conversation.key);
         }
@@ -6571,6 +6573,18 @@ impl Chat {
                 Ok(()) => self.forget_deleted_tiny(account),
                 Err(answer) => answer,
             },
+            Request::TinyCallQuality { account, quality } => {
+                if !matches!(quality.as_str(), "high" | "low" | "off") {
+                    return error(ErrorCode::Refused, "Video quality must be high, low, or off.");
+                }
+                self.command(&account, Command::Tiny(adapters::tiny::live::Ask::CallQuality { video: quality }));
+                Response::Ok
+            }
+            Request::TinyShareEnd { account, room_id } => {
+                let ids = [room_id.as_str()];
+                let ask = |reply| adapters::tiny::live::Ask::ShareEnd { room_id: room_id.clone(), reply };
+                self.tiny_moderate(&account, &["community.calls.disconnect"], &ids, ask)
+            }
             Request::TinyReport { account, kind, target_id, category, note, evidence } => {
                 adapters::tiny::manage::report_create(account, kind, target_id, category, note, evidence)
             }
@@ -7183,7 +7197,19 @@ impl Chat {
                 self.hub.recorder.request(&self.hub, request);
                 Response::Ok
             }
-            Request::Media(request) => {
+            Request::Media(mut request) => {
+                if let MediaRequest::ShareSend { on: true, quality, resolution, fps, .. } = &mut request {
+                    let values = self.hub.settings();
+                    if quality.is_none() {
+                        *quality = Some(values.share_quality());
+                    }
+                    if resolution.is_none() {
+                        *resolution = Some(values.share_resolution());
+                    }
+                    if fps.is_none() {
+                        *fps = Some(values.share_fps());
+                    }
+                }
                 // Tiny `call.watch` reaches mediad from the live socket, and only when that
                 // list is still the newest one accepted. Applying the sources here, after
                 // `ask` returns, lets an older connection thread rewind mediad. A single
@@ -9066,6 +9092,30 @@ mod tests {
             assert!(std::path::Path::new(&path).is_file());
             assert_eq!(avatar.bytes, bytes);
         }
+    }
+
+    #[test]
+    fn a_slack_row_carries_its_huddles_people_and_other_handoff_rows_stay_as_they_were() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let slack = AccountKey { network: Network::Slack, account: "acme".into() };
+        let teams = AccountKey { network: Network::Teams, account: "contoso".into() };
+        let handoff = protocol::CallSupport::Handoff;
+        store.set_account(&slack, "Acme", "U0ME").unwrap();
+        store.set_account(&teams, "Contoso", "ada").unwrap();
+        store.upsert_conversation(&slack, &ConversationRow { call: handoff, ..ConversationRow::new("C0GEN", ConversationKind::Channel, "#general") }).unwrap();
+        store.upsert_conversation(&teams, &ConversationRow { call: handoff, ..ConversationRow::new("19:meeting", ConversationKind::Channel, "Standup") }).unwrap();
+        let chat = super::Chat::new(store);
+        let inside = protocol::Occupants { total: 2, ..Default::default() };
+        let general = Key::new(&slack, "C0GEN");
+        let standup = Key::new(&teams, "19:meeting");
+        chat.hub.set_occupants(general.clone(), inside.clone());
+        chat.hub.set_occupants(standup.clone(), inside.clone());
+        let general = chat.hub.store().conversation(&general).unwrap().unwrap();
+        let standup = chat.hub.store().conversation(&standup).unwrap().unwrap();
+        // A Slack huddle is handed to Slack, and the row is where the shell learns it is running.
+        assert_eq!(chat.row(general).occupants.as_ref().map(|inside| inside.total), Some(2));
+        // A Teams meeting chat is handed off too, and nothing there lists who is in it.
+        assert!(chat.row(standup).occupants.is_none());
     }
 
     #[test]

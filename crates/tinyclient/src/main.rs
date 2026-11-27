@@ -355,6 +355,15 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    // The lab's call-device-ux driver. A build without this opens the window below and stays up.
+    #[cfg(feature = "gui")]
+    if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("call-device-ux") {
+        if let Err(err) = gui::prove_call_device_ux() {
+            eprintln!("call-device-ux: {err}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
     // The lab's cancel-join driver. A build without this opens the window below and stays up.
     #[cfg(feature = "gui")]
     if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("cancel-join") {
@@ -459,6 +468,24 @@ fn main() -> ExitCode {
     if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("message-ux-polish") {
         if let Err(err) = gui::prove_message_ux_polish() {
             eprintln!("message-ux-polish: {err}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+    // The lab's tiny-call-ux driver. A build without this opens the window below and stays up.
+    #[cfg(feature = "gui")]
+    if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("tiny-call-ux") {
+        if let Err(err) = gui::prove_tiny_call_ux() {
+            eprintln!("tiny-call-ux: {err}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+    // The lab's ui-wave2-polish driver. A build without this opens the window below and stays up.
+    #[cfg(feature = "gui")]
+    if std::env::var("TINYCLIENT_PROVE").ok().as_deref() == Some("ui-wave2-polish") {
+        if let Err(err) = gui::prove_ui_wave2_polish() {
+            eprintln!("ui-wave2-polish: {err}");
             return ExitCode::from(1);
         }
         return ExitCode::SUCCESS;

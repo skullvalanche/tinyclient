@@ -93,8 +93,6 @@ impl Shell {
         // no Space was reached from the Inbox, which lists every network together. One with a
         // Space says where it is in words.
         let mixed = open.space.is_none();
-        let (back, forward) = (self.can_travel(true), self.can_travel(false));
-        let panel = self.panel_button(window, cx).map(|button| div().flex_none().mr(px(8.)).child(button));
         // A control, not a pill (polish/01): the system's radius and the strip's 28. Under 600
         // of conversation it keeps only its glyph, and the tooltip keeps the words (07 §1).
         let room = self.conversation_room();
@@ -139,8 +137,8 @@ impl Shell {
                 .role(gpui::Role::Button)
                 .aria_label(label)
                 .tab_index(0)
-                .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
-                .h(px(26.))
+                .focus_visible(|style| style.shadow(theme::focus_ring()))
+                .h(px(theme::CONTROL))
                 .px(px(8.))
                 .rounded(px(theme::R_CONTROL))
                 .border_1()
@@ -164,31 +162,13 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, _, cx| this.open_server_gate(space.clone(), cx)))
         });
         let live_hint = self.snapshot.as_ref().and_then(|snapshot| self.call_live_hint(snapshot, cx));
-        let call = self.snapshot.as_ref().and_then(|snapshot| self.call_pill(snapshot, cx)).map(|call| {
-            let call = call.h(px(28.)).rounded(px(theme::R_CONTROL)).whitespace_nowrap();
-            if compact {
-                call.w(px(28.)).px(px(6.)).overflow_hidden()
-            } else {
-                call
-            }
+        let call = self.snapshot.as_ref().and_then(|snapshot| self.call_pill(snapshot, compact, cx)).map(|call| {
+            call.whitespace_nowrap()
         });
-        let travel = |id: &'static str, glyph: &'static str, back: bool, can: bool, words: &'static str, keys: &'static str| {
-            icon_button(id, glyph, false)
-                .aria_label(words)
-                .aria_disabled(!can)
-                .tab_stop(can)
-                .size(px(24.))
-                .when(!can, |button| button.opacity(0.35).cursor_default())
-                .tooltip(tip(words, Some(keys)))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| this.travel(back, cx)))
-        };
-        let travel = div()
-            .flex_none()
-            .flex()
-            .gap(px(2.))
-            .child(travel("back", "icons/chevron-left.svg", true, back, "Back", "⌘["))
-            .child(travel("forward", "icons/chevron-right.svg", false, forward, "Forward", "⌘]"));
+        let stage_pill = self.snapshot.as_ref().and_then(|snapshot| self.call_return_stage_pill(snapshot, cx));
+        let controls = self.strip_controls(window, cx);
+        // The window's own buttons sit over the strip's right end: a hairline keeps the actions off them.
+        let window_buttons = chrome::end_pad(End::Conversation, 12.) > 12.;
         // Lit means "this kind is in the pane now". In a channel, Members and Details are two
         // values of one switch; beside a direct conversation Details is the other person.
         let members = (!direct && !teams_channel).then(|| {
@@ -229,8 +209,11 @@ impl Shell {
             .child(open.title.clone());
         let title = if direct {
             title
+                .px(px(4.))
+                .mx(px(-4.))
+                .rounded(px(theme::R_CONTROL))
                 .tab_index(0)
-                .focus_visible(|style| style.shadow(theme::focus_ring_inset()))
+                .focus_visible(|style| style.shadow(theme::focus_ring()))
                 .cursor_pointer()
                 .hover(|style| style.underline())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -277,8 +260,7 @@ impl Shell {
             .items_center()
             .border_b_1()
             .border_color(theme::hairline())
-            .children(panel)
-            .child(travel)
+            .child(controls)
             .child(
                 div()
                     .id("conversation-face")
@@ -312,8 +294,10 @@ impl Shell {
             .children(self.follow_button(open, cx).map(|follow| div().flex_none().ml(px(8.)).child(follow)))
             .children(call.map(|call| div().flex_none().ml(px(8.)).child(call)))
             .children(self.meeting_button(open, link, compact, cx))
+            .children(stage_pill.map(|pill| div().flex_none().ml(px(8.)).child(pill)))
             .children(thread_membership.map(|btn| div().flex_none().ml(px(8.)).child(btn)))
             .child(div().flex_none().ml(px(8.)).flex().gap(px(4.)).children(setup).children(thread_settings).children(threads_btn).children(add_people).child(search).children(members).children(details).child(windowed))
+            .when(window_buttons, |bar| bar.child(div().flex_none().ml(px(8.)).w(px(1.)).h(px(16.)).bg(theme::hairline())))
     }
 
     /// The Discord account's name, when two Discord accounts are signed in.
@@ -346,8 +330,12 @@ impl Shell {
         Some(
             div()
                 .id("announcement-follow")
+                .role(gpui::Role::Button)
+                .aria_label("Follow")
+                .tab_index(0)
+                .focus_visible(|style| style.shadow(theme::focus_ring()))
                 .flex_none()
-                .h(px(26.))
+                .h(px(theme::CONTROL))
                 .px(px(10.))
                 .rounded(px(theme::R_CONTROL))
                 .bg(theme::field())
@@ -387,12 +375,13 @@ impl Shell {
                 .id("conversation-encryption")
                 .flex_none()
                 .self_center()
-                .h(px(18.))
+                .h(px(20.))
                 .flex()
                 .items_center()
                 .gap(px(4.))
                 .cursor_pointer()
-                .type_small()
+                .type_micro()
+                .font_weight(theme::MEDIUM)
                 .text_color(tone)
                 .hover(|style| style.text_color(theme::text()))
                 .tooltip(tip(open.encryption.explained(), None))
@@ -458,14 +447,15 @@ impl Shell {
                 .id("conversation-meeting")
                 .flex_none()
                 .self_center()
-                .h(px(18.))
-                .px(px(6.))
-                .rounded(px(999.))
+                .h(px(20.))
+                .px(px(7.))
+                .rounded_full()
                 .bg(theme::raised())
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .type_small()
+                .type_micro()
+                .font_weight(theme::MEDIUM)
                 .text_color(theme::text_soft())
                 .when(can_join, |chip| {
                     chip.cursor_pointer()
@@ -545,15 +535,15 @@ fn role_chip(name: &str, color: Option<u32>) -> Div {
     div()
         .flex_none()
         .self_center()
-        .h(px(18.))
-        .px(px(6.))
-        .rounded(px(9.))
+        .h(px(20.))
+        .px(px(7.))
+        .rounded_full()
         .bg(theme::hover())
         .flex()
         .items_center()
         .gap(px(4.))
         .child(div().size(px(6.)).flex_none().rounded_full().bg(tone))
-        .child(div().type_small().text_color(theme::text()).child(name.to_owned()))
+        .child(div().type_micro().font_weight(theme::MEDIUM).text_color(theme::text()).child(name.to_owned()))
 }
 
 /// One path glyph everywhere: `›`.
@@ -580,12 +570,14 @@ fn mark(c: &Conversation) -> Option<Div> {
         div()
             .flex_none()
             .self_center()
-            .px(px(4.))
+            .h(px(20.))
+            .px(px(6.))
             .rounded(px(theme::R_CHIP))
             .border_1()
             .border_color(color)
-            .text_size(px(11.))
-            .line_height(px(14.))
+            .flex()
+            .items_center()
+            .type_micro()
             .font_weight(theme::MEDIUM)
             .text_color(color)
             .child(words),

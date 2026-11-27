@@ -113,7 +113,7 @@ impl Page {
             Page::Audit => "Audit log",
             Page::Reports => "Reports",
             Page::Privacy => "Privacy",
-            Page::SignIn => "Sign-in",
+            Page::SignIn => "Sign-in & account",
             Page::Encryption => "Encryption",
             Page::Danger => "Danger zone",
         }
@@ -169,9 +169,9 @@ impl Page {
             Page::Reports => community.has(protocol::TINY_FEATURE_ABUSE_REPORTS) && can("community.reports.manage"),
             // What the server keeps about everyone in it: every member may read it, an owner changes it.
             Page::Privacy => crate::tiny_setup::offered(community),
-            // A member's own sign-in and passkeys, on a server new enough to have them (it has
-            // setup); before that, for those who run the server.
-            Page::SignIn => may.edit_server || may.owner || crate::tiny_setup::offered(community),
+            // Every member can manage their own profile, avatar, display name, passkeys, sessions,
+            // and account deletion on this server.
+            Page::SignIn => true,
             // Everyone's own devices and the people they talk to: not a power over the server.
             Page::Encryption => community.has(protocol::TINY_FEATURE_E2EE_TEXT),
             Page::Danger => may.owner,
@@ -261,6 +261,8 @@ pub(in crate::gui) struct Fields {
     pub backup_open: Entity<TextInput>,
     /// Moderator note input on the Reports page.
     pub report_note: Entity<TextInput>,
+    /// This member's display name on the Sign-in & account page.
+    pub my_name: Entity<TextInput>,
 }
 
 impl Fields {
@@ -287,7 +289,8 @@ impl Fields {
         let backup_again = cx.new(|cx| TextInput::secret("Confirm passphrase", cx));
         let backup_open = cx.new(|cx| TextInput::secret("Backup passphrase", cx));
         let report_note = cx.new(|cx| TextInput::new("Add a moderator note…", cx));
-        for input in [&name, &description, &welcome, &image_max, &file_max, &role_name, &role_color, &member_search, &ban_search, &room_name, &room_topic, &category_name, &bot_name, &emoji_name, &confirm, &link_code, &link_check, &recovery_check, &backup_passphrase, &backup_again, &backup_open, &report_note] {
+        let my_name = cx.new(|cx| TextInput::new("Your display name", cx));
+        for input in [&name, &description, &welcome, &image_max, &file_max, &role_name, &role_color, &member_search, &ban_search, &room_name, &room_topic, &category_name, &bot_name, &emoji_name, &confirm, &link_code, &link_check, &recovery_check, &backup_passphrase, &backup_again, &backup_open, &report_note, &my_name] {
             cx.subscribe(input, |_, _, _: &crate::gui::input::InputEvent, cx| cx.notify()).detach();
             // Escape in a field leaves Server Settings, as it does anywhere else in it.
             cx.subscribe(input, |this, _, key: &crate::gui::input::InputKey, cx| {
@@ -297,7 +300,7 @@ impl Fields {
             })
             .detach();
         }
-        Fields { name, description, welcome, image_max, file_max, role_name, role_color, member_search, ban_search, room_name, room_topic, category_name, bot_name, emoji_name, confirm, link_code, link_check, recovery_check, backup_passphrase, backup_again, backup_open, report_note }
+        Fields { name, description, welcome, image_max, file_max, role_name, role_color, member_search, ban_search, room_name, room_topic, category_name, bot_name, emoji_name, confirm, link_code, link_check, recovery_check, backup_passphrase, backup_again, backup_open, report_note, my_name }
     }
 }
 
@@ -528,15 +531,13 @@ impl Shell {
             return div().into_any_element();
         };
         let shown = if overlay.page.visible(facts) { overlay.page } else { Page::Overview };
-        let mut nav = div()
-            .w(px(232.))
-            .h_full()
-            .flex_none()
-            .bg(theme::sidebar())
-            .border_r_1()
-            .border_color(theme::hairline())
-            .pt(px(48.))
+        let mut nav_items = div()
+            .id("tiny-settings-nav-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .px(px(12.))
+            .pb(px(16.))
             .flex()
             .flex_col()
             .gap(px(1.))
@@ -554,13 +555,18 @@ impl Shell {
         for page in Page::ALL.into_iter().filter(|page| page.visible(facts)) {
             if page.group() != group {
                 group = page.group();
-                nav = nav.child(div().h(px(28.)).px(px(8.)).pb(px(4.)).flex().items_end().type_micro().text_color(theme::text_faint()).child(group.to_uppercase()));
+                nav_items = nav_items.child(div().h(px(28.)).px(px(8.)).pb(px(4.)).flex().items_end().type_micro().text_color(theme::text_faint()).child(group.to_uppercase()));
             }
             let on = page == shown;
             let danger = page == Page::Danger;
-            nav = nav.child(
+            nav_items = nav_items.child(
                 div()
                     .id(SharedString::from(format!("tiny-settings-nav-{}", page.label())))
+                    .role(gpui::Role::Tab)
+                    .aria_label(page.label())
+                    .aria_selected(on)
+                    .tab_index(0)
+                    .focus_visible(|style| style.shadow(theme::focus_ring()))
                     .h(px(32.))
                     .px(px(8.))
                     .rounded(px(theme::R_CONTROL))
@@ -575,39 +581,73 @@ impl Shell {
                     .child(div().type_ui().text_color(if danger { theme::danger() } else if on { theme::text() } else { theme::text_soft() }).child(page.label())),
             );
         }
+        let nav = div()
+            .w(px(232.))
+            .h_full()
+            .flex_none()
+            .bg(theme::sidebar())
+            .border_r_1()
+            .border_color(theme::hairline())
+            .flex()
+            .flex_col()
+            .child(crate::gui::layout::drags_window(div().h(px(48.)).w_full().flex_none()))
+            .child(nav_items);
         let body = self.tiny_settings_body(shown, facts, window, cx);
         let dirty = self.tiny_settings_dirty(cx);
         let close = div()
             .id("tiny-settings-close")
+            .role(gpui::Role::Button)
+            .aria_label("Close server settings")
+            .tab_index(0)
+            .focus_visible(|style| style.shadow(theme::focus_ring()))
+            .h(px(32.))
+            .px(px(10.))
+            .rounded(px(theme::R_CONTROL))
+            .border_1()
+            .border_color(theme::border())
+            .hover(|style| style.bg(theme::hover()))
             .flex()
-            .flex_col()
             .items_center()
-            .gap(px(4.))
+            .gap(px(6.))
             .cursor_pointer()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| this.tiny_close_settings(cx)))
-            .child(
-                div()
-                    .size(px(36.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(theme::border_strong())
-                    .hover(|style| style.bg(theme::hover()))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(glyph("icons/x.svg", 18., theme::text_soft())),
-            )
+            .child(glyph("icons/x.svg", 14., theme::text_soft()))
             .child(div().type_micro().text_color(theme::text_faint()).child("ESC"));
+        let header = crate::gui::layout::drags_window(div())
+            .h(px(48.))
+            .w_full()
+            .flex_none()
+            .pl(px(40.))
+            .pr(px(chrome::corner_pad(window, 24.)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(div().type_title().text_color(theme::text()).child(shown.label()))
+            .child(close);
         let content = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .relative()
+            .flex()
+            .flex_col()
             .bg(theme::canvas())
+            .child(header)
             .child(
-                crate::gui::components::scroll_frame("tiny-settings-scroll-frame", overlay.scroll.clone(), div().id("tiny-settings-scroll").size_full().overflow_y_scroll().track_scroll(&overlay.scroll).child(div().w_full().max_w(px(740.)).px(px(40.)).pt(px(48.)).pb(px(120.)).child(body))),
+                div().flex_1().min_h_0().child(crate::gui::components::scroll_frame(
+                    "tiny-settings-scroll-frame",
+                    overlay.scroll.clone(),
+                    div()
+                        .id("tiny-settings-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&overlay.scroll)
+                        .child(div().w_full().max_w(px(740.)).px(px(40.)).pt(px(24.)).pb(px(120.)).child(body)),
+                )),
             )
-            .child(div().absolute().top(px(44.)).right(px(chrome::corner_pad(window, 28.))).child(close))
             .when(dirty || overlay.error.is_some(), |content| {
                 content.child(div().absolute().bottom(px(20.)).left(px(40.)).right(px(40.)).flex().child(unsaved_bar(overlay.saving, overlay.error.clone(), self.tiny_settings_save_button(overlay.page), cx)))
             });
@@ -719,7 +759,6 @@ impl Shell {
                         .child(unsaved_bar(overlay.saving, overlay.error.clone(), self.tiny_settings_save_button(overlay.page), cx)),
                 )
             })
-            .child(div().flex_none().h(px(tokens::safe_bottom())))
             // The back swipe from the left edge, as every pushed page has.
             .child(self.phone_edge(cx));
         Some(page.into_any_element())
@@ -740,17 +779,17 @@ mod tests {
     #[test]
     fn a_page_is_listed_only_where_the_account_may_use_it_and_the_server_has_it() {
         let legacy = |role: &str| -> TinyCommunity { serde_json::from_value(serde_json::json!({"role": role, "members": [], "invites": [], "audit": [], "me": "me"})).unwrap() };
-        assert_eq!(shown(&legacy("member")), ["Overview"]);
+        assert_eq!(shown(&legacy("member")), ["Overview", "Sign-in & account"]);
         let admin = shown(&legacy("admin"));
         assert!(admin.contains(&"Members") && admin.contains(&"Invites") && admin.contains(&"Audit log"), "{admin:?}");
         assert!(!admin.contains(&"Roles") && !admin.contains(&"Bans") && !admin.contains(&"Danger zone"), "an older server has no roles or bans: {admin:?}");
         let mut modern = legacy("member");
         modern.capabilities.features = ["server", "roles", "categories", "bans", "timeouts", "invite_options", "audit_query", "voice_moderation", "e2ee_text"].map(String::from).to_vec();
         modern.access = Some(TinyAccess { permissions: TINY_KICK_MEMBERS | TINY_VIEW_AUDIT_LOG, ..TinyAccess::default() });
-        assert_eq!(shown(&modern), ["Overview", "Members", "Audit log", "Encryption"], "a moderator sees what they moderate, and everyone sees Encryption where the server has it");
-        // Privacy, and Sign-in with your own passkeys, are for everyone on a server that has setup.
+        assert_eq!(shown(&modern), ["Overview", "Members", "Audit log", "Sign-in & account", "Encryption"], "a moderator sees what they moderate, and everyone sees Sign-in & account and Encryption where the server has it");
+        // Privacy is also for everyone on a server that has setup.
         modern.capabilities.features.push("first_run_setup".to_owned());
-        assert_eq!(shown(&modern), ["Overview", "Members", "Audit log", "Privacy", "Sign-in", "Encryption"]);
+        assert_eq!(shown(&modern), ["Overview", "Members", "Audit log", "Privacy", "Sign-in & account", "Encryption"]);
         modern.access = Some(TinyAccess { permissions: TINY_ALL, rank: 3, ..TinyAccess::default() });
         assert!(!shown(&modern).contains(&"Reports"), "reports needs the abuse_reports server feature");
         modern.capabilities.features.push("abuse_reports".to_owned());

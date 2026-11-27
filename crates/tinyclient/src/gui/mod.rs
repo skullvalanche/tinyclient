@@ -84,6 +84,11 @@ pub(crate) fn prove_health_grade() -> Result<(), &'static str> {
     }
 }
 
+/// The lab's call-device-ux driver. Verifies focused device pickers and non-duplicated dock modes.
+pub(crate) fn prove_call_device_ux() -> Result<(), &'static str> {
+    call::prove_call_device_ux()
+}
+
 /// The lab's compact-call-health driver. The Video tab's history holds video's own rates, and
 /// holds nothing for the seconds no video ran.
 pub(crate) fn prove_compact_call_health() -> Result<(), &'static str> {
@@ -237,6 +242,108 @@ pub(crate) fn prove_message_ux_polish() -> Result<(), &'static str> {
     let jan = composer::format_ban_until(1_768_478_400, 1_768_000_000);
     if jan.contains("-00-") {
         return Err("format_ban_until still prints month 00 for January");
+    }
+    Ok(())
+}
+
+/// The lab's tiny-call-ux driver. Verifies responsive side-by-side duo tile sizing, 1:1 ringing
+/// callee seats, history peek, deduplicated panel latency, server display name in the compact
+/// dock, and voice-room occupancy/bitrate tooltips.
+pub(crate) fn prove_tiny_call_ux() -> Result<(), &'static str> {
+    let (duo_w, duo_h) = call::view::stage_tile_size(464., 2, false);
+    if duo_w < 168. || duo_w * 2. + 12. + 48. > 464. || duo_h < 132. {
+        return Err("two callers did not fit side by side at 464 px");
+    }
+    let (wide_w, _) = call::view::stage_tile_size(900., 2, false);
+    if (wide_w - 280.).abs() > 0.5 {
+        return Err("wide duo tile did not cap at 280 px");
+    }
+
+    let mut history = sidebar::history::History::default();
+    history.leave("general");
+    history.leave("voice");
+    if history.peek(true) != Some(&"voice") || history.peek(false).is_some() {
+        return Err("history peek did not report previous stop without mutating cursor");
+    }
+
+    let mut ring: protocol::Call = serde_json::from_value(serde_json::json!({
+        "conversation": { "network": "tiny", "account": "private.tinyclient.io", "id": "dm-1" },
+        "state": "joined",
+        "participants": [],
+        "muted": false,
+        "deafened": false,
+        "joined": 1,
+        "engine_linked": true,
+        "video": []
+    }))
+    .map_err(|_| "failed to construct sample call")?;
+    ring.state = protocol::CallState::RingingOut;
+    let subject = call::Subject {
+        title: "unRekable".into(),
+        kind: protocol::ConversationKind::Direct,
+        avatar: None,
+        space: None,
+        occupied: 0,
+    };
+    let stage = call::stage::Stage::of_call(&ring, &subject, "me", "Blitz", Some("peer-1"));
+    if stage.seats.len() != 2 || !stage.seats.iter().any(|seat| !seat.me && seat.ringing) {
+        return Err("1:1 outgoing ringing stage did not include the callee seat");
+    }
+
+    let health = call::health::Health::from_polls(
+        None,
+        &protocol::CallStats { rtt_ms: 52, jitter_ms: 3, ..protocol::CallStats::default() },
+    );
+    if tiny::panel::call_line(&protocol::CallState::Joined, Some(&health), false).map(|line| line.0).as_deref() != Some("52 ms") {
+        return Err("user panel repeated Voice connected instead of compact latency");
+    }
+    if tiny::panel::call_tooltip(&protocol::CallState::Joined, Some("General"), Some(&health), false) != "Voice connected · General · 52 ms" {
+        return Err("user panel tooltip did not carry full room and latency status");
+    }
+    if call::dock::compact_place_label("General", Some("Tiny Client Official Server"), "private.tinyclient.io") != "General / Tiny Client Official Server" {
+        return Err("compact dock did not prefer server display name over raw hostname");
+    }
+    let mut room = protocol::TinyRoom::new("general", "General");
+    room.bitrate_kbps = 64;
+    room.e2ee_required = true;
+    let tip = tiny::channel::occupancy_tip(&room);
+    if !tip.contains("64 kb/s") || !tip.contains("End-to-end encrypted") {
+        return Err("voice room occupancy tooltip missing bitrate or encryption details");
+    }
+    Ok(())
+}
+
+/// The lab's ui-wave2-polish driver. Verifies Wave 2 invariants: desktop phone-form safe insets
+/// default to zero, Inbox stacks below 370 px so Activity + Mark all read do not clip, Lock timer
+/// (LK) and Reaction notifications (NR) use dropdown menus, and overlay z-layers stay ordered.
+pub(crate) fn prove_ui_wave2_polish() -> Result<(), &'static str> {
+    if !phone::HANDHELD {
+        if phone::tokens::safe_top() != 0.
+            || phone::tokens::safe_bottom() != 0.
+            || phone::tokens::safe_left() != 0.
+            || phone::tokens::safe_right() != 0.
+        {
+            return Err("desktop narrow window reported nonzero simulated phone safe insets");
+        }
+    }
+    let mid = sidebar::inbox_strip_fit(316., false, 1., true);
+    if !mid.stacked || !mid.mark_all {
+        return Err("desktop inbox strip did not stack at 316 px to avoid clipping Activity");
+    }
+    let wide = sidebar::inbox_strip_fit(400., false, 1., true);
+    if wide.stacked || !wide.counts || !wide.mark_all {
+        return Err("desktop inbox strip did not stay single-line at 400 px");
+    }
+    if !settings::pages::menu_choice("LK") || settings::pages::choice_id("LK") != Some("LK") {
+        return Err("Lock timer (LK) was not converted to a dropdown menu");
+    }
+    if !settings::pages::menu_choice("NR") || settings::pages::choice_id("NR") != Some("NR") {
+        return Err("Reaction notifications (NR) was not converted to a dropdown menu");
+    }
+    if !(components::place::Layer::Modal as usize > components::place::Layer::Toast as usize
+        && components::place::Layer::Toast as usize > components::place::Layer::Float as usize)
+    {
+        return Err("overlay z-order priorities were not strictly ordered");
     }
     Ok(())
 }

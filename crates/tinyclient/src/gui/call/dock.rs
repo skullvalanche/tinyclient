@@ -14,14 +14,18 @@ use crate::gui::components::{glyph, network_icon, tip, Avatar};
 use crate::gui::state::{Shell, Snapshot};
 use crate::gui::theme;
 use gpui::{
-    deferred, div, prelude::*, px, relative, AnyElement, Context, Div, FontWeight, Rgba, Stateful,
+    deferred, div, prelude::*, px, relative, AnyElement, Context, Div, FontWeight, MouseButton, Rgba, Stateful,
 };
 use protocol::{
-    Call, CallFailure, CallState, Content, ConversationKind, Direction, Key, Network,
-    Request,
+    Call, CallFailure, CallState, Content, ConversationKind, Direction, Key, Network, Request,
 };
 
+#[cfg(target_os = "macos")]
 const SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
+#[cfg(target_os = "windows")]
+const SETTINGS: &str = "ms-settings:privacy-microphone";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const SETTINGS: &str = "";
 /// Dock insets (8 + 8) plus the card's own padding (9 + 9). The name line is this much
 /// narrower than the sidebar, and nothing else sits on it.
 const CARD_INSET: f32 = 34.;
@@ -390,12 +394,60 @@ struct Question {
     go: &'static str,
 }
 
+/// Mirrors `layout::discord_overview_width`, which is private to that module.
+fn discord_column(window: f32, sidebar: f32, hidden: bool, right: Option<f32>, server: bool) -> f32 {
+    const OVERVIEW: f32 = 280.;
+    if server && !hidden && window >= crate::gui::layout::RAIL_WIDTH + sidebar + OVERVIEW + crate::gui::layout::CONVERSATION_MIN + right.unwrap_or(0.) {
+        OVERVIEW
+    } else {
+        0.
+    }
+}
+
+/// "General / Tiny Client Official Server". The server's own title wins over the account host.
+pub(in crate::gui) fn compact_place_label(room: &str, server_title: Option<&str>, account_name: &str) -> String {
+    let server = server_title.map(str::trim).filter(|name| !name.is_empty()).unwrap_or_else(|| account_name.trim());
+    if room.is_empty() {
+        return server.to_owned();
+    }
+    if server.is_empty() {
+        room.to_owned()
+    } else {
+        format!("{room} / {server}")
+    }
+}
+
 fn question(confirm: &Confirm, here: &str) -> Question {
     let verb = if confirm.answer { "answer" } else { "call" };
     Question {
         title: format!("Leave {here} and {verb} {}?", confirm.title),
         stay: format!("Stay in {here}"),
         go: if confirm.answer { "Leave & answer" } else { "Leave & call" },
+    }
+}
+
+/// Which sidebar dock layout to draw for an active call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DockMode {
+    /// Full dock card with mute, deafen, video, options, and leave (shown when browsing away from
+    /// the call stage and no Tiny user panel is present).
+    Full,
+    /// Compact voice-connected card above the Tiny server user panel (which owns mute/deafen).
+    CompactTiny,
+    /// Compact call card while the main-pane call stage bar is visible, avoiding duplicated
+    /// mute/deafen/share/camera/options buttons.
+    CompactStage,
+}
+
+/// Decides how the sidebar dock should draw an active call so controls are never duplicated with
+/// the main-pane stage bar or the Tiny server user panel.
+pub(super) fn dock_mode(in_tiny_room: bool, tiny_column_has: bool, stage_bar_visible: bool) -> DockMode {
+    if in_tiny_room && tiny_column_has {
+        DockMode::CompactTiny
+    } else if stage_bar_visible {
+        DockMode::CompactStage
+    } else {
+        DockMode::Full
     }
 }
 
@@ -429,12 +481,15 @@ impl Shell {
                     (_, Some(confirm)) => {
                         self.call_question(&question(confirm, &subject.title), cx)
                     }
-                    // A direct call keeps the full card. Only a voice room, whose mute lives in
-                    // the server's own panel, collapses to the compact bar.
-                    _ if self.tiny_room(&call.conversation).is_some() => {
-                        div().child(self.call_compact(&call, &subject, cx))
-                    }
-                    _ => div().child(self.call_bar(&call, &subject, cx)),
+                    _ => match dock_mode(
+                        self.tiny_room(&call.conversation).is_some(),
+                        self.tiny_column_has(&call.conversation),
+                        self.call_stage_bar_visible(snapshot),
+                    ) {
+                        DockMode::CompactTiny => div().child(self.call_compact(&call, &subject, cx)),
+                        DockMode::CompactStage => div().child(self.call_compact_stage(&call, &subject, cx)),
+                        DockMode::Full => div().child(self.call_bar(&call, &subject, cx)),
+                    },
                 }
             }
             None => match self.call_state.rating.as_ref() {
@@ -457,6 +512,138 @@ impl Shell {
                 .border_color(theme::hairline())
                 .children(dock_picture)
                 .child(div().id("call-controls").role(gpui::Role::Group).aria_label("Call controls").child(card)),
+        )
+    }
+
+    /// The sidebar's call dock is on screen: in the row, floating over the pane, or as the
+    /// whole list. A hidden or too-narrow sidebar leaves an incoming call with no dock.
+    fn sidebar_beside(&self, snapshot: &Snapshot) -> bool {
+        if crate::gui::phone::active() {
+            return false;
+        }
+        let state = &self.layout_state;
+        if state.floating {
+            return true;
+        }
+        let Some((_, _, width, _)) = self.frame.get() else {
+            return !state.sidebar_hidden;
+        };
+        let right = state.right.as_ref().filter(|_| !self.pane_tucked()).map(|_| state.right_width);
+        let discord = matches!(
+            &self.sidebar_state.mode,
+            crate::gui::sidebar::Mode::Space(space) if space.network == Network::Discord
+        );
+        let overview = discord_column(width, state.sidebar_width, state.sidebar_hidden, right, discord);
+        let planned = crate::gui::layout::plan(width - overview, state.sidebar_width, state.sidebar_hidden, right);
+        if planned.sidebar.is_some() {
+            return true;
+        }
+        let replaced = planned.right.is_some_and(|(_, replaces)| replaces);
+        // The list, dock included, fills the window only when nothing else has the pane.
+        // A call stage or a Tiny server page replaces that list, so the dock is not there.
+        let list_alone = snapshot.open.is_none()
+            && !state.sidebar_hidden
+            && !replaced
+            && !self.call_view_active(snapshot);
+        if list_alone {
+            let tiny_page = matches!(self.sidebar_state.mode, crate::gui::sidebar::Mode::Network(Network::Tiny)) && self.tiny_open();
+            return !tiny_page;
+        }
+        false
+    }
+
+    /// Incoming call when the sidebar dock is not beside the pane: a card at the top right.
+    pub(in crate::gui) fn call_incoming_overlay(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if crate::gui::phone::active() || self.sidebar_beside(snapshot) {
+            return None;
+        }
+        let ringing = snapshot
+            .ring
+            .as_ref()
+            .filter(|ring| matches!(ring.state, CallState::RingingIn { .. }))
+            .cloned()
+            .or_else(|| self.call_shown(snapshot).filter(|call| matches!(call.state, CallState::RingingIn { .. })))?;
+        let subject = Subject::of(self, snapshot, &ringing);
+        let CallState::RingingIn { from } = &ringing.state else {
+            return None;
+        };
+        let name = if from.is_empty() { subject.title.clone() } else { from.clone() };
+        let video = ringing.participants.iter().any(|person| person.camera)
+            || ringing.video.iter().any(|stream| stream.content == Content::Camera);
+        let line = if video { "Incoming video call" } else { "Incoming voice call" };
+        let account = ringing.conversation.account();
+        let picture = if ringing.conversation.network == Network::Tiny {
+            ringing
+                .participants
+                .first()
+                .and_then(|person| self.tiny_member_picture(&account, &person.id))
+                .or_else(|| self.media_path(&ringing.conversation, subject.avatar.as_ref()))
+        } else {
+            self.media_path(&ringing.conversation, subject.avatar.as_ref()).or_else(|| {
+                ringing.participants.first().and_then(|person| {
+                    person.avatar.as_ref().and_then(|file| self.media_path(&Key::new(&account, &person.id), Some(file)))
+                })
+            })
+        };
+        let decline = worded("call-overlay-decline", Some("icons/phone-off.svg"), "Decline", theme::danger_soft(), theme::danger())
+            .flex_1()
+            .hover(|style| style.bg(theme::danger_fill()).text_color(theme::on_accent()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.call_decline(cx);
+            }));
+        let accept = worded("call-overlay-accept", Some("icons/phone.svg"), "Accept", theme::positive(), theme::on_accent())
+            .flex_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.call_accept(cx);
+            }));
+        Some(
+            div()
+                .id("call-incoming-overlay")
+                .occlude()
+                .absolute()
+                .top(px(56.))
+                .right(px(16.))
+                .w(px(320.))
+                .p(px(12.))
+                .rounded(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .bg(theme::overlay())
+                .border_1()
+                .border_color(theme::overlay_edge())
+                .shadow(theme::shadow_popover())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(Avatar::new(&ringing.conversation, &name, 40.).image_at(picture).build())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text())
+                                        .child(name),
+                                )
+                                .child(div().text_size(px(12.)).text_color(theme::text_soft()).child(line)),
+                        ),
+                )
+                .child(div().flex().gap(px(8.)).child(decline).child(accept))
+                .into_any_element(),
         )
     }
 
@@ -944,6 +1131,30 @@ impl Shell {
             && protocol::call_pictures(call.conversation.network)
     }
 
+    /// Where the compact bar says the call is. A Tiny server's title replaces the raw host.
+    fn compact_place(&self, call: &Call, subject: &Subject) -> String {
+        if call.conversation.network != Network::Tiny {
+            return match &subject.space {
+                Some(server) => format!("{} / {server}", subject.title),
+                None => subject.title.clone(),
+            };
+        }
+        let account = call.conversation.account();
+        // Copy the title out before reading the account name. The page borrows `self`.
+        let server_title = (self.tiny_state.account.as_ref() == Some(&account))
+            .then(|| self.tiny_page_facts())
+            .flatten()
+            .and_then(|page| page.community.server.as_ref().map(|server| server.name.trim().to_owned()))
+            .filter(|name| !name.is_empty());
+        let account_name = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.account(&account))
+            .map(|status| status.name.clone())
+            .unwrap_or_default();
+        compact_place_label(&subject.title, server_title.as_deref(), &account_name)
+    }
+
     /// Over a Tiny server's column: "Voice connected", where, how well, and Disconnect. Mute,
     /// deafen and the voice settings are in the user panel right under it.
     fn call_compact(&self, call: &Call, subject: &Subject, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -959,17 +1170,19 @@ impl Shell {
             _ => ("Connecting…", theme::warning()),
         };
         let notice = self.call_state.error.clone().or_else(|| self.call_state.notice.clone().filter(|_| in_call(call)));
-        let clock = if notice.is_some() || call.state == CallState::Joined { None } else { self.call_counter(call, cx) };
-        let place = match &subject.space {
-            Some(server) => format!("{} / {server}", subject.title),
-            None => subject.title.clone(),
-        };
+        let clock = if notice.is_some() && call.state != CallState::Joined { None } else { self.call_counter(call, cx) };
+        let place = self.compact_place(call, subject);
         let key = call.conversation.clone();
         let title = subject.title.clone();
         let words = div()
             .id("call-compact-where")
             .flex_1()
             .min_w_0()
+            .px(px(4.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover()))
             .flex()
             .flex_col()
             .gap(px(1.))
@@ -1040,6 +1253,7 @@ impl Shell {
             .cursor_pointer()
             .tab_index(0)
             .focus_visible(|style| style.shadow(theme::focus_ring()))
+            .hover(|style| style.border_color(theme::border()))
             .tooltip(tip("Open the call", Some("⌘⇧J")))
             .on_click(cx.listener(move |this, _, _, cx| this.call_go(key.clone(), &title, cx)))
             .children(waiting.map(|(ring, from)| self.call_strip(&ring, &from, cx)))
@@ -1059,6 +1273,170 @@ impl Shell {
             .children(self.call_popover(call, subject, Place::TinyBar, cx))
     }
 
+    /// Compact sidebar dock card shown while the main-pane call stage is open: keeps the call's
+    /// identity, lock/signal/duration, any dock-only actions with no twin on the stage bar
+    /// (Ring again, Copy call link, Telegram video-chat options), and Leave without duplicating
+    /// mute, deafen, share, camera, call options, or the stage header's Show chat button.
+    fn call_compact_stage(&self, call: &Call, subject: &Subject, cx: &mut Context<Self>) -> Stateful<Div> {
+        let place = subject
+            .space
+            .as_deref()
+            .unwrap_or(call.conversation.network.label());
+        let alone = self.call_left_alone(call);
+        let ringing = call.ringing.iter().filter(|ring| ring.state == "ringing").count();
+        let words = match (&call.state, alone.as_deref()) {
+            (CallState::Connecting | CallState::Reconnecting, _) if call.moved_from.is_some() => {
+                "Moving the call…".to_owned()
+            }
+            (CallState::RingingOut, _) => "Ringing…".to_owned(),
+            (CallState::Connecting, _) => "Connecting…".to_owned(),
+            (CallState::Reconnecting, _) => "Reconnecting…".to_owned(),
+            (_, Some(peer)) if subject.kind == ConversationKind::Direct => {
+                format!("{} left", peer.split_whitespace().next().unwrap_or(peer))
+            }
+            (CallState::Joined, _)
+                if subject.kind == ConversationKind::Group && call.participants.is_empty() && ringing > 0 =>
+            {
+                format!("Ringing {ringing}…")
+            }
+            (CallState::Joined, _) if subject.kind == ConversationKind::Group && call.participants.is_empty() => {
+                "Waiting for others".to_owned()
+            }
+            _ => place.to_owned(),
+        };
+        let joined = call.state == CallState::Joined;
+        let enabled = call.state != CallState::Reconnecting;
+        let menu = self.call_menu().filter(|_| enabled);
+        let ring_again = self
+            .call_ring_again_button(call, subject, joined, enabled, alone.is_some(), cx)
+            .map(|btn| btn.w(px(34.)).h(px(30.)));
+        let copy_link = self
+            .call_copy_link_button(call, joined, enabled, cx)
+            .map(|btn| btn.w(px(34.)).h(px(30.)));
+        let tg_actions = self
+            .call_tg_actions_button(call, subject, joined, enabled, menu.as_ref(), cx)
+            .map(|btn| btn.w(px(34.)).h(px(30.)));
+        let in_live_call = in_call(call);
+        let end = if in_live_call {
+            leave().w(px(40.)).h(px(30.))
+        } else {
+            worded(
+                "call-cancel",
+                None,
+                "Cancel",
+                theme::danger_soft(),
+                theme::danger(),
+            )
+            .h(px(30.))
+            .hover(|style| style.bg(theme::danger_fill()).text_color(theme::on_accent()))
+            .tooltip(tip("Cancel", Some("⌘⇧H")))
+        }
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            if in_live_call {
+                this.telegram_leave_or_end(cx);
+            } else {
+                this.call_leave(cx);
+            }
+        }));
+        let waiting = self.call_waiting_strip();
+        let share_strip = self.call_share_strip(call, subject, waiting.is_none(), cx);
+        card()
+            .id("call-compact-stage-card")
+            .children(waiting.map(|(ring, from)| self.call_strip(&ring, &from, cx)))
+            .children(share_strip)
+            .child(self.call_title(call, subject, words, cx))
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(ring_again)
+                    .children(copy_link)
+                    .children(tg_actions)
+                    .child(end.ml_auto()),
+            )
+            .children(self.call_popover(call, subject, Place::Dock, cx))
+    }
+
+    fn call_ring_again_button(
+        &self,
+        call: &Call,
+        subject: &Subject,
+        joined: bool,
+        enabled: bool,
+        alone: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        (joined
+            && enabled
+            && ((matches!(call.conversation.network, Network::Discord | Network::Signal)
+                && subject.kind.is_direct()
+                && alone)
+                || (call.conversation.network == Network::Signal && subject.kind == ConversationKind::Group)))
+        .then(|| {
+            control("call-ring-again", "icons/phone-outgoing.svg", Look::Rest, true)
+                .aria_label("Ring again")
+                .tooltip(tip("Ring again", None))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.call_ask(Request::CallRing { people: None }, cx);
+                }))
+        })
+    }
+
+    fn call_copy_link_button(
+        &self,
+        call: &Call,
+        joined: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        call.invite_link
+            .clone()
+            .filter(|link| !link.is_empty() && joined && enabled)
+            .map(|link| {
+                control("call-copy-link", "icons/link.svg", Look::Rest, true)
+                    .aria_label("Copy call link")
+                    .tooltip(tip("Copy call link", None))
+                    .on_click(cx.listener(move |_this, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
+                    }))
+            })
+    }
+
+    fn call_tg_actions_button(
+        &self,
+        call: &Call,
+        subject: &Subject,
+        joined: bool,
+        enabled: bool,
+        menu: Option<&Menu>,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        (call.conversation.network == Network::Telegram
+            && matches!(subject.kind, ConversationKind::Group | ConversationKind::Channel)
+            && joined
+            && enabled)
+            .then(|| {
+                control(
+                    "call-tg-actions",
+                    "icons/ellipsis.svg",
+                    if menu == Some(&Menu::TelegramCall) { Look::Open } else { Look::Rest },
+                    true,
+                )
+                .aria_label("Video chat options")
+                .tooltip(tip("Video chat options", None))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.call_menu_toggle(Menu::TelegramCall, cx);
+                }))
+            })
+    }
+
     /// The popover hung above the call dock card or the compact voice bar.
     fn call_popover(
         &self,
@@ -1070,24 +1448,41 @@ impl Shell {
         let joined = call.state == CallState::Joined;
         let enabled = call.state != CallState::Reconnecting;
         let menu = self.call_menu().filter(|_| enabled)?;
-        let (width, body) = match (place, menu) {
-            (Place::Dock, Menu::Devices) => (300., self.call_devices_menu(call, cx).p(px(6.))),
-            (Place::Dock, Menu::CameraPreview) if joined => {
-                (284., self.call_camera_preview_menu(call, cx).p(px(8.)))
+        let stage_visible = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| self.call_stage_bar_visible(snapshot));
+        let (width, body) = match (place, &menu) {
+            (Place::Dock | Place::TinyBar, _)
+                if !stage_visible
+                    && matches!(
+                        menu,
+                        Menu::Devices
+                            | Menu::Input { .. }
+                            | Menu::Output { .. }
+                            | Menu::Camera { .. }
+                            | Menu::CameraPreview
+                    ) =>
+            {
+                self.call_device_popover_body(call, &menu, cx)?
             }
             (_, Menu::People) if joined => (280., self.call_people_list(call, subject, cx).py(px(6.))),
-            (Place::Dock, Menu::AddPeople) if joined => (280., self.call_add_people_menu(call, cx).p(px(6.))),
+            (Place::Dock, Menu::AddPeople) if joined && !stage_visible => {
+                (280., self.call_add_people_menu(call, cx).p(px(6.)))
+            }
             (Place::Dock, Menu::Security) if self.call_security_open(Place::Dock) => {
                 (320., div().child(self.call_security_panel(call, cx)))
             }
-            (Place::Dock, Menu::Soundboard) if joined && call.conversation.network == Network::Discord => {
+            (Place::Dock, Menu::Soundboard)
+                if joined && !stage_visible && call.conversation.network == Network::Discord =>
+            {
                 (320., self.call_soundboard_body(call, cx).p(px(8.)))
             }
-            (_, Menu::Person { account, user_id, name }) if joined => {
-                (260., self.call_person_menu(account, &user_id, &name, cx).p(px(6.)))
+            (_, Menu::Person { account, user_id, name }) if joined && !stage_visible => {
+                (260., self.call_person_menu(account.clone(), user_id, name, cx).p(px(6.)))
             }
             (_, Menu::TelegramCall) if joined => {
-                (260., self.telegram_call_menu(call, cx).p(px(6.)))
+                (280., self.telegram_call_menu(call, cx).p(px(6.)))
             }
             _ => return None,
         };
@@ -1096,20 +1491,23 @@ impl Shell {
         Some(
             deferred(
                 div()
-                    .id("call-popover")
                     .absolute()
                     .left(px(-1.))
                     .bottom(relative(1.))
                     .pb(px(6.))
-                    .w(px(width))
-                    .rounded(px(12.))
-                    .bg(theme::overlay())
-                    .border_1()
-                    .border_color(theme::border())
-                    .shadow(theme::shadow_popover())
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.call_menu_close(cx)))
-                    .child(body),
+                    .child(
+                        div()
+                            .id("call-popover")
+                            .w(px(width))
+                            .rounded(px(12.))
+                            .bg(theme::overlay())
+                            .border_1()
+                            .border_color(theme::border())
+                            .shadow(theme::shadow_popover())
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.call_menu_close(cx)))
+                            .child(body),
+                    ),
             )
             .priority(1)
             .into_any_element(),
@@ -1302,9 +1700,7 @@ impl Shell {
             (CallState::Joined, _) if subject.kind == ConversationKind::Group && call.participants.is_empty() => {
                 "Waiting for others".to_owned()
             }
-            _ if call.move_notice.as_ref().is_some_and(|words| !words.is_empty())
-                && std::env::var("TINYCLIENT_SHOT_CALL").ok().as_deref() == Some("moved_notice") =>
-            {
+            _ if call.move_notice.as_ref().is_some_and(|words| !words.is_empty()) => {
                 call.move_notice.clone().unwrap_or_default()
             }
             _ => place.to_owned(),
@@ -1341,6 +1737,17 @@ impl Shell {
             }
         };
 
+        let input_open = matches!(menu, Some(Menu::Input { .. }));
+        let mute_look = if input_open && mute_look == Look::Rest {
+            Look::Open
+        } else {
+            mute_look
+        };
+        let mute_tip_hint: gpui::SharedString = if mic_mode == super::telegram::TelegramMicMode::Normal && enabled {
+            format!("{mute_tip} · Right-click for mic").into()
+        } else {
+            mute_tip.into()
+        };
         let mute = control(
             "call-mute",
             mute_icon,
@@ -1349,9 +1756,18 @@ impl Shell {
         )
         .aria_label(mute_tip)
         .tooltip(tip(
-            mute_tip,
+            mute_tip_hint,
             (mute_enabled && mic_mode == super::telegram::TelegramMicMode::Normal).then_some("⌘⇧M"),
         ))
+        .when(enabled, |mute| {
+            mute.on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.call_menu_toggle(Menu::Input { from_hub: false }, cx);
+                }),
+            )
+        })
         .when(mute_enabled, |mute| {
             mute.on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -1384,6 +1800,19 @@ impl Shell {
         } else {
             "Deafen"
         };
+        let output_open = matches!(menu, Some(Menu::Output { .. }));
+        let deafen_look = if deafen_off {
+            Look::Off
+        } else if output_open {
+            Look::Open
+        } else {
+            Look::Rest
+        };
+        let deafen_tip_hint: gpui::SharedString = if enabled {
+            format!("{deafen_tip} · Right-click for speaker").into()
+        } else {
+            deafen_tip.into()
+        };
         let deafen = control(
             "call-deafen",
             if deafen_off {
@@ -1391,11 +1820,20 @@ impl Shell {
             } else {
                 "icons/headphones.svg"
             },
-            if deafen_off { Look::Off } else { Look::Rest },
+            deafen_look,
             deafen_enabled,
         )
         .aria_label(deafen_tip)
-        .tooltip(tip(deafen_tip, deafen_enabled.then_some("⌘⇧D")))
+        .tooltip(tip(deafen_tip_hint, deafen_enabled.then_some("⌘⇧D")))
+        .when(enabled, |deafen| {
+            deafen.on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.call_menu_toggle(Menu::Output { from_hub: false }, cx);
+                }),
+            )
+        })
         .when(deafen_enabled, |deafen| {
             deafen.on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
@@ -1436,47 +1874,42 @@ impl Shell {
         let camera_enabled = enabled && camera_limit.is_none();
         let camera_tip: gpui::SharedString = match &camera_limit {
             Some(reason) => reason.clone().into(),
-            None if camera_on => "Turn camera off".into(),
-            None => "Turn camera on".into(),
+            None if camera_on => "Turn camera off · Right-click to switch".into(),
+            None => "Turn camera on · Right-click to pick".into(),
         };
         let camera = pictures.then(|| {
             let call_cam = call.clone();
+            let call_cam_right = call.clone();
             control(
                 "call-camera",
                 "icons/video.svg",
                 if camera_on {
                     Look::On
-                } else if menu == Some(Menu::CameraPreview) {
+                } else if matches!(menu, Some(Menu::Camera { .. } | Menu::CameraPreview)) {
                     Look::Open
                 } else {
                     Look::Rest
                 },
                 camera_enabled,
             )
-            .aria_label(camera_tip.clone())
+            .aria_label(if camera_on { "Turn camera off" } else { "Turn camera on" })
             .tooltip(tip(camera_tip, None))
             .when(camera_enabled, |camera| {
-                camera.on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.call_camera_clicked(&call_cam, camera_on, cx);
-                }))
+                camera
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.call_camera_picker_toggle(&call_cam_right, camera_on, cx);
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.call_camera_clicked(&call_cam, camera_on, cx);
+                    }))
             })
         });
-        let ring_again = (joined
-            && enabled
-            && ((matches!(call.conversation.network, Network::Discord | Network::Signal)
-                && subject.kind.is_direct()
-                && alone.is_some())
-                || (call.conversation.network == Network::Signal && subject.kind == ConversationKind::Group)))
-        .then(|| {
-            control("call-ring-again", "icons/phone-outgoing.svg", Look::Rest, true)
-                .aria_label("Ring again")
-                .tooltip(tip("Ring again", None))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.call_ask(Request::CallRing { people: None }, cx);
-                }))
-        });
+        let ring_again = self.call_ring_again_button(call, subject, joined, enabled, alone.is_some(), cx);
         let hand_raised = call.hand_raised;
         let raise_hand = (call.conversation.network == Network::Signal
             && subject.kind == ConversationKind::Group
@@ -1529,15 +1962,7 @@ impl Shell {
                 }
             }))
         });
-        let copy_link = call.invite_link.clone().filter(|link| !link.is_empty() && joined && enabled).map(|link| {
-            control("call-copy-link", "icons/link.svg", Look::Rest, true)
-                .aria_label("Copy call link")
-                .tooltip(tip("Copy call link", None))
-                .on_click(cx.listener(move |_this, _, _, cx| {
-                    cx.stop_propagation();
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
-                }))
-        });
+        let copy_link = self.call_copy_link_button(call, joined, enabled, cx);
         let soundboard = (in_call(call) && call.conversation.network == Network::Discord).then(|| {
             let sound_key = call.conversation.clone();
             control(
@@ -1566,33 +1991,16 @@ impl Shell {
             },
             enabled,
         )
-        .aria_label("Devices")
+        .aria_label("Call options")
         .when(enabled, |devices| {
             devices
-                .tooltip(tip("Devices", None))
+                .tooltip(tip("Call options", None))
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.call_menu_toggle(Menu::Devices, cx);
                 }))
         });
-        let tg_actions = (call.conversation.network == Network::Telegram
-            && matches!(subject.kind, ConversationKind::Group | ConversationKind::Channel)
-            && joined
-            && enabled)
-            .then(|| {
-                control(
-                    "call-tg-actions",
-                    "icons/ellipsis.svg",
-                    if menu == Some(Menu::TelegramCall) { Look::Open } else { Look::Rest },
-                    true,
-                )
-                .aria_label("Video chat options")
-                .tooltip(tip("Video chat options", None))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.call_menu_toggle(Menu::TelegramCall, cx);
-                }))
-            });
+        let tg_actions = self.call_tg_actions_button(call, subject, joined, enabled, menu.as_ref(), cx);
         let end = if in_call(call) {
             leave()
         } else {
@@ -1620,20 +2028,20 @@ impl Shell {
             .flex_wrap()
             .items_center()
             .gap(px(4.))
-            .child(mute.when(in_live_call, |button| button.flex_1().min_w_0()))
+            .child(mute.when(in_live_call, |button| button.flex_1().min_w(px(36.))))
             // Deafen is for a call that is up; before that only mute and devices can be preset.
-            .when(in_live_call, |row| row.child(deafen.flex_1().min_w_0()))
-            .children(share.map(|button| button.flex_1().min_w_0()))
-            .children(camera.map(|button| button.flex_1().min_w_0()))
-            .children(raise_hand.map(|button| button.flex_1().min_w_0()))
-            .children(ring_again.map(|button| button.flex_1().min_w_0()))
-            .children(add_people.map(|button| button.flex_1().min_w_0()))
-            .children(tg_actions.map(|button| button.flex_1().min_w_0()))
-            .children(copy_link.map(|button| button.flex_1().min_w_0()))
-            .children(soundboard.map(|button| button.flex_1().min_w_0()))
-            .child(devices.when(in_live_call, |button| button.flex_1().min_w_0()))
+            .when(in_live_call, |row| row.child(deafen.flex_1().min_w(px(36.))))
+            .children(share.map(|button| button.flex_1().min_w(px(36.))))
+            .children(camera.map(|button| button.flex_1().min_w(px(36.))))
+            .children(raise_hand.map(|button| button.flex_1().min_w(px(36.))))
+            .children(ring_again.map(|button| button.flex_1().min_w(px(36.))))
+            .children(add_people.map(|button| button.flex_1().min_w(px(36.))))
+            .children(tg_actions.map(|button| button.flex_1().min_w(px(36.))))
+            .children(copy_link.map(|button| button.flex_1().min_w(px(36.))))
+            .children(soundboard.map(|button| button.flex_1().min_w(px(36.))))
+            .child(devices.when(in_live_call, |button| button.flex_1().min_w(px(36.))))
             .child(
-                end.when(in_live_call, |button| button.flex_1().min_w_0())
+                end.when(in_live_call, |button| button.flex_1().min_w(px(36.)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         if in_live_call {
@@ -1744,7 +2152,9 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, _, cx| this.call_handoff(key.clone(), cx))),
                 Act::Settings => plain("call-settings")
                     .on_click(cx.listener(|_, _, _, cx| {
-                        cx.background_executor().spawn(async { open(SETTINGS) }).detach();
+                        if !SETTINGS.is_empty() {
+                            cx.background_executor().spawn(async { open(SETTINGS) }).detach();
+                        }
                     }))
                     .child("Open System Settings"),
             }
@@ -1944,6 +2354,21 @@ mod tests {
     }
 
     #[test]
+    fn compact_place_prefers_the_server_title_over_the_raw_host() {
+        assert_eq!(
+            compact_place_label("General", Some("Tiny Client Official Server"), "private.tinyclient.io"),
+            "General / Tiny Client Official Server"
+        );
+        assert_eq!(
+            compact_place_label("General", Some("  "), "private.tinyclient.io"),
+            "General / private.tinyclient.io",
+            "a blank title falls back to the account name"
+        );
+        assert_eq!(compact_place_label("General", None, "private.tinyclient.io"), "General / private.tinyclient.io");
+        assert_eq!(compact_place_label("General", None, "  "), "General");
+    }
+
+    #[test]
     fn a_question_names_both_calls_and_keeps_the_safe_answer_first() {
         let call = Confirm { conversation: call(0).conversation, title: "Mara Okafor".into(), answer: false };
         let asked = question(&call, "Lounge");
@@ -1995,5 +2420,19 @@ mod tests {
         assert_eq!(clock(0), "0:00");
         assert_eq!(clock(724), "12:04");
         assert_eq!(clock(3723), "1:02:03");
+    }
+
+    #[test]
+    fn dock_mode_avoids_duplicating_stage_bar_and_tiny_user_panel_controls() {
+        // Direct/group/Discord call while viewing the stage: compact card (no duplicate buttons).
+        assert_eq!(dock_mode(false, false, true), DockMode::CompactStage);
+        // Direct/group/Discord call while browsing another chat: full dock controls.
+        assert_eq!(dock_mode(false, false, false), DockMode::Full);
+        // Tiny voice room on the Tiny server column (user panel present): compact Tiny card.
+        assert_eq!(dock_mode(true, true, true), DockMode::CompactTiny);
+        assert_eq!(dock_mode(true, true, false), DockMode::CompactTiny);
+        // Tiny voice room when switched to Inbox (user panel absent): full dock controls if not viewing stage.
+        assert_eq!(dock_mode(true, false, false), DockMode::Full);
+        assert_eq!(dock_mode(true, false, true), DockMode::CompactStage);
     }
 }
