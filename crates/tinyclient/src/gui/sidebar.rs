@@ -2493,7 +2493,7 @@ impl Shell {
                         .child(title)
                         .child(glyph("icons/chevron-down.svg", 12., theme::text_faint()))
                 } else {
-                    div().flex_1().min_w_0().child(title)
+                    div().id("mm-server").flex_1().min_w_0().child(title)
                 };
                 strip
                     .child(network_icon(Network::Mattermost, 20.))
