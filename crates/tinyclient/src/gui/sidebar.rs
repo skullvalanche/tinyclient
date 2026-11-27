@@ -2473,9 +2473,31 @@ impl Shell {
                 let unread = self.sidebar_state.home_unread;
                 let news = key.as_ref().and_then(|key| self.trees.get(key)).map_or(0, |tree| tree.conversations.iter().filter(|c| c.badge() != Badge::None).count() as u32);
                 let choices = [("mm-all", "All", 0, !unread), ("mm-unread", "Unread", news, unread)];
+                let several = self.spaces.iter().filter(|s| s.key.network == Network::Mattermost).count() > 1;
+                let title = div().min_w_0().truncate().type_title().text_color(theme::text()).child(name);
+                let title = if several {
+                    div()
+                        .id("mm-server")
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_state.slack_menu = !this.sidebar_state.slack_menu;
+                            cx.notify();
+                        }))
+                        .child(title)
+                        .child(glyph("icons/chevron-down.svg", 12., theme::text_faint()))
+                } else {
+                    div().flex_1().min_w_0().child(title)
+                };
                 strip
                     .child(network_icon(Network::Mattermost, 20.))
-                    .child(div().flex_1().min_w_0().truncate().type_title().text_color(theme::text()).child(name))
+                    .child(title)
                     .child(self.segments(&choices, self.sidebar_state.width.get() >= 300., cx, |this, ix, cx| this.set_home_unread(ix == 1, cx)))
             }
             // A Tiny server's strip is its header: its icon and name, which open its menu.
@@ -2624,13 +2646,14 @@ impl Shell {
         if !self.sidebar_state.slack_menu {
             return None;
         }
-        let current = self.slack_space();
+        let network = if matches!(self.sidebar_state.mode, Mode::Network(Network::Mattermost)) { Network::Mattermost } else { Network::Slack };
+        let current = self.workspace_space(network);
         let snapshot = self.snapshot.as_ref()?;
         let phone = super::phone::active();
         let mut menu = if phone { div().w_full().flex().flex_col() } else { super::components::menu().w(px(280.)) };
-        let workspaces: Vec<&protocol::Space> = self.spaces.iter().filter(|s| s.key.network == Network::Slack).collect();
+        let workspaces: Vec<&protocol::Space> = self.spaces.iter().filter(|s| s.key.network == network).collect();
         if workspaces.len() > 1 {
-            menu = menu.child(super::components::menu_label("Workspaces"));
+            menu = menu.child(super::components::menu_label(if network == Network::Slack { "Workspaces" } else { "Servers" }));
             for (ix, space) in workspaces.iter().enumerate() {
                 let key = space.key.clone();
                 let link = snapshot.account_link(&space.key);
@@ -2661,7 +2684,7 @@ impl Shell {
             menu = menu.child(super::components::menu_separator());
         }
         let account = current.as_ref().map(Key::account);
-        let is_grid = account.as_ref().is_some_and(|a| a.account.starts_with('E'));
+        let is_grid = network == Network::Slack && account.as_ref().is_some_and(|a| a.account.starts_with('E'));
         if is_grid {
             if let Some(org_id) = account.as_ref().map(|a| a.account.clone()) {
                 let browse_url = format!("https://app.slack.com/client/{org_id}");
@@ -2689,7 +2712,7 @@ impl Shell {
                 .and_then(|key| self.spaces.iter().find(|s| &s.key == key))
                 .map_or_else(String::new, |s| s.name.clone())
         };
-        if let Some(space_key) = current.clone() {
+        if let Some(space_key) = current.clone().filter(|_| network == Network::Slack) {
             let team_id = space_key.id.clone();
             let info_key = space_key.clone();
             menu = menu.child(
