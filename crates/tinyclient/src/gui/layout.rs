@@ -156,6 +156,8 @@ pub struct State {
     pub floating: bool,
     pub resizing: Option<Edge>,
     pub menu: Option<Menu>,
+    /// The list of servers or workspaces that hangs off a rail icon while the pointer rests on it.
+    pub flyout: Option<super::rail::Flyout>,
     pub right: Option<RightPane>,
     /// The row of the first-launch card that has the keyboard.
     pub first_run: usize,
@@ -179,6 +181,7 @@ impl Default for State {
             floating: false,
             resizing: None,
             menu: None,
+            flyout: None,
             right: None,
             first_run: 0,
             details_channels: false,
@@ -2352,6 +2355,7 @@ impl Render for Shell {
             .children(self.telegram_call_modal(window, cx))
             .children(self.tiny_layer(window, cx))
             .children(self.menu_layer(snapshot, plan.sidebar.unwrap_or(state.sidebar_width), overview, window, cx))
+            .children(self.rail_flyout_layer(window, cx))
             .children(self.meeting_layer(cx))
             .children(self.story_viewer_layer(window, cx))
             .children(self.toast_layer(width, cx))
