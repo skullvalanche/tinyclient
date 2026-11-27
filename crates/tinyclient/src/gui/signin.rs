@@ -440,21 +440,15 @@ const NO_CHATD: &str = "tinyclient's background service isn't answering. Try aga
 
 impl Sheet {
     fn new(cx: &mut Context<Sheet>) -> Sheet {
-        // Each field is drawn in a card (or under boxes) that shows the focus itself, so the
-        // input does not draw a second ring inside it.
-        let ringed = |mut input: TextInput| {
-            input.set_focus_ring(false);
-            input
-        };
-        let country = cx.new(|cx| ringed(TextInput::new("+1", cx)));
-        let number = cx.new(|cx| ringed(TextInput::new("Phone number", cx)));
-        let digits = cx.new(|cx| ringed(TextInput::new("", cx)));
-        let password = cx.new(|cx| ringed(TextInput::new("", cx)));
-        let url = cx.new(|cx| ringed(TextInput::new("tiny.example.com", cx)));
-        let invite = cx.new(|cx| ringed(TextInput::new("Paste the code", cx)));
-        let login = cx.new(|cx| ringed(TextInput::new("Username or email", cx)));
-        let mm_password = cx.new(|cx| ringed(TextInput::secret("Password", cx)));
-        let mm_code = cx.new(|cx| ringed(TextInput::new("6-digit code", cx)));
+        let country = cx.new(|cx| TextInput::new("+1", cx));
+        let number = cx.new(|cx| TextInput::new("Phone number", cx));
+        let digits = cx.new(|cx| TextInput::new("", cx));
+        let password = cx.new(|cx| TextInput::new("", cx));
+        let url = cx.new(|cx| TextInput::new("tiny.example.com", cx));
+        let invite = cx.new(|cx| TextInput::new("Paste the code", cx));
+        let login = cx.new(|cx| TextInput::new("Username or email", cx));
+        let mm_password = cx.new(|cx| TextInput::secret("Password", cx));
+        let mm_code = cx.new(|cx| TextInput::new("6-digit code", cx));
         for input in [&country, &number] {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::Submit => this.send_phone(cx),

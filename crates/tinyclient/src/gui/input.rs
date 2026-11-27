@@ -415,7 +415,6 @@ pub struct TextInput {
     edit_menu: Option<EditMenu>,
     /// Discord drafts paint markdown in place. Other fields keep the plain marker dimming.
     markup: super::composer::format::Markup,
-    focus_ring: bool,
 }
 
 #[derive(Clone)]
@@ -464,7 +463,6 @@ impl TextInput {
             checking: false,
             edit_menu: None,
             markup: super::composer::format::Markup::Off,
-            focus_ring: true,
         }
     }
 
@@ -488,11 +486,6 @@ impl TextInput {
     /// Underline misspellings. Only the composer asks for this.
     pub fn set_checking(&mut self, on: bool) {
         self.checking = on;
-    }
-
-    /// For a field inside a card that already draws its own focus ring.
-    pub fn set_focus_ring(&mut self, on: bool) {
-        self.focus_ring = on;
     }
 
     pub fn text(&self) -> &str {

@@ -903,7 +903,6 @@ impl Composer {
         let input = cx.new(|cx| {
             let mut field = TextInput::multiline(placeholder("", thread), cx);
             field.set_checking(true);
-            field.set_focus_ring(false);
             field
         });
         let subject = cx.new(|cx| TextInput::new("Add a subject (optional)", cx));
