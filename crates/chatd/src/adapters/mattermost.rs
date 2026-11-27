@@ -309,7 +309,6 @@ impl Mattermost {
             state.users.insert(me.id.clone(), me.clone());
         }
         self.pictures(std::slice::from_ref(&me));
-        self.probe_emoji();
         if let Err(fault) = self.load_emoji() {
             tracing::warn!("chatd: Mattermost: the server's emoji could not be listed: {}", fault.words());
         }
@@ -459,20 +458,6 @@ impl Mattermost {
         let files: Vec<(MediaFile, String)> = users.iter().map(|user| (user.avatar(), format!("{base}/users/{}/image?_={}", user.id, user.last_picture_update))).collect();
         if let Err(err) = self.ctx.media(&files) {
             tracing::warn!("chatd: Mattermost: pictures could not be recorded: {err}");
-        }
-    }
-
-    /// TEMPORARY. Asks the server about one long-standing emoji, the one it turned down, and a name
-    /// that is nothing, and logs what it answers to each, to see whether its lookup tells a built-in
-    /// emoji from one it lacks. Only names and the server's own words are logged.
-    fn probe_emoji(&self) {
-        for name in ["tada", "beans", "zzqx_not_an_emoji"] {
-            let answer = match self.api.get(&format!("/emoji/name/{name}"), &[]) {
-                Ok(body) => format!("found, id {}", body["id"].as_str().unwrap_or("none")),
-                Err(Fault::Missing(words)) => format!("404: {words}"),
-                Err(other) => format!("failed: {}", other.words()),
-            };
-            tracing::warn!("chatd: Mattermost probe: /emoji/name/{name} -> {answer}");
         }
     }
 
