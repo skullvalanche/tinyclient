@@ -217,9 +217,8 @@ pub fn flatten(space: &Key, groups: &[Group], conversations: &[Rc<Conversation>]
                 // A to Z without the `#`, muted last (Slack's own order).
                 members.sort_by_cached_key(|c| (c.muted, c.kind.is_direct(), c.title.trim_start_matches('#').to_lowercase()));
             }
-            if group.unread_only {
-                members.retain(|c| needs_me(c, open) || c.starred);
-            }
+            // Slack's own "show only unreads" (`group.unread_only`) is not applied here: the
+            // Unread segment is the one filter, so All lists every channel.
         }
         if rules.unread {
             members.retain(|c| needs_me(c, open) || c.starred);
@@ -528,7 +527,7 @@ mod tests {
         let all = [read, news, channel("zeta", Some("chan"), Channel), muted, quiet, channel("beta", Some("chan"), Channel), mara, dev, me, github, thread];
         let rules = Rules { network: Some(Network::Slack), ..Rules::default() };
         let got = rows_with(&[unread_only, group("chan", 1, false), directs], all.into_iter().map(slack).collect(), None, &rules);
-        assert_eq!(got, ["vstarred", "news", "vchan", "beta", "zeta", "alpha", "1 quiet channel", "vdms", "me", "dev", "mara", ">apps*"]);
+        assert_eq!(got, ["vstarred", "news", "read", "vchan", "beta", "zeta", "alpha", "1 quiet channel", "vdms", "me", "dev", "mara", ">apps*"]);
     }
 
     #[test]
