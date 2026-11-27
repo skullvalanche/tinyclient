@@ -17,8 +17,6 @@ pub const THREADS_SHOWN: usize = 3;
 pub const BIG_TREE: usize = 80;
 /// The id of the group Slack's apps are folded into.
 pub const APPS_GROUP: &str = "\u{0}apps";
-/// The header of the list of workspaces (Slack) or servers (Mattermost) above the tree.
-pub const SERVERS_GROUP: &str = "\u{0}servers";
 
 /// What a collapsed Group or a Space says about what is inside it.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -70,8 +68,6 @@ pub enum Row {
     Threads { space: Key, count: u32, mention: bool },
     /// A Slack workspace's Drafts: conversations with unsent drafts.
     Drafts { space: Key, count: u32 },
-    /// Another workspace or server of the same network, to switch to.
-    Workspace { space: Key, name: String, current: bool, attention: u32, unread: bool },
     Group { space: Key, id: String, name: String, collapsed: bool, muted: bool, rollup: Rollup, depth: u8 },
     Conversation { conversation: Rc<Conversation>, depth: u8 },
     Occupant { channel: Rc<Conversation>, occupant: Occupant, depth: u8 },
