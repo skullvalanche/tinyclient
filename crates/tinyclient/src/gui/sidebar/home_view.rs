@@ -713,6 +713,7 @@ impl Shell {
                     return;
                 }
                 Act::MoreDms => home.dms_all = true,
+                Act::Servers => home.servers_folded = !home.servers_folded,
                 Act::MoreVoice => home.voice_all = true,
                 Act::MoreChats => home.chats_all = true,
                 Act::Meetings => home.meetings_open = !home.meetings_open,

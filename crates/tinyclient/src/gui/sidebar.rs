@@ -840,6 +840,23 @@ impl Shell {
         }
     }
 
+    /// The header and rows that switch between the workspaces (Slack) or servers (Mattermost) of
+    /// a network. Nothing when there is only one.
+    fn workspace_rows(&self, network: Network, current: &Key) -> Vec<Row> {
+        let here: Vec<&protocol::Space> = self.spaces.iter().filter(|s| s.key.network == network).collect();
+        if here.len() < 2 {
+            return Vec::new();
+        }
+        let collapsed = self.sidebar_state.closed.contains(tree::SERVERS_GROUP);
+        let rollup = tree::Rollup { attention: here.iter().filter(|s| &s.key != current).map(|s| s.attention).sum(), quiet: false, unread: here.iter().any(|s| &s.key != current && s.unread) };
+        let name = if network == Network::Slack { "Workspaces" } else { "Servers" };
+        let mut rows = vec![Row::Group { space: current.clone(), id: tree::SERVERS_GROUP.into(), name: name.into(), collapsed, muted: false, rollup, depth: 0 }];
+        if !collapsed {
+            rows.extend(here.iter().map(|s| Row::Workspace { space: s.key.clone(), name: s.name.clone(), current: &s.key == current, attention: s.attention, unread: s.unread }));
+        }
+        rows
+    }
+
     /// The Slack workspace the home shows: the one last used, else the first.
     pub(super) fn slack_space(&self) -> Option<Key> {
         self.workspace_space(Network::Slack)
@@ -918,12 +935,13 @@ impl Shell {
                     let unreads = self.unreads_row(&space);
                     let threads = self.threads_row(&space);
                     let drafts = self.drafts_row(&space);
-                    unreads.into_iter().chain(threads).chain(drafts).chain(flat(&space, 0)).collect()
+                    let others = self.workspace_rows(Network::Slack, &space);
+                    others.into_iter().chain(unreads).chain(threads).chain(drafts).chain(flat(&space, 0)).collect()
                 }
                 None => Vec::new(),
             },
             Mode::Network(Network::Mattermost) => match self.workspace_space(Network::Mattermost) {
-                Some(space) => flat(&space, 0),
+                Some(space) => self.workspace_rows(Network::Mattermost, &space).into_iter().chain(flat(&space, 0)).collect(),
                 None => Vec::new(),
             },
             _ => Vec::new(),
@@ -948,7 +966,7 @@ impl Shell {
             state.closed.remove(&group);
             state.opened.insert(group.clone());
         }
-        if group == tree::APPS_GROUP {
+        if group == tree::APPS_GROUP || group == tree::SERVERS_GROUP {
             self.rebuild_rows(cx);
             return;
         }
@@ -1523,6 +1541,11 @@ impl Shell {
         match row {
             Row::Conversation { conversation, .. } => self.pick_row(&conversation, cx),
             Row::Group { space, id, collapsed, .. } => self.collapse(space, id, !collapsed, cx),
+            Row::Workspace { space, .. } => {
+                self.sidebar_state.slack = Some(space);
+                self.sidebar_state.slack_menu = false;
+                self.show_mode(cx);
+            }
             Row::Unreads { space, .. } => self.drill(home::Drill::Unreads(Some(space)), cx),
             Row::Threads { space, .. } => self.drill(home::Drill::Threads(space), cx),
             Row::Drafts { space, .. } => self.drill(home::Drill::Drafts(space), cx),
@@ -2019,7 +2042,7 @@ impl Shell {
                 let dot = rollup_badge(rollup.attention, rollup.unread).filter(|_| *collapsed);
                 let chevron = if *collapsed { "icons/chevron-right.svg" } else { "icons/chevron-down.svg" };
                 let group = SharedString::from(format!("group-{id}"));
-                let can_create = self.spaces.iter().any(|s| &s.key == space && s.can_create_channels);
+                let can_create = id != tree::SERVERS_GROUP && self.spaces.iter().any(|s| &s.key == space && s.can_create_channels);
                 let add_space = space.clone();
                 let add_group = id.clone();
                 let menu_space = space.clone();
@@ -2073,6 +2096,16 @@ impl Shell {
                             }),
                         )
                     })
+            }
+            Row::Workspace { space, name, current, attention, unread } => {
+                let icon = self.spaces.iter().find(|s| &s.key == space).and_then(|s| self.media_path(&s.key, s.icon.as_ref()));
+                let content = div()
+                    .gap(px(8.))
+                    .child(Avatar::new(space, name, 20.).shape(Shape::Place).image_at(icon).build())
+                    .child(div().flex_1().min_w_0().truncate().type_ui().text_color(theme::text()).child(name.clone()))
+                    .children(rollup_badge(*attention, *unread).filter(|_| !*current));
+                list_row(("workspace-row", ix), height, *current, focused, content)
+                    .map(|row| self.tap(row, super::phone::token(&["tree", &ix.to_string()]), None, move |this, _, cx| this.activate(ix, cx), cx))
             }
             Row::Conversation { conversation: c, depth } => self.place_row(c, *depth, focused, cx),
         }
@@ -2473,28 +2506,7 @@ impl Shell {
                 let unread = self.sidebar_state.home_unread;
                 let news = key.as_ref().and_then(|key| self.trees.get(key)).map_or(0, |tree| tree.conversations.iter().filter(|c| c.badge() != Badge::None).count() as u32);
                 let choices = [("mm-all", "All", 0, !unread), ("mm-unread", "Unread", news, unread)];
-                let several = self.spaces.iter().filter(|s| s.key.network == Network::Mattermost).count() > 1;
-                let title = div().min_w_0().truncate().type_title().text_color(theme::text()).child(name);
-                let title = if several {
-                    div()
-                        .id("mm-server")
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(28.))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar_state.slack_menu = !this.sidebar_state.slack_menu;
-                            cx.notify();
-                        }))
-                        .child(title)
-                        .child(glyph("icons/chevron-down.svg", 12., theme::text_faint()))
-                } else {
-                    div().id("mm-server").flex_1().min_w_0().child(title)
-                };
+                let title = div().flex_1().min_w_0().truncate().type_title().text_color(theme::text()).child(name);
                 strip
                     .child(network_icon(Network::Mattermost, 20.))
                     .child(title)

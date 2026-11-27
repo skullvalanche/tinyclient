@@ -46,6 +46,8 @@ pub enum Act {
     Friends,
     Requests,
     MoreDms,
+    /// Fold or open the list of servers.
+    Servers,
     MoreVoice,
     Archive,
     Calls,
@@ -197,6 +199,8 @@ pub struct Home {
     // The user's folds, for this session.
     pub dms_all: bool,
     pub voice_all: bool,
+    /// The user folded the servers away.
+    pub servers_folded: bool,
     pub chats_all: bool,
     pub meetings_open: bool,
     pub opened: HashSet<String>,
@@ -282,8 +286,12 @@ pub fn discord(home: &Home, spaces: &[Space], open_space: Option<&str>, unread: 
     }
     let servers = servers(spaces, &home.folders, &home.opened, open_space, unread);
     if !servers.is_empty() {
-        header(&mut out, "Servers");
-        out.extend(servers);
+        let folded = home.servers_folded && !unread;
+        let (icon, after) = if folded { ("icons/chevron-right.svg", servers.len().to_string()) } else { ("icons/chevron-down.svg", String::new()) };
+        out.push(Item::Action { act: Act::Servers, icon, words: "Servers".into(), after, dot: None });
+        if !folded {
+            out.extend(servers);
+        }
     }
     out
 }
@@ -615,7 +623,7 @@ mod tests {
             ..Home::for_network(Network::Discord)
         };
         let got = shape(&discord(&home, &spaces, None, false), &spaces);
-        assert_eq!(got, ["<Friends>", "<Discover>", "<Message requests>", "[In voice]", "v0", "v1", "v2", "<2 more>", "[Direct messages]", "ines", "kofi", "[Servers]", "moss"]);
+        assert_eq!(got, ["<Friends>", "<Discover>", "<Message requests>", "[In voice]", "v0", "v1", "v2", "<2 more>", "[Direct messages]", "ines", "kofi", "<Servers>", "moss"]);
         assert_eq!(shape(&discord(&home, &spaces, None, true), &spaces), ["[Direct messages]", "ines"]);
     }
 
@@ -630,7 +638,7 @@ mod tests {
         home.loaded = true;
         home.loaded_once = true;
         let ready = shape(&discord(&home, &spaces, None, false), &spaces);
-        assert_eq!(ready, ["<Friends>", "<Discover>", "[Direct messages]", "ines", "[Servers]", "moss"]);
+        assert_eq!(ready, ["<Friends>", "<Discover>", "[Direct messages]", "ines", "<Servers>", "moss"]);
         // Refreshes and sublist loading keep the cached home ready.
         home.epoch += 1;
         home.loaded = false;
@@ -638,10 +646,22 @@ mod tests {
     }
 
     #[test]
+    fn the_servers_fold_away_and_say_how_many_they_hold() {
+        let spaces = [space("moss", None, 0, false), space("fern", None, 0, false)];
+        let mut home = Home { loaded: true, loaded_once: true, ..Home::for_network(Network::Discord) };
+        assert_eq!(shape(&discord(&home, &spaces, None, false), &spaces), ["<Friends>", "<Discover>", "<Servers>", "moss", "fern"]);
+        home.servers_folded = true;
+        assert_eq!(shape(&discord(&home, &spaces, None, false), &spaces), ["<Friends>", "<Discover>", "<Servers>"]);
+        // The Unread segment lists only what has news, folded or not.
+        let news = [space("moss", None, 3, false)];
+        assert_eq!(shape(&discord(&home, &news, None, true), &news), ["<Servers>", "moss"]);
+    }
+
+    #[test]
     fn discord_shows_servers_after_a_completed_empty_chat_read() {
         let spaces = [space("moss", None, 0, false)];
         let home = Home { loaded: true, loaded_once: true, ..Home::for_network(Network::Discord) };
-        assert_eq!(shape(&discord(&home, &spaces, None, false), &spaces), ["<Friends>", "<Discover>", "[Servers]", "moss"]);
+        assert_eq!(shape(&discord(&home, &spaces, None, false), &spaces), ["<Friends>", "<Discover>", "<Servers>", "moss"]);
     }
 
     #[test]
