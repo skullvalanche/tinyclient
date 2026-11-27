@@ -391,6 +391,7 @@ impl Render for ConversationWindow {
             .flex()
             .flex_row()
             .bg(theme::canvas())
+            .text_color(theme::text())
             .child(
                 div()
                     .flex_1()
