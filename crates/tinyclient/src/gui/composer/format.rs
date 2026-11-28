@@ -254,6 +254,31 @@ pub(in crate::gui) fn paint(text: &str) -> Vec<Look> {
     flatten(&hits, text.len())
 }
 
+/// The lab's paste-link driver. A url pasted over a selection becomes `[label](url)` in a Slack,
+/// Telegram or Teams draft, and Slack and Telegram turn it into a link span on send. A build from
+/// before this never reaches it, so the window stays open and the scenario fails.
+pub(in crate::gui) fn prove_paste_link() -> Result<(), &'static str> {
+    if !(Markup::Slack.links() && Markup::Telegram.links() && Markup::Teams.links()) {
+        return Err("a url pasted over a selection is not a link on Slack, Telegram or Teams");
+    }
+    if Markup::Off.links() {
+        return Err("a field with no formatting turned a pasted url into a link");
+    }
+    let (linked, _) = mask_link("see docs now", 4..8, "https://example.com/a")
+        .ok_or("a url pasted over a selection did not become [text](url)")?;
+    for markup in [Markup::Slack, Markup::Telegram] {
+        let (text, spans) = markup.fold(linked.clone(), Vec::new());
+        let want = protocol::Style::Link { url: "https://example.com/a".into() };
+        if text != "see docs now" || !spans.iter().any(|span| span.style == want && (span.start, span.end) == (4, 8)) {
+            return Err("the pasted link did not become a link span on send");
+        }
+    }
+    if Markup::Teams.fold(linked.clone(), Vec::new()).0 != linked {
+        return Err("Teams lost the [text](url) its adapter reads");
+    }
+    Ok(())
+}
+
 /// The lab's toolbar driver. Slack, Telegram and Teams drafts get a formatting bar, each writing
 /// styles its own way, and the setting that hides the bar reads back. A build from before the
 /// bars never reaches it, so the window stays open and the scenario fails.
@@ -1477,6 +1502,11 @@ mod tests {
     #[test]
     fn the_lab_driver_passes() {
         prove_toolbars().unwrap();
+    }
+
+    #[test]
+    fn the_paste_link_lab_driver_passes() {
+        prove_paste_link().unwrap();
     }
 
     #[test]

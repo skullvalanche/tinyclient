@@ -1,0 +1,16 @@
+{
+  "id": "composer-paste-link",
+  "title": "A URL pasted over selected text becomes a link in Slack, Telegram and Teams drafts",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "not_applicable": {
+    "android": "The phone proof build does not run the desktop window. The same composer is what a phone draft uses.",
+    "ios": "The phone proof build does not run the desktop window. The same composer is what a phone draft uses."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 60
+}

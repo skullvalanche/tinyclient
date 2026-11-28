@@ -191,6 +191,12 @@ pub(crate) fn prove_composer_toolbars() -> Result<(), &'static str> {
     composer::format::prove_toolbars()
 }
 
+/// The lab's composer-paste-link driver. A url pasted over a selection becomes a link in Slack,
+/// Telegram and Teams drafts.
+pub(crate) fn prove_composer_paste_link() -> Result<(), &'static str> {
+    composer::format::prove_paste_link()
+}
+
 /// The lab's open-at-login driver. The row is there, off by default, and the switch writes and
 /// removes the entry the system reads at sign-in.
 pub(crate) fn prove_open_at_login() -> Result<(), &'static str> {
