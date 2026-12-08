@@ -23,6 +23,7 @@ mod live;
 mod markdown;
 mod model;
 mod names;
+mod shortcodes;
 pub mod signin;
 
 use super::{keep_connected, serve_commands, CatalogPage, Command, Context, Download, Failure, Refusal, Signed};
@@ -54,6 +55,8 @@ const KEEP: usize = 5000;
 const PACE: Duration = Duration::from_millis(150);
 /// Mattermost's default `MaxPostSize`, in characters. A server can set another.
 const TEXT_LIMIT: u32 = 16_383;
+/// The longest built-in Mattermost shortcode in its emoji data is 72 bytes.
+const MAX_EMOJI_NAME: usize = 80;
 
 /// One server and the token for it. The token is never in `Debug` or a log line.
 #[derive(Clone, Serialize, Deserialize)]
@@ -100,7 +103,7 @@ pub(super) fn safe_id(id: &str) -> bool {
 /// Whether a Mattermost emoji / reaction name is safe to place in a REST path segment.
 pub(super) fn safe_emoji_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 64
+        && name.len() <= MAX_EMOJI_NAME
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
 }
 
@@ -855,9 +858,8 @@ impl Mattermost {
         let name = match emoji.strip_prefix("emoji:") {
             Some(file) => file.split(':').next().unwrap_or_default().to_owned(),
             None if emoji.is_ascii() => emoji.trim_matches(':').to_owned(),
-            // A standard emoji goes by a name: Slack's table first, which also does skin tones, then
-            // the full Unicode list. Mattermost knows them by the same GitHub-style names.
-            None => match super::slack::emoji::name(emoji).or_else(|| standard_name(emoji)) {
+            // Mattermost has its own canonical shortcode for each standard emoji.
+            None => match mattermost_name(emoji) {
                 Some(name) => name,
                 None => return Err(Refusal::Refused("tinyclient does not know the name of that emoji yet.".to_owned())),
             },
@@ -924,6 +926,16 @@ fn standard_name(emoji: &str) -> Option<String> {
     let plain = |text: &str| text.replace('\u{fe0f}', "");
     let wanted = plain(emoji);
     names::NAMES.iter().find(|(glyph, _)| plain(glyph) == wanted).map(|(_, name)| (*name).to_owned())
+}
+
+/// A standard Mattermost shortcode, or one from the shared picker list for a newer emoji.
+fn standard_emoji(name: &str) -> Option<String> {
+    shortcodes::emoji(name).map(str::to_owned).or_else(|| super::slack::emoji::standard(name))
+}
+
+/// Mattermost's canonical shortcode for the selected glyph, falling back for newer picker entries.
+fn mattermost_name(emoji: &str) -> Option<String> {
+    shortcodes::name(emoji).map(str::to_owned).or_else(|| standard_name(emoji))
 }
 
 /// What a reaction here may be: any standard emoji, and any of the server's own.
@@ -1050,5 +1062,16 @@ mod name_tests {
         assert!(names::NAMES.len() > 1_850);
         assert!(names::NAMES.iter().all(|(glyph, name)| !glyph.is_empty() && !name.is_empty() && !name.contains(' ')));
         assert_eq!(standard_name("not an emoji"), None);
+    }
+
+    #[test]
+    fn mattermost_uses_its_canonical_shortcodes() {
+        assert_eq!(mattermost_name("🌬️").as_deref(), Some("wind_blowing_face"));
+        assert_eq!(standard_emoji("wind_blowing_face").as_deref(), Some("🌬️"));
+        assert_eq!(mattermost_name("😌").as_deref(), Some("relaxed"));
+        assert_eq!(standard_emoji("relaxed").as_deref(), Some("😌"));
+        assert_eq!(mattermost_name("🙁").as_deref(), Some("frowning_face"));
+        assert_eq!(standard_emoji("frowning_face").as_deref(), Some("🙁"));
+        assert!(safe_emoji_name("a_name_longer_than_the_old_limit_because_mattermost_has_long_names"));
     }
 }

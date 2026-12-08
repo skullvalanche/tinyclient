@@ -338,7 +338,7 @@ pub(super) fn reactions(all: &[Reacted], me: &str, custom: &dyn Fn(&str) -> Opti
         if !super::safe_emoji_name(&reacted.emoji_name) {
             continue;
         }
-        let standard = super::super::slack::emoji::standard(&reacted.emoji_name);
+        let standard = super::standard_emoji(&reacted.emoji_name);
         let file = if standard.is_none() { custom(&reacted.emoji_name) } else { None };
         let emoji = standard.unwrap_or_else(|| format!(":{}:", reacted.emoji_name));
         let at = match out.iter().position(|reaction| reaction.emoji == emoji) {

@@ -245,7 +245,7 @@ fn link(text: &str) -> Option<(&str, &str, usize)> {
 fn shortcode_name(text: &str) -> Option<(&str, usize)> {
     let name = text[1..].split(':').next()?;
     let closed = text[1 + name.len()..].starts_with(':');
-    if !closed || name.is_empty() || name.len() > 40 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c)) {
+    if !closed || name.is_empty() || name.len() > super::MAX_EMOJI_NAME || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c)) {
         return None;
     }
     Some((name, name.len() + 2))
@@ -254,7 +254,7 @@ fn shortcode_name(text: &str) -> Option<(&str, usize)> {
 /// `:name:` for a standard emoji, as the emoji, and how much it took.
 fn shortcode(text: &str) -> Option<(String, usize)> {
     let (name, used) = shortcode_name(text)?;
-    Some((super::super::slack::emoji::standard(name)?, used))
+    Some((super::standard_emoji(name)?, used))
 }
 
 fn bare_link(text: &str) -> usize {
@@ -334,6 +334,7 @@ mod tests {
     #[test]
     fn emoji_shortcodes_become_emoji_and_unknown_names_stay() {
         assert_eq!(read("hi :smile:", &none).0, "hi \u{1F604}");
+        assert_eq!(read("wind :wind_blowing_face:", &none).0, "wind 🌬️");
         assert_eq!(read("at 10:30:45 ok", &none).0, "at 10:30:45 ok");
         assert_eq!(read(":notanemojiname:", &none).0, ":notanemojiname:");
     }
