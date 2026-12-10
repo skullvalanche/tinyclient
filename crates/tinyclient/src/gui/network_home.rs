@@ -29,6 +29,7 @@ const ATTENTION_SHOWN: usize = 6;
 pub enum TimelineFilter {
     #[default]
     All,
+    Unmuted,
     Mentions,
     Unread,
     Channels,
@@ -39,6 +40,7 @@ impl TimelineFilter {
     fn label(self) -> &'static str {
         match self {
             TimelineFilter::All => "All",
+            TimelineFilter::Unmuted => "Unmuted",
             TimelineFilter::Mentions => "Mentions",
             TimelineFilter::Unread => "Unread",
             TimelineFilter::Channels => "Channels",
@@ -90,6 +92,7 @@ fn in_timeline(c: &Conversation) -> bool {
 fn matches(filter: TimelineFilter, c: &Conversation) -> bool {
     match filter {
         TimelineFilter::All => true,
+        TimelineFilter::Unmuted => !c.muted,
         TimelineFilter::Mentions => c.mentions > 0,
         TimelineFilter::Unread => c.unread > 0 || c.mentions > 0,
         TimelineFilter::Channels => !c.kind.is_direct(),
@@ -388,7 +391,7 @@ impl Shell {
             other => other,
         };
         let mut chips = div().flex().flex_wrap().gap(px(6.));
-        for candidate in [TimelineFilter::All, TimelineFilter::Mentions, TimelineFilter::Unread, TimelineFilter::Channels, TimelineFilter::Directs] {
+        for candidate in [TimelineFilter::All, TimelineFilter::Unmuted, TimelineFilter::Mentions, TimelineFilter::Unread, TimelineFilter::Channels, TimelineFilter::Directs] {
             if candidate == TimelineFilter::Channels && !has_channels {
                 continue;
             }
@@ -654,12 +657,14 @@ mod tests {
         let direct = with(&row("d", ConversationKind::Direct, 1), |c| c.unread = 2);
         let channel = with(&row("c", ConversationKind::Channel, 1), |c| c.mentions = 1);
         let quiet = row("q", ConversationKind::Channel, 1);
-        let all = [direct.clone(), channel.clone(), quiet.clone()];
+        let muted = with(&row("m", ConversationKind::Channel, 1), |c| (c.muted, c.unread) = (true, 3));
+        let all = [direct.clone(), channel.clone(), quiet.clone(), muted.clone()];
         let pick = |f| all.iter().filter(|c| matches(f, c)).map(|c| c.key.id.as_str()).collect::<Vec<_>>();
-        assert_eq!(pick(TimelineFilter::All), ["d", "c", "q"]);
+        assert_eq!(pick(TimelineFilter::All), ["d", "c", "q", "m"]);
+        assert_eq!(pick(TimelineFilter::Unmuted), ["d", "c", "q"]);
         assert_eq!(pick(TimelineFilter::Mentions), ["c"]);
-        assert_eq!(pick(TimelineFilter::Unread), ["d", "c"]);
-        assert_eq!(pick(TimelineFilter::Channels), ["c", "q"]);
+        assert_eq!(pick(TimelineFilter::Unread), ["d", "c", "m"]);
+        assert_eq!(pick(TimelineFilter::Channels), ["c", "q", "m"]);
         assert_eq!(pick(TimelineFilter::Directs), ["d"]);
     }
 
