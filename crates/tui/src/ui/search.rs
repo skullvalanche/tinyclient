@@ -1081,47 +1081,42 @@ fn entry_line(app: &App, entry: &Entry, width: usize, selected: bool) -> Line<'s
     Line::from(spans)
 }
 
-/// Draws the palette over the whole frame when it is open.
-pub fn draw(frame: &mut Frame, app: &App) {
+struct PaletteLayout {
+    rect: Rect,
+    inner: Rect,
+    entries: Vec<Entry>,
+    display: Vec<DisplayRow>,
+    top: usize,
+    list_h: usize,
+}
+
+fn rect_has(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x + rect.width
+        && row >= rect.y
+        && row < rect.y + rect.height
+}
+
+/// The overlay rectangle, its inside, visible rows and scroll top, shared by drawing,
+/// hit-testing and wheel scrolling so they cannot drift.
+fn palette_layout(app: &App) -> Option<PaletteLayout> {
     if !app.search.open {
-        return;
+        return None;
     }
-    let area = frame.area();
+    let area = Rect::new(0, 0, app.width, app.height);
     if area.width < 10 || area.height < 5 {
-        return;
+        return None;
     }
     let rect = palette_rect(app);
     if rect.width == 0 || rect.height == 0 {
-        return;
+        return None;
     }
-    frame.render_widget(Clear, rect);
-    let title = match app.search.mode {
-        Mode::All => " Command palette ",
-        Mode::Messages => " Search messages ",
-    };
-    let block = Block::bordered()
-        .title(title)
-        .border_style(Style::default().fg(Color::Cyan));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = ui::inner(rect);
     if inner.width == 0 || inner.height == 0 {
-        return;
+        return None;
     }
-    let width = usize::from(inner.width);
-    let input = Line::from(vec![
-        Span::styled(
-            "> ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(app.search.query.clone()),
-        Span::styled("▌", Style::default().fg(Color::Cyan)),
-    ]);
-    frame.render_widget(
-        Paragraph::new(input),
-        Rect::new(inner.x, inner.y, inner.width, 1),
-    );
     let entries = app.search.entries(app);
     let display = display_rows(&entries, app.search.mode);
     let list_h = usize::from(inner.height).saturating_sub(3);
@@ -1141,6 +1136,113 @@ pub fn draw(frame: &mut Frame, app: &App) {
             top = row + 1 - list_h;
         }
     }
+    Some(PaletteLayout {
+        rect,
+        inner,
+        entries,
+        display,
+        top,
+        list_h,
+    })
+}
+
+/// Clicks one visible palette entry, with the same confirmation rules as Enter.
+pub fn mouse_click(app: &mut App, col: u16, row: u16, now: Instant) -> bool {
+    let Some(layout) = palette_layout(app) else {
+        return false;
+    };
+    if !rect_has(layout.inner, col, row) {
+        return false;
+    }
+    let list_y = layout.inner.y + 2;
+    if row < list_y {
+        return false;
+    }
+    let offset = usize::from(row - list_y);
+    if offset >= layout.list_h {
+        return false;
+    }
+    let row_index = layout.top + offset;
+    let Some(DisplayRow::Entry(index)) = layout.display.get(row_index) else {
+        return false;
+    };
+    let index = *index;
+    if let Some(confirming) = app.search.confirm.clone() {
+        let same = matches!(
+            layout.entries.get(index),
+            Some(Entry::Person { person, .. }) if person.key == confirming.key
+        );
+        if same {
+            app.search.confirm = None;
+            close(app);
+            app.ask(
+                Tag::StartDirect {
+                    person: confirming.key.clone(),
+                },
+                Request::StartDirect {
+                    person: confirming.key,
+                },
+            );
+            return true;
+        }
+        app.search.confirm = None;
+    }
+    app.search.selected = index;
+    pick(app, now)
+}
+
+/// Scrolls the palette selection under the pointer; focus and any draft are untouched.
+pub fn mouse_wheel(app: &mut App, col: u16, row: u16, delta: isize) -> bool {
+    let Some(layout) = palette_layout(app) else {
+        return false;
+    };
+    if !rect_has(layout.rect, col, row) {
+        return false;
+    }
+    move_selection(app, delta);
+    true
+}
+
+/// Draws the palette over the whole frame when it is open.
+pub fn draw(frame: &mut Frame, app: &App) {
+    let Some(layout) = palette_layout(app) else {
+        return;
+    };
+    let rect = layout.rect;
+    let inner = layout.inner;
+    frame.render_widget(Clear, rect);
+    let title = match app.search.mode {
+        Mode::All => " Command palette ",
+        Mode::Messages => " Search messages ",
+    };
+    let block = Block::bordered()
+        .title(title)
+        .border_style(Style::default().fg(Color::Cyan));
+    frame.render_widget(block, rect);
+    let width = usize::from(inner.width);
+    let input = Line::from(vec![
+        Span::styled(
+            "> ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(app.search.query.clone()),
+        Span::styled("▌", Style::default().fg(Color::Cyan)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(input),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    let entries = &layout.entries;
+    let display = &layout.display;
+    let list_h = layout.list_h;
+    let top = layout.top;
+    let selected_index = if entries.is_empty() {
+        0
+    } else {
+        app.search.selected.min(entries.len() - 1)
+    };
     if inner.height >= 3 {
         let (status, status_style) = if let Some(person) = &app.search.confirm {
             (
@@ -2246,6 +2348,248 @@ mod tests {
             )),
             "an unknown space or thread row is refreshed through the open_key path"
         );
+    }
+
+
+    fn mouse_message(
+        kind: crossterm::event::MouseEventKind,
+        column: u16,
+        row: u16,
+    ) -> Msg {
+        Msg::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn click_point(app: &App, label: &str) -> (u16, u16) {
+        let layout = palette_layout(app).expect("palette layout");
+        let index = layout
+            .entries
+            .iter()
+            .position(|entry| match entry {
+                Entry::Command(command) => command.label == label,
+                Entry::Conversation(row) => row.title == label,
+                Entry::Person { person, .. } => {
+                    person.name == label || format!("New direct with {}", person.name) == label
+                }
+                Entry::Hit { hit, .. } => hit.snippet == label,
+            })
+            .unwrap_or_else(|| panic!("no entry {label:?}"));
+        let display_row = layout
+            .display
+            .iter()
+            .position(|row| matches!(row, DisplayRow::Entry(i) if *i == index))
+            .expect("entry row");
+        assert!(
+            display_row >= layout.top && display_row < layout.top + layout.list_h,
+            "entry {label:?} is visible"
+        );
+        (
+            layout.inner.x + 2,
+            layout.inner.y + 2 + (display_row - layout.top) as u16,
+        )
+    }
+
+    fn no_send_delete_or_direct(asks: &[crate::app::Ask]) -> bool {
+        asks.iter().all(|ask| {
+            !matches!(
+                ask.request,
+                Request::Send { .. }
+                    | Request::Delete { .. }
+                    | Request::Discard { .. }
+                    | Request::StartDirect { .. }
+            )
+        })
+    }
+
+    #[test]
+    fn mouse_click_on_a_palette_conversation_opens_it_through_open_key() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.accounts = vec![account(Network::Discord)];
+        let space = conversation_on(Network::Discord, "t99", "Thread in Driftwood");
+        let _ = app.drain_requests();
+        open_palette(&mut app, now);
+        let asks = app.drain_requests();
+        let find_tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::Find { .. }))
+            .map(|ask| ask.tag.clone())
+            .unwrap();
+        answer(
+            &mut app,
+            find_tag,
+            Response::Conversations {
+                conversations: vec![space.clone()],
+                total: 1,
+                counts: InboxCounts::default(),
+            },
+            now,
+        );
+        let (col, row) = click_point(&app, "Thread in Driftwood");
+        app.update(
+            mouse_message(
+                crossterm::event::MouseEventKind::Down(
+                    crossterm::event::MouseButton::Left,
+                ),
+                col,
+                row,
+            ),
+            now,
+        );
+        assert!(!app.search.open);
+        assert_eq!(
+            app.open.as_ref().map(|open| open.key.clone()),
+            Some(space.key.clone())
+        );
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Conversation { conversation } if *conversation == space.key
+        )));
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Messages { conversation, page: Page::Newest, .. } if *conversation == space.key
+        )));
+        assert!(no_send_delete_or_direct(&asks));
+    }
+
+    #[test]
+    fn mouse_click_on_a_new_person_asks_before_starting_a_direct_chat() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.accounts = vec![account(Network::Discord)];
+        let _ = app.drain_requests();
+        open_palette(&mut app, now);
+        type_text(&mut app, "bea", now);
+        app.on_timer(now + DEBOUNCE);
+        let asks = app.drain_requests();
+        let people = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::People { .. }))
+            .expect("people search")
+            .tag
+            .clone();
+        let find = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Find { .. }))
+            .expect("find")
+            .tag
+            .clone();
+        answer(
+            &mut app,
+            find,
+            Response::Conversations {
+                conversations: Vec::new(),
+                total: 0,
+                counts: InboxCounts::default(),
+            },
+            now,
+        );
+        let bea = Person::new(
+            Key {
+                network: Network::Discord,
+                account: "1".into(),
+                id: "bea".into(),
+            },
+            "Bea",
+        );
+        answer(
+            &mut app,
+            people,
+            Response::People {
+                people: vec![bea.clone()],
+                total: 1,
+                settled: Vec::new(),
+            },
+            now,
+        );
+        let (col, row) = click_point(&app, "New direct with Bea");
+        let click = || {
+            mouse_message(
+                crossterm::event::MouseEventKind::Down(
+                    crossterm::event::MouseButton::Left,
+                ),
+                col,
+                row,
+            )
+        };
+        let _ = app.drain_requests();
+        // First click only asks; nothing is started.
+        app.update(click(), now);
+        assert!(app.search.open);
+        assert!(app.search.confirm.is_some());
+        let asks = app.drain_requests();
+        assert!(asks.iter().all(|ask| !matches!(ask.request, Request::StartDirect { .. })));
+        // Clicking the same entry again confirms, just like the second Enter.
+        app.update(click(), now);
+        assert!(!app.search.open);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::StartDirect { person } if person == &bea.key
+        )));
+        assert!(asks.iter().all(|ask| !matches!(
+            ask.request,
+            Request::Send { .. } | Request::Delete { .. } | Request::Discard { .. }
+        )));
+    }
+
+    #[test]
+    fn mouse_wheel_in_the_palette_moves_selection_without_touching_query_focus_or_draft() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.accounts = vec![account(Network::Discord)];
+        let first = conversation_on(Network::Discord, "c1", "Ada");
+        app.inbox.rows = vec![first.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(first.clone(), now);
+        let conv_key = first.key.clone();
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key(KeyCode::Enter, KeyModifiers::NONE)), now);
+        app.update(Msg::Paste("keep me".into()), now);
+        assert!(app.composer.is_focused_for(&conv_key));
+        let _ = app.drain_requests();
+        open_palette(&mut app, now);
+        let asks = app.drain_requests();
+        let find_tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::Find { .. }))
+            .map(|ask| ask.tag.clone())
+            .unwrap();
+        answer(
+            &mut app,
+            find_tag,
+            Response::Conversations {
+                conversations: vec![
+                    first.clone(),
+                    conversation_on(Network::Discord, "c2", "Grace"),
+                ],
+                total: 2,
+                counts: InboxCounts::default(),
+            },
+            now,
+        );
+        let layout = palette_layout(&app).unwrap();
+        let before = app.search.selected;
+        let col = layout.inner.x + 2;
+        let row = layout.inner.y + 3;
+        let _ = app.drain_requests();
+        let changed = app.update(
+            mouse_message(crossterm::event::MouseEventKind::ScrollDown, col, row),
+            now,
+        );
+        assert!(changed);
+        assert!(app.search.selected > before);
+        assert_eq!(app.search.query, "");
+        assert!(app.search.open);
+        assert!(app.composer.is_focused_for(&conv_key));
+        assert_eq!(app.composer_draft(&conv_key).as_deref(), Some("keep me"));
+        let asks = app.drain_requests();
+        assert!(no_send_delete_or_direct(&asks));
     }
 
 }

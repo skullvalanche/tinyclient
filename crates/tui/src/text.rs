@@ -517,6 +517,20 @@ fn hidden_style() -> TuiStyle {
     TuiStyle::default().fg(HIDDEN).bg(HIDDEN)
 }
 
+/// Whether display column `col` of a laid-out line is a covered spoiler.
+pub fn hidden_spoiler_at(line: &Line, col: usize) -> bool {
+    let hidden = hidden_style();
+    let mut used = 0usize;
+    for span in &line.spans {
+        let width = display_width(&span.content);
+        if col >= used && col < used + width {
+            return span.style.fg == hidden.fg && span.style.bg == hidden.bg;
+        }
+        used += width;
+    }
+    false
+}
+
 fn run_style(run: &Run, base: TuiStyle, show_spoilers: bool) -> TuiStyle {
     let mut style = base;
     if run.bold {

@@ -14,7 +14,7 @@ messages.
   a sent message is on screen, and the message pane is actually visible: never while the
   palette or the picker covers it. When focus is unknown no `MarkRead` is sent. `Watching`
   carries the same focus truth and only the visible rows and conversation.
-- Nothing is sent, reacted to, edited or deleted without an explicit key press. Picking an
+- Nothing is sent, reacted to, edited or deleted without an explicit key press or click. Picking an
   emoji in the picker inserts it into the composer draft; picking a sticker or GIF closes the
   picker and opens a visible confirmation in the composer (`Send this? It is not sent until
   you confirm.`) and only `y`, `Y` or `Enter` sends it. Any other key cancels the confirmation
@@ -62,6 +62,44 @@ Watch requests are debounced in `App` (`WATCH_QUIET` 200 ms, at most `WATCH_LATE
 event loop has no polling timer. `App::next_deadline` only reports deadlines that are genuinely
 pending: typing expiry, the 5-minute `active` idle drop, the pending watch send, composer
 drafts/typing and the picker/palette search debounce.
+
+## Mouse
+
+Mouse capture is on while the client runs (enabled at startup and disabled on normal exit, quit
+and panic restore). With mouse capture on, iTerm2's normal click-and-drag text selection is
+taken by the app; hold **Option** while dragging to select text the terminal's normal way. This
+is the expected iTerm2 behaviour and is **not** something that was observed in iTerm2 while
+building this.
+
+- A click never sends a message, deletes or discards a message, or starts a direct chat without
+  the same explicit confirmation the keyboard requires. Clicking a sticker or GIF in the
+  composer picker opens the same visible send confirmation (only `y`/`Y`/`Enter` sends).
+  Clicking a new person in the palette only opens the visible StartDirect confirmation prompt;
+  clicking the same entry again confirms, like the second `Enter`. Clicking a reaction chip or
+  a reaction-picker entry sends `React` directly, which is an explicit reaction action.
+- Click a network row in the Networks pane to filter the Inbox to it; click the active network
+  again to show all networks (same `App::set_inbox_filter` as `Option`+number).
+- Click an Inbox row or a navigation row (Home, Folders, Spaces, Tree, Threads, Topics) to
+  select and open it through the same path as `Enter`. Headers and empty space do nothing.
+- Click inside the composer to focus it. It never sends and never cancels a confirmation.
+- Click a message line to select that message. Click a covered spoiler to reveal spoilers in
+  the conversation (`show_spoilers`, the same state `s` toggles). Click a reaction chip to
+  toggle that reaction on its message.
+- Click a palette entry to run/open it with the same rules as `Enter`. Click a picker cell or
+  list row to choose it (reaction picker reacts; composer picker inserts emoji, or opens the
+  send confirmation for a sticker/GIF).
+- The mouse wheel scrolls the pane under the pointer. Over the message pane it scrolls three
+  lines per notch through the same scroll path as the keys, including loading older pages when
+  near the top and MarkRead gating. Over the Inbox or a navigation list it moves the selection
+  three rows per notch; over the palette one entry per notch; over the open picker one grid row
+  or list item per notch. It never moves keyboard focus, never opens a conversation, and never
+  touches the composer draft.
+- Hit-testing uses the same layout functions the drawing uses (shared row/top calculations,
+  shared message layout and viewport range, shared picker and palette geometry), so drawing and
+  clicks cannot drift.
+- Mouse movement, hover, drag (without a button-down click) and button release change nothing,
+  return false from `App::update` and cause no redraw: idle and hover write zero bytes to the
+  terminal.
 
 ## Complete key table
 
@@ -216,6 +254,6 @@ picker and the palette those keys are text (see the key table).
 - `cargo test -p tinyclient-tui` covers wrapping, rich text and media layout, key decoding and
   text-input typing, inbox filtering and watching, navigation, composer send/reply/edit/delete/
   draft/retry, picker/reactions, palette routing and search, `MarkRead` gating under overlays,
-  composer draft isolation across jumps/filters/navigation, and layout with ratatui's
-  `TestBackend`. The demo chatd test in `client.rs` runs when `chatd` has been built beside the
+  composer draft isolation across jumps/filters/navigation, mouse clicks/wheel/hover hit-testing
+  and its safety rules, and layout with ratatui's `TestBackend`. The demo chatd test in `client.rs` runs when `chatd` has been built beside the
   test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.

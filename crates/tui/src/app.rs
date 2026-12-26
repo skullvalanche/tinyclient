@@ -13,7 +13,9 @@ use crate::ui;
 use crate::ui::composer::Composer;
 use crate::ui::messages;
 use crate::ui::search;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use protocol::{
     AccountKey, CatalogKind, Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key,
     Keychain, Message, Network, NetworkStatus, Page, Request, Response, SendState, Typist,
@@ -166,6 +168,7 @@ pub enum Msg {
         result: Result<Box<Response>, ClientError>,
     },
     Paste(String),
+    Mouse(MouseEvent),
 }
 
 /// One request the app wants sent to chatd.
@@ -552,6 +555,7 @@ impl App {
                 true
             }
             Msg::Paste(text) => self.on_paste(text, now),
+            Msg::Mouse(mouse) => self.on_mouse(mouse, now),
             Msg::Media(event) => self.media.on_event(event),
             Msg::Answer { tag, result } => match result {
                 Ok(response) => self.on_answer(tag, Ok(*response), now),
@@ -755,6 +759,173 @@ impl App {
             KeyAction::OpenComposerPicker => self.open_composer_picker() || self.notice.is_some() || dirty,
             KeyAction::None => dirty,
         }
+    }
+
+    /// Handles one mouse event. Movement, hover, drag and button release change nothing and
+    /// return false so the loop neither redraws nor writes anything.
+    fn on_mouse(&mut self, mouse: MouseEvent, now: Instant) -> bool {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.on_mouse_click(mouse.column, mouse.row, now)
+            }
+            MouseEventKind::ScrollUp => self.on_mouse_wheel(mouse.column, mouse.row, -1, now),
+            MouseEventKind::ScrollDown => self.on_mouse_wheel(mouse.column, mouse.row, 1, now),
+            _ => false,
+        }
+    }
+
+    fn on_mouse_click(&mut self, col: u16, row: u16, now: Instant) -> bool {
+        let mut dirty = self.notice.take().is_some();
+        self.touch_input(now);
+        if self.search.open {
+            return search::mouse_click(self, col, row, now) || dirty;
+        }
+        if self.picker.is_open() {
+            if !self
+                .picker
+                .overlay_contains(col, row, self.width, self.height)
+            {
+                return dirty;
+            }
+            let outcome = self.picker.click(col, row, self.width, self.height);
+            for (tag, request) in outcome.asks {
+                self.ask(tag, request);
+            }
+            if let Some((message_id, picked)) = outcome.react {
+                dirty |= ui::picker::apply_reaction_choice(self, &message_id, picked);
+            }
+            if let Some(picked) = self.take_picker_choice() {
+                dirty |= self.apply_composer_pick(picked, now);
+            }
+            if let Some(words) = outcome.notice {
+                self.notice = Some(words);
+                dirty = true;
+            }
+            return dirty || outcome.dirty;
+        }
+        let panes = ui::panes(self.width, self.height);
+        if panes.too_small {
+            return dirty;
+        }
+        if point_in(panes.networks, col, row) {
+            if let Some(network) = ui::sidebar::network_at(self, panes.networks, col, row) {
+                let target = if self.inbox.network == Some(network) {
+                    None
+                } else {
+                    Some(network)
+                };
+                return self.set_inbox_filter(target, now) || dirty;
+            }
+            return dirty;
+        }
+        if point_in(panes.conversations, col, row) {
+            if self.nav.is_inbox() {
+                if let Some(index) =
+                    ui::sidebar::inbox_row_at(self, panes.conversations, col, row)
+                {
+                    let moved = self.select_inbox_to(index, now);
+                    if let Some(conversation) = self.inbox.rows.get(self.inbox.selected).cloned()
+                    {
+                        self.open_conversation(conversation, now);
+                        return true;
+                    }
+                    return moved || dirty;
+                }
+            } else if let Some(index) =
+                ui::sidebar::nav_row_at(self, panes.conversations, col, row)
+            {
+                let changed = self.nav_click_row(index, now);
+                return changed || dirty;
+            }
+            return dirty;
+        }
+        if point_in(panes.messages, col, row) {
+            match ui::messages::click_target(self, panes.messages, col, row) {
+                Some(ui::messages::MessageClick::Spoiler) => {
+                    if !self.show_spoilers {
+                        self.show_spoilers = true;
+                        return true;
+                    }
+                    return dirty;
+                }
+                Some(ui::messages::MessageClick::Reaction {
+                    message_id,
+                    reaction,
+                }) => {
+                    let picked = picked_for_reaction(&reaction);
+                    let changed =
+                        ui::picker::apply_reaction_choice(self, &message_id, picked);
+                    return changed || dirty;
+                }
+                Some(ui::messages::MessageClick::Select(message_id)) => {
+                    if let Some(open) = &self.open {
+                        let key = open.key.clone();
+                        let changed = self.picker.select_message(&key, message_id);
+                        return changed || dirty;
+                    }
+                    return dirty;
+                }
+                None => return dirty,
+            }
+        }
+        if point_in(panes.composer, col, row) {
+            if self.open.is_some() && !self.composer.has_confirm() {
+                return self.focus_composer(now) || dirty;
+            }
+            return dirty;
+        }
+        dirty
+    }
+
+    fn on_mouse_wheel(&mut self, col: u16, row: u16, delta: isize, now: Instant) -> bool {
+        const WHEEL_LINES: usize = 3;
+        const WHEEL_ROWS: isize = 3;
+        let mut dirty = self.notice.take().is_some();
+        self.touch_input(now);
+        if self.search.open {
+            return search::mouse_wheel(self, col, row, delta) || dirty;
+        }
+        if self.picker.is_open() {
+            if !self
+                .picker
+                .overlay_contains(col, row, self.width, self.height)
+            {
+                return dirty;
+            }
+            let outcome = self
+                .picker
+                .wheel(col, row, self.width, self.height, delta);
+            for (tag, request) in outcome.asks {
+                self.ask(tag, request);
+            }
+            if let Some(words) = outcome.notice {
+                self.notice = Some(words);
+                dirty = true;
+            }
+            return dirty || outcome.dirty;
+        }
+        let panes = ui::panes(self.width, self.height);
+        if panes.too_small {
+            return dirty;
+        }
+        if point_in(panes.conversations, col, row) {
+            let step = if delta >= 0 { WHEEL_ROWS } else { -WHEEL_ROWS };
+            let changed = if self.nav.is_inbox() {
+                self.select_inbox_step(step, now)
+            } else {
+                self.nav_select_step(step, now)
+            };
+            return changed || dirty;
+        }
+        if point_in(panes.messages, col, row) {
+            let changed = if delta < 0 {
+                self.scroll_messages_up(WHEEL_LINES, now)
+            } else {
+                self.scroll_messages_down(WHEEL_LINES, now)
+            };
+            return changed || dirty;
+        }
+        dirty
     }
 
     fn on_focus(&mut self, focused: bool, now: Instant) -> bool {
@@ -1987,6 +2158,31 @@ fn active_typists(typists: Vec<Typist>, now: Instant) -> Vec<ActiveTypist> {
         .collect()
 }
 
+fn point_in(rect: ratatui::layout::Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x + rect.width
+        && row >= rect.y
+        && row < rect.y + rect.height
+}
+
+fn picked_for_reaction(reaction: &protocol::Reaction) -> ui::picker::Picked {
+    if reaction.emoji.starts_with(':') {
+        ui::picker::Picked::Custom {
+            name: reaction.emoji.clone(),
+            id: reaction
+                .file
+                .as_ref()
+                .map(|file| file.id.clone())
+                .unwrap_or_default(),
+            animated: false,
+        }
+    } else {
+        ui::picker::Picked::Emoji(reaction.emoji.clone())
+    }
+}
+
 fn action_of(tag: &Tag) -> &'static str {
     match tag {
         Tag::Status => "check the connection",
@@ -2038,7 +2234,7 @@ pub fn error_words(action: &str, code: ErrorCode, detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use protocol::{ConversationKind, Network};
 
     fn key_event(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -2875,6 +3071,350 @@ mod tests {
             })
             .expect("send");
         assert_eq!(sent, (alpha_key, "half typed".to_owned()));
+    }
+
+
+    fn click_msg(col: u16, row: u16) -> Msg {
+        Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn wheel_msg(col: u16, row: u16, down: bool) -> Msg {
+        Msg::Mouse(MouseEvent {
+            kind: if down {
+                MouseEventKind::ScrollDown
+            } else {
+                MouseEventKind::ScrollUp
+            },
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn mouse_app(messages: Vec<Message>) -> (App, Key, Instant) {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = FocusState::Focused;
+        app.accounts = vec![account(Network::Discord)];
+        let row = conversation("General");
+        let key = row.key.clone();
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row, now);
+        let _ = app.drain_requests();
+        app.apply_newest(key.clone(), messages, None, false, false, now);
+        let _ = app.drain_requests();
+        (app, key, now)
+    }
+
+    fn no_send_delete_or_direct(asks: &[Ask]) -> bool {
+        asks.iter().all(|ask| {
+            !matches!(
+                ask.request,
+                Request::Send { .. }
+                    | Request::Delete { .. }
+                    | Request::Discard { .. }
+                    | Request::StartDirect { .. }
+            )
+        })
+    }
+
+    #[test]
+    fn mouse_click_filters_a_network_and_clicking_the_active_one_clears_it() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.connection = Connection::Live { started: 1 };
+        app.accounts = vec![account(Network::Slack), account(Network::Discord)];
+        let panes = ui::panes(app.width, app.height);
+        let numbered = app.numbered_networks();
+        let index = numbered
+            .iter()
+            .position(|(network, _)| *network == Network::Discord)
+            .unwrap();
+        let col = panes.networks.x + 2;
+        let row = panes.networks.y + 1 + index as u16;
+        let _ = app.drain_requests();
+        app.update(click_msg(col, row), now);
+        assert_eq!(app.inbox.network, Some(Network::Discord));
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            ask.request,
+            Request::Inbox { network: Some(Network::Discord), .. }
+        )));
+        assert!(no_send_delete_or_direct(&asks));
+        // Clicking the active network again shows all networks.
+        app.update(click_msg(col, row), now);
+        assert_eq!(app.inbox.network, None);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            ask.request,
+            Request::Inbox { network: None, .. }
+        )));
+        assert!(no_send_delete_or_direct(&asks));
+    }
+
+    #[test]
+    fn mouse_click_opens_an_inbox_row_and_keeps_the_other_draft_parked() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = FocusState::Focused;
+        app.accounts = vec![account(Network::Discord)];
+        let alpha = conversation("Alpha");
+        let beta = conversation("Beta");
+        let alpha_key = alpha.key.clone();
+        let beta_key = beta.key.clone();
+        app.inbox.rows = vec![alpha.clone(), beta.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(alpha.clone(), now);
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        app.update(Msg::Paste("half typed".into()), now);
+        let panes = ui::panes(app.width, app.height);
+        let inner = ui::inner(panes.conversations);
+        let _ = app.drain_requests();
+        // Row 1 is Beta.
+        app.update(click_msg(inner.x + 2, inner.y + 1), now);
+        assert_eq!(app.open.as_ref().unwrap().key, beta_key);
+        assert_eq!(app.composer_draft(&alpha_key).as_deref(), Some("half typed"));
+        assert!(!app.composer.focused);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Messages { conversation, page: Page::Newest, .. } if *conversation == beta_key
+        )));
+        assert!(no_send_delete_or_direct(&asks));
+    }
+
+    #[test]
+    fn mouse_click_in_the_composer_only_focuses_it() {
+        let now = Instant::now();
+        let (mut app, key, _) = mouse_app(vec![Message::plain("m1", "Ada", "hello", 1, false)]);
+        let panes = ui::panes(app.width, app.height);
+        let col = panes.composer.x + 2;
+        let row = panes.composer.y + 2;
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        app.update(Msg::Paste("draft".into()), now);
+        app.update(Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)), now);
+        assert!(!app.composer.is_focused_for(&key));
+        let _ = app.drain_requests();
+        app.update(click_msg(col, row), now);
+        assert_eq!(app.key_context(), KeyContext::Composer);
+        assert!(app.composer.is_focused_for(&key));
+        assert_eq!(app.composer_draft(&key).as_deref(), Some("draft"));
+        let asks = app.drain_requests();
+        assert!(no_send_delete_or_direct(&asks));
+    }
+
+    fn app_layout(app: &App) -> messages::MessageLayout {
+        let panes = ui::panes(app.width, app.height);
+        let inner = ui::inner(panes.messages);
+        let pane = app.open.as_ref().unwrap();
+        let opts = messages::LayoutOptions {
+            show_spoilers: app.show_spoilers,
+            media: Some(&app.media),
+            account: Some(pane.key.account()),
+        };
+        messages::layout_with(&pane.messages, usize::from(inner.width), unix_now(), &opts)
+    }
+
+    #[test]
+    fn mouse_click_selects_a_message_reveals_a_spoiler_and_toggles_a_reaction() {
+        let now = Instant::now();
+        let mut secret = Message::plain("m2", "Ada", "before secret after", 2, false);
+        secret.spans = vec![protocol::Span {
+            start: 7,
+            end: 13,
+            style: protocol::Style::Spoiler,
+        }];
+        let mut reacted = Message::plain("m3", "Ada", "nice", 3, false);
+        reacted.reactions = vec![protocol::Reaction {
+            emoji: "👍".into(),
+            count: 1,
+            mine: false,
+            ..protocol::Reaction::default()
+        }];
+        let (mut app, key, _) = mouse_app(vec![
+            Message::plain("m1", "Ada", "hello", 1, false),
+            secret,
+            reacted,
+        ]);
+        let panes = ui::panes(app.width, app.height);
+        let inner = ui::inner(panes.messages);
+        let laid = app_layout(&app);
+        let _ = app.drain_requests();
+
+        // Click a line of m1 selects it.
+        let line = laid
+            .line_messages
+            .iter()
+            .position(|index| index.is_some_and(|i| app.open.as_ref().unwrap().messages[i].id == "m1"))
+            .unwrap();
+        app.update(click_msg(inner.x + 1, inner.y + line as u16), now);
+        assert_eq!(app.picker.selected_message_id(&key), Some("m1"));
+        let asks = app.drain_requests();
+        assert!(no_send_delete_or_direct(&asks));
+
+        // Click the hidden spoiler reveals it; it does not send or delete.
+        let spoiler_line = laid
+            .line_messages
+            .iter()
+            .position(|index| index.is_some_and(|i| app.open.as_ref().unwrap().messages[i].id == "m2"))
+            .and_then(|_| {
+                (0..laid.lines.len()).find(|line| {
+                    (0..usize::from(inner.width))
+                        .any(|col| crate::text::hidden_spoiler_at(&laid.lines[*line], col))
+                })
+            })
+            .expect("hidden spoiler line");
+        let spoiler_col = (0..usize::from(inner.width))
+            .find(|col| crate::text::hidden_spoiler_at(&laid.lines[spoiler_line], *col))
+            .unwrap();
+        assert!(!app.show_spoilers);
+        app.update(
+            click_msg(inner.x + spoiler_col as u16, inner.y + spoiler_line as u16),
+            now,
+        );
+        assert!(app.show_spoilers);
+        let asks = app.drain_requests();
+        assert!(no_send_delete_or_direct(&asks));
+
+        // Click the reaction chip toggles mine on: React, no Send/Delete.
+        let laid = app_layout(&app);
+        let chip_line = laid
+            .line_reactions
+            .iter()
+            .position(|chips| !chips.is_empty())
+            .expect("reaction line");
+        let chip = &laid.line_reactions[chip_line][0];
+        app.update(
+            click_msg(inner.x + chip.start as u16, inner.y + chip_line as u16),
+            now,
+        );
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::React { message_id, emoji, on: true, .. }
+                if message_id == "m3" && emoji == "👍"
+        )));
+        assert!(no_send_delete_or_direct(&asks));
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_messages_pages_back_and_keeps_focus_and_draft() {
+        let now = Instant::now();
+        let messages: Vec<Message> = (0..40)
+            .map(|i| Message::plain(format!("m{i}"), "Ada", format!("line {i}"), i, false))
+            .collect();
+        let (mut app, key, _) = mouse_app(messages);
+        app.open.as_mut().unwrap().older = true;
+        app.open.as_mut().unwrap().offset_from_bottom = 0;
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        app.update(Msg::Paste("still typing".into()), now);
+        let panes = ui::panes(app.width, app.height);
+        let col = panes.messages.x + 3;
+        let row = panes.messages.y + 3;
+        let _ = app.drain_requests();
+        app.update(wheel_msg(col, row, false), now);
+        assert!(app.open.as_ref().unwrap().offset_from_bottom > 0);
+        assert!(app.composer.is_focused_for(&key));
+        assert_eq!(app.composer_draft(&key).as_deref(), Some("still typing"));
+        let asks = app.drain_requests();
+        assert!(no_send_delete_or_direct(&asks));
+
+        // Keep wheeling up until the top pages back older messages as the keys do.
+        let mut older_asked = false;
+        for _ in 0..200 {
+            app.update(wheel_msg(col, row, false), now);
+            let asks = app.drain_requests();
+            assert!(no_send_delete_or_direct(&asks));
+            if asks.iter().any(|ask| matches!(
+                &ask.request,
+                Request::Messages { conversation, page: Page::Before { .. }, .. }
+                    if *conversation == key
+            )) {
+                older_asked = true;
+                break;
+            }
+        }
+        assert!(older_asked, "wheel up pages back older messages");
+        assert!(app.composer.is_focused_for(&key));
+        assert_eq!(app.composer_draft(&key).as_deref(), Some("still typing"));
+        let before = app.open.as_ref().unwrap().offset_from_bottom;
+        app.update(wheel_msg(col, row, true), now);
+        assert!(app.open.as_ref().unwrap().offset_from_bottom < before);
+        assert!(app.composer.is_focused_for(&key));
+        assert_eq!(app.composer_draft(&key).as_deref(), Some("still typing"));
+    }
+
+    #[test]
+    fn mouse_wheel_over_the_inbox_scrolls_rows_without_moving_focus_or_losing_the_draft() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = FocusState::Focused;
+        app.accounts = vec![account(Network::Discord)];
+        let rows: Vec<Conversation> = (0..8)
+            .map(|i| conversation(&format!("Chat {i}")))
+            .collect();
+        let alpha = rows[0].clone();
+        let alpha_key = alpha.key.clone();
+        app.inbox.rows = rows;
+        app.inbox.loaded = true;
+        app.open_conversation(alpha.clone(), now);
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        app.update(Msg::Paste("draft stays".into()), now);
+        let panes = ui::panes(app.width, app.height);
+        let inner = ui::inner(panes.conversations);
+        let _ = app.drain_requests();
+        assert_eq!(app.inbox.selected, 0);
+        app.update(wheel_msg(inner.x + 2, inner.y + 2, true), now);
+        assert_eq!(app.inbox.selected, 3);
+        assert_eq!(app.open.as_ref().unwrap().key, alpha_key);
+        assert_eq!(app.key_context(), KeyContext::Composer);
+        assert!(app.composer.is_focused_for(&alpha_key));
+        assert_eq!(app.composer_draft(&alpha_key).as_deref(), Some("draft stays"));
+        let asks = app.drain_requests();
+        assert!(no_send_delete_or_direct(&asks));
+    }
+
+    #[test]
+    fn mouse_movement_and_release_do_nothing_and_never_redraw() {
+        let (mut app, key, now) = mouse_app(vec![Message::plain("m1", "Ada", "hello", 1, false)]);
+        app.notice = Some("still here".into());
+        let panes = ui::panes(app.width, app.height);
+        let col = panes.messages.x + 2;
+        let row = panes.messages.y + 2;
+        let _ = app.drain_requests();
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Down(MouseButton::Right),
+        ] {
+            let dirty = app.update(
+                Msg::Mouse(MouseEvent {
+                    kind,
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                now,
+            );
+            assert!(!dirty, "{kind:?} must not ask for a redraw");
+        }
+        assert_eq!(app.notice.as_deref(), Some("still here"));
+        assert_eq!(app.composer_draft(&key).as_deref(), Some(""));
+        assert!(app.drain_requests().is_empty());
+        assert!(app.picker.selected_message_id(&app.open.as_ref().unwrap().key).is_none());
     }
 
 }

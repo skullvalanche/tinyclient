@@ -190,6 +190,44 @@ fn overlay_rect(width: u16, height: u16) -> Rect {
     Rect::new(x, y, w.min(width), h.min(body_height.max(1)))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PickerGeometry {
+    rect: Rect,
+    inner: Rect,
+    grid: Rect,
+}
+
+fn rect_has(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x + rect.width
+        && row >= rect.y
+        && row < rect.y + rect.height
+}
+
+/// The overlay, its inside and the grid/list area inside it. Drawing and mouse hit-testing both
+/// use this one computation.
+fn picker_geometry(width: u16, height: u16, tabs: usize) -> Option<PickerGeometry> {
+    let rect = overlay_rect(width, height);
+    if rect.width < 4 || rect.height < 4 {
+        return None;
+    }
+    let inner = crate::ui::inner(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+    let mut y = inner.y;
+    if tabs > 1 {
+        y += 1;
+    }
+    y += 1;
+    let footer_y = inner.y + inner.height.saturating_sub(1);
+    let grid_height = footer_y.saturating_sub(y);
+    let grid = Rect::new(inner.x, y, inner.width, grid_height);
+    Some(PickerGeometry { rect, inner, grid })
+}
+
 fn layout_metrics(width: u16, height: u16, tabs: usize) -> (usize, usize) {
     let inner = crate::ui::inner(overlay_rect(width, height));
     let columns = (usize::from(inner.width) / CELL_WIDTH).max(1);
@@ -262,9 +300,21 @@ fn selectable(message: &protocol::Message) -> bool {
     message.kind != MessageKind::System && !message.deleted
 }
 
-/// The line of reaction chips under a message. Mine are in brackets and bright so the picker's
-/// toggle-off is easy to find. A custom emoji shows its `:name:` until task A draws the picture.
-pub fn reaction_line(reactions: &[Reaction], width: usize) -> Option<Line<'static>> {
+/// One clickable reaction chip on a laid-out reaction line, in display columns.
+#[derive(Debug, Clone)]
+pub(crate) struct ReactionChip {
+    pub start: usize,
+    pub end: usize,
+    pub reaction: Reaction,
+}
+
+/// The line of reaction chips under a message, with the column ranges of each chip for clicks.
+/// Mine are in brackets and bright so the picker's toggle-off is easy to find. A custom emoji
+/// shows its `:name:` until media draws the picture.
+pub(crate) fn reaction_line_with_chips(
+    reactions: &[Reaction],
+    width: usize,
+) -> Option<(Line<'static>, Vec<ReactionChip>)> {
     if width == 0 || reactions.is_empty() {
         return None;
     }
@@ -275,6 +325,7 @@ pub fn reaction_line(reactions: &[Reaction], width: usize) -> Option<Line<'stati
         spans.push(Span::raw(indent));
     }
     let mut any = false;
+    let mut hit_chips = Vec::new();
     for reaction in reactions {
         let raw = if reaction.emoji.starts_with(':') {
             reaction.emoji.clone()
@@ -317,6 +368,16 @@ pub fn reaction_line(reactions: &[Reaction], width: usize) -> Option<Line<'stati
             } else {
                 Style::default().fg(Color::Gray)
             };
+            let leading = if any { 2 } else { 0 };
+            let chip_start = used + leading.min(shown_width);
+            let chip_end = used + shown_width;
+            if chip_end > chip_start {
+                hit_chips.push(ReactionChip {
+                    start: chip_start,
+                    end: chip_end,
+                    reaction: reaction.clone(),
+                });
+            }
             spans.push(Span::styled(shown, style));
             used += shown_width;
             any = true;
@@ -328,7 +389,12 @@ pub fn reaction_line(reactions: &[Reaction], width: usize) -> Option<Line<'stati
             break;
         }
     }
-    any.then(|| Line::from(spans))
+    any.then(|| (Line::from(spans), hit_chips))
+}
+
+#[allow(dead_code)]
+pub fn reaction_line(reactions: &[Reaction], width: usize) -> Option<Line<'static>> {
+    reaction_line_with_chips(reactions, width).map(|(line, _)| line)
 }
 
 impl Picker {
@@ -1131,6 +1197,78 @@ impl Picker {
         }
     }
 
+    /// Clicks a cell or list row in the picker, using the same geometry and selection as drawing.
+    fn click_at(&mut self, col: u16, row: u16, width: u16, height: u16) -> InnerOutcome {
+        let Some(geo) = picker_geometry(width, height, self.setup.tabs.len()) else {
+            return InnerOutcome::default();
+        };
+        if !rect_has(geo.grid, col, row) {
+            return InnerOutcome::default();
+        }
+        let offset = usize::from(row - geo.grid.y);
+        let visible = usize::from(geo.grid.height);
+        match self.tab {
+            Tab::Emoji => {
+                let start = self.emoji_scroll.min(self.rows.len().saturating_sub(visible));
+                let row_index = start + offset;
+                let col_index = usize::from(col - geo.grid.x) / CELL_WIDTH;
+                let width_cells = match self.rows.get(row_index) {
+                    Some(emoji::Row::Cells(cells)) => cells.len(),
+                    _ => return InnerOutcome::default(),
+                };
+                if col_index >= width_cells {
+                    return InnerOutcome::default();
+                }
+                self.selected = Some((row_index, col_index));
+                self.choose()
+            }
+            Tab::Gifs | Tab::Stickers => {
+                let state = self.catalog(self.tab);
+                let start = state.scroll.min(state.items.len().saturating_sub(visible));
+                let index = start + offset;
+                if index >= state.items.len() {
+                    return InnerOutcome::default();
+                }
+                self.catalog_mut(self.tab).selected = index;
+                self.choose()
+            }
+        }
+    }
+
+    /// Scrolls the picker grid/list under the pointer without closing or choosing anything.
+    fn wheel_at(
+        &mut self,
+        col: u16,
+        row: u16,
+        width: u16,
+        height: u16,
+        delta: isize,
+    ) -> InnerOutcome {
+        let Some(geo) = picker_geometry(width, height, self.setup.tabs.len()) else {
+            return InnerOutcome::default();
+        };
+        if !rect_has(geo.rect, col, row) {
+            return InnerOutcome::default();
+        }
+        match self.tab {
+            Tab::Emoji => {
+                self.move_emoji(0, delta);
+                InnerOutcome {
+                    dirty: true,
+                    ..InnerOutcome::default()
+                }
+            }
+            Tab::Gifs | Tab::Stickers => {
+                let asks = self.move_catalog(delta);
+                InnerOutcome {
+                    dirty: true,
+                    asks,
+                    ..InnerOutcome::default()
+                }
+            }
+        }
+    }
+
     fn resize(&mut self, width: u16, height: u16) {
         let (columns, rows) = layout_metrics(width, height, self.setup.tabs.len());
         if columns != self.columns {
@@ -1636,17 +1774,14 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let Some(picker) = app.picker.picker.as_ref() else {
         return;
     };
-    let rect = overlay_rect(area.width, area.height);
-    if rect.width < 4 || rect.height < 4 {
+    let Some(geo) = picker_geometry(area.width, area.height, picker.setup.tabs.len()) else {
         return;
-    }
+    };
+    let rect = geo.rect;
+    let inner = geo.inner;
     frame.render_widget(Clear, rect);
     let block = Block::bordered().title(picker.title_line());
-    let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
     let width = usize::from(inner.width);
     let mut y = inner.y;
     if picker.setup.tabs.len() > 1 {
@@ -1681,14 +1816,11 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(Span::styled(text::truncate(&search, width), search_style)),
         Rect::new(inner.x, y, inner.width, 1),
     );
-    y += 1;
     let footer_y = inner.y + inner.height.saturating_sub(1);
-    let grid_height = footer_y.saturating_sub(y);
-    if grid_height > 0 {
-        let grid = Rect::new(inner.x, y, inner.width, grid_height);
+    if geo.grid.height > 0 {
         match picker.tab {
-            Tab::Emoji => picker.draw_emoji_grid(frame, app, grid),
-            Tab::Gifs | Tab::Stickers => picker.draw_catalog_list(frame, app, grid),
+            Tab::Emoji => picker.draw_emoji_grid(frame, app, geo.grid),
+            Tab::Gifs | Tab::Stickers => picker.draw_catalog_list(frame, app, geo.grid),
         }
     }
     let footer = picker.footer_words();
@@ -1805,17 +1937,7 @@ impl PickerState {
         self.picker.as_ref().and_then(|picker| picker.pending.map(|(at, _)| at))
     }
 
-    pub fn on_key(
-        &mut self,
-        key: KeyEvent,
-        now: Instant,
-        width: u16,
-        height: u16,
-    ) -> PickerOutcome {
-        let Some(picker) = self.picker.as_mut() else {
-            return PickerOutcome::default();
-        };
-        let inner = picker.handle_key(key, now, width, height);
+    fn settle(&mut self, inner: InnerOutcome) -> PickerOutcome {
         let mut outcome = PickerOutcome {
             dirty: inner.dirty,
             asks: inner.asks,
@@ -1825,19 +1947,87 @@ impl PickerState {
         if !inner.close {
             return outcome;
         }
-        let purpose = picker.setup.purpose.clone();
+        let purpose = self.picker.as_ref().map(|picker| picker.setup.purpose.clone());
         if let Some(picked) = inner.picked {
             match purpose {
-                Purpose::Reaction { message_id, .. } => {
+                Some(Purpose::Reaction { message_id, .. }) => {
                     outcome.react = Some((message_id, picked));
                 }
-                Purpose::Composer => {
+                Some(Purpose::Composer) => {
                     self.composer_choice = Some(picked);
                 }
+                None => {}
             }
         }
         self.picker = None;
         outcome
+    }
+
+    pub fn on_key(
+        &mut self,
+        key: KeyEvent,
+        now: Instant,
+        width: u16,
+        height: u16,
+    ) -> PickerOutcome {
+        let inner = {
+            let Some(picker) = self.picker.as_mut() else {
+                return PickerOutcome::default();
+            };
+            picker.handle_key(key, now, width, height)
+        };
+        self.settle(inner)
+    }
+
+    pub fn click(&mut self, col: u16, row: u16, width: u16, height: u16) -> PickerOutcome {
+        let inner = {
+            let Some(picker) = self.picker.as_mut() else {
+                return PickerOutcome::default();
+            };
+            picker.click_at(col, row, width, height)
+        };
+        self.settle(inner)
+    }
+
+    pub fn wheel(
+        &mut self,
+        col: u16,
+        row: u16,
+        width: u16,
+        height: u16,
+        delta: isize,
+    ) -> PickerOutcome {
+        let inner = {
+            let Some(picker) = self.picker.as_mut() else {
+                return PickerOutcome::default();
+            };
+            picker.wheel_at(col, row, width, height, delta)
+        };
+        PickerOutcome {
+            dirty: inner.dirty,
+            asks: inner.asks,
+            react: None,
+            notice: inner.notice,
+        }
+    }
+
+    pub fn overlay_contains(&self, col: u16, row: u16, width: u16, height: u16) -> bool {
+        let Some(picker) = self.picker.as_ref() else {
+            return false;
+        };
+        picker_geometry(width, height, picker.setup.tabs.len())
+            .is_some_and(|geo| rect_has(geo.rect, col, row))
+    }
+
+    pub fn select_message(&mut self, conversation: &Key, message_id: String) -> bool {
+        let changed = self.selected.as_ref().is_none_or(|selected| {
+            selected.conversation != *conversation || selected.message_id != message_id
+        });
+        self.selected = Some(SelectedMessage {
+            conversation: conversation.clone(),
+            message_id,
+        });
+        changed
     }
 
     pub fn on_timer(&mut self, now: Instant) -> PickerOutcome {
@@ -2869,6 +3059,169 @@ mod tests {
             "the visible custom emoji picture is fetched: {:?}",
             asks.iter().map(|ask| &ask.request).collect::<Vec<_>>()
         );
+    }
+
+
+    fn mouse(
+        kind: crossterm::event::MouseEventKind,
+        column: u16,
+        row: u16,
+    ) -> Msg {
+        Msg::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn click_at(app: &mut App, column: u16, row: u16, now: Instant) -> bool {
+        app.update(
+            mouse(
+                crossterm::event::MouseEventKind::Down(
+                    crossterm::event::MouseButton::Left,
+                ),
+                column,
+                row,
+            ),
+            now,
+        )
+    }
+
+    fn no_send_delete_or_direct(asks: &[crate::app::Ask]) -> bool {
+        asks.iter().all(|ask| {
+            !matches!(
+                ask.request,
+                Request::Send { .. }
+                    | Request::Delete { .. }
+                    | Request::Discard { .. }
+                    | Request::StartDirect { .. }
+            )
+        })
+    }
+
+    #[test]
+    fn mouse_click_on_a_reaction_picker_cell_reacts() {
+        let messages = vec![Message::plain("m1", "Yusuf", "hello", 1, false)];
+        let (mut app, now) = app_with(Network::Discord, Capabilities::default(), messages);
+        let _ = app.drain_requests();
+        press(&mut app, KeyCode::Char('+'), KeyModifiers::SHIFT, now);
+        let _ = app.drain_requests();
+        for c in "thumbsup".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE, now);
+        }
+        let picker = app.picker.picker.as_ref().unwrap();
+        let (row_index, col) = find_emoji_position(picker, "👍").expect("thumbsup cell");
+        let geo = picker_geometry(app.width, app.height, picker.setup.tabs.len()).unwrap();
+        let visible = usize::from(geo.grid.height);
+        let start = picker.emoji_scroll.min(picker.rows.len().saturating_sub(visible));
+        assert!(row_index >= start && row_index < start + visible);
+        let x = geo.grid.x + (col as u16) * CELL_WIDTH as u16 + 1;
+        let y = geo.grid.y + (row_index - start) as u16;
+        let _ = app.drain_requests();
+        assert!(click_at(&mut app, x, y, now));
+        assert!(!app.picker.is_open());
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::React { message_id, emoji, on: true, .. }
+                if message_id == "m1" && emoji == "👍"
+        )));
+        assert!(no_send_delete_or_direct(&asks));
+    }
+
+    #[test]
+    fn mouse_click_in_the_composer_picker_inserts_emoji_and_confirms_gifs() {
+        let can = Capabilities {
+            gifs: true,
+            ..Capabilities::default()
+        };
+        let (mut app, now) = app_with(Network::Discord, can, Vec::new());
+        let key = app.open.as_ref().unwrap().key.clone();
+        let _ = app.drain_requests();
+        assert!(open_for_composer(&mut app));
+        let _ = app.drain_requests();
+        for c in "thumbsup".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE, now);
+        }
+        let picker = app.picker.picker.as_ref().unwrap();
+        let (row_index, col) = find_emoji_position(picker, "👍").expect("thumbsup cell");
+        let geo = picker_geometry(app.width, app.height, picker.setup.tabs.len()).unwrap();
+        let visible = usize::from(geo.grid.height);
+        let start = picker.emoji_scroll.min(picker.rows.len().saturating_sub(visible));
+        let x = geo.grid.x + (col as u16) * CELL_WIDTH as u16 + 1;
+        let y = geo.grid.y + (row_index - start) as u16;
+        assert!(click_at(&mut app, x, y, now));
+        assert!(!app.picker.is_open());
+        assert_eq!(app.composer_draft(&key).as_deref(), Some("👍"));
+        assert!(app.composer.focused);
+        let asks = app.drain_requests();
+        assert!(no_send_delete_or_direct(&asks));
+        assert!(asks.iter().all(|ask| !matches!(ask.request, Request::React { .. })));
+
+        // Clicking a GIF entry asks to confirm before anything sends.
+        assert!(open_for_composer(&mut app));
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        let ask = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Catalog { kind: CatalogKind::Gifs, .. }))
+            .expect("GIF catalog asked");
+        app.update(
+            Msg::Answer {
+                tag: ask.tag.clone(),
+                result: Ok(Box::new(Response::Catalog {
+                    items: vec![CatalogItem {
+                        id: "gif-9".into(),
+                        name: "Dancing Cat".into(),
+                        file: None,
+                        pack: String::new(),
+                        animated: true,
+                        set: String::new(),
+                        locked: false,
+                    }],
+                    cursor: None,
+                })),
+            },
+            now,
+        );
+        let geo = picker_geometry(app.width, app.height, 2).unwrap();
+        let _ = app.drain_requests();
+        assert!(click_at(&mut app, geo.grid.x + 1, geo.grid.y, now));
+        assert!(!app.picker.is_open());
+        assert!(app.composer.has_confirm(), "picking a GIF waits for confirmation");
+        let asks = app.drain_requests();
+        assert!(no_send_delete_or_direct(&asks));
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE, now);
+        assert!(!app.composer.has_confirm());
+        let asks = app.drain_requests();
+        assert!(no_send_delete_or_direct(&asks));
+    }
+
+    #[test]
+    fn mouse_wheel_in_the_picker_moves_selection_without_closing_or_changing_focus() {
+        let (mut app, now) = app_with(Network::Discord, Capabilities::default(), Vec::new());
+        let key = app.open.as_ref().unwrap().key.clone();
+        let _ = app.drain_requests();
+        assert!(open_for_composer(&mut app));
+        let _ = app.drain_requests();
+        let geo = picker_geometry(app.width, app.height, 1).unwrap();
+        let before = app.picker.picker.as_ref().unwrap().selected;
+        let x = geo.grid.x + 2;
+        let y = geo.grid.y + 1;
+        let changed = app.update(
+            mouse(crossterm::event::MouseEventKind::ScrollDown, x, y),
+            now,
+        );
+        assert!(changed);
+        assert!(app.picker.is_open());
+        let after = app.picker.picker.as_ref().unwrap().selected;
+        assert_ne!(before, after);
+        assert!(!app.composer.focused);
+        assert_eq!(app.composer_draft(&key), None);
+        let asks = app.drain_requests();
+        assert!(no_send_delete_or_direct(&asks));
+        assert!(asks.iter().all(|ask| !matches!(ask.request, Request::React { .. })));
     }
 
 }

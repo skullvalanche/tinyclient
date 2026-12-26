@@ -306,6 +306,59 @@ pub fn draw_inbox(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn list_top(scroll: usize, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        scroll.min(len - 1)
+    }
+}
+
+fn point_in_inner(area: Rect, col: u16, row: u16) -> Option<(Rect, usize, usize)> {
+    let inner = super::inner(area);
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+    if col < inner.x || col >= inner.right() || row < inner.y || row >= inner.bottom() {
+        return None;
+    }
+    Some((inner, usize::from(col - inner.x), usize::from(row - inner.y)))
+}
+
+/// The network row under a point in the Networks pane, using the same rows and order as
+/// `draw_networks`.
+pub fn network_at(app: &App, area: Rect, col: u16, row: u16) -> Option<Network> {
+    let (_, _, offset) = point_in_inner(area, col, row)?;
+    app.numbered_networks()
+        .get(offset)
+        .map(|(network, _)| *network)
+}
+
+/// The Inbox row index under a point in the conversations pane, using the same top and row
+/// mapping as `draw_inbox_list`.
+pub fn inbox_row_at(app: &App, area: Rect, col: u16, row: u16) -> Option<usize> {
+    if !app.nav.is_inbox() {
+        return None;
+    }
+    let (_, _, offset) = point_in_inner(area, col, row)?;
+    let top = list_top(app.inbox.scroll, app.inbox.rows.len());
+    let index = top + offset;
+    (index < app.inbox.rows.len()).then_some(index)
+}
+
+/// The navigation row index under a point in the conversations pane, using the same top and
+/// row mapping as `draw_nav`.
+pub fn nav_row_at(app: &App, area: Rect, col: u16, row: u16) -> Option<usize> {
+    if app.nav.is_inbox() {
+        return None;
+    }
+    let (_, _, offset) = point_in_inner(area, col, row)?;
+    let rows = nav_rows(app);
+    let top = list_top(app.nav.scroll, rows.len());
+    let index = top + offset;
+    (index < rows.len()).then_some(index)
+}
+
 fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::bordered().title(inbox_title(app));
     let inner = block.inner(area);
@@ -332,7 +385,7 @@ fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let selected = app.inbox.selected.min(app.inbox.rows.len() - 1);
-    let top = app.inbox.scroll.min(app.inbox.rows.len().saturating_sub(1));
+    let top = list_top(app.inbox.scroll, app.inbox.rows.len());
     for row in 0..height {
         let index = top + row;
         let Some(conversation) = app.inbox.rows.get(index) else {
@@ -777,7 +830,7 @@ fn draw_nav(frame: &mut Frame, app: &App, area: Rect) {
     }
     let height = usize::from(inner.height);
     let selected = app.nav.selected.min(rows.len() - 1);
-    let top = app.nav.scroll.min(rows.len().saturating_sub(1));
+    let top = list_top(app.nav.scroll, rows.len());
     for row in 0..height {
         let index = top + row;
         let Some(entry) = rows.get(index) else {
@@ -1417,6 +1470,20 @@ impl App {
             return false;
         };
         self.nav_select_to(last, now)
+    }
+
+    /// Clicks one navigation row: selects it when it is selectable and opens it exactly as
+    /// Enter does. Headers and empty space do nothing.
+    pub(crate) fn nav_click_row(&mut self, index: usize, now: Instant) -> bool {
+        let rows = nav_rows(self);
+        let Some(row) = rows.get(index) else {
+            return false;
+        };
+        if !row.selectable() {
+            return false;
+        }
+        let moved = self.nav_select_to(index, now);
+        self.nav_open_selected(now) || moved
     }
 
     pub(crate) fn nav_open_selected(&mut self, now: Instant) -> bool {
@@ -2885,4 +2952,54 @@ mod tests {
         assert!(screen.contains("@ 4 Yusuf"), "{screen}");
         let _ = now;
     }
+
+    #[test]
+    fn click_on_a_nav_row_selects_and_opens_it_like_enter() {
+        let now = Instant::now();
+        let mut app = test_app();
+        let discord = app.accounts[0].key.clone();
+        let space = Key::new(&discord, "s1");
+        app.nav.view = View::Threads {
+            space: space.clone(),
+            name: "Driftwood".into(),
+        };
+        app.nav.epoch = 1;
+        app.nav.conv_loaded = true;
+        app.nav.conversations = vec![
+            conversation(&discord, "t1", ConversationKind::Thread, "Thread one"),
+            conversation(&discord, "t2", ConversationKind::Thread, "Thread two"),
+        ];
+        let _ = clamp_nav(&mut app);
+        let _ = app.drain_requests();
+        let panes = crate::ui::panes(app.width, app.height);
+        let inner = crate::ui::inner(panes.conversations);
+        // The second visible row is Thread two.
+        app.update(
+            Msg::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(
+                    crossterm::event::MouseButton::Left,
+                ),
+                column: inner.x + 2,
+                row: inner.y + 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            now,
+        );
+        let opened = app.open.as_ref().expect("a conversation opened");
+        assert_eq!(opened.key.id, "t2");
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Messages { conversation, page: protocol::Page::Newest, .. }
+                if conversation.id == "t2"
+        )));
+        assert!(asks.iter().all(|ask| !matches!(
+            ask.request,
+            Request::Send { .. }
+                | Request::Delete { .. }
+                | Request::Discard { .. }
+                | Request::StartDirect { .. }
+        )));
+    }
+
 }

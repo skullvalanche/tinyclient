@@ -16,8 +16,8 @@ mod ui;
 use app::{App, Msg};
 use crossterm::cursor::Show;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
-    Event,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event,
 };
 use crossterm::terminal::{
     disable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate, LeaveAlternateScreen,
@@ -45,7 +45,8 @@ fn main() -> io::Result<()> {
     if let Err(err) = execute!(
         io::stdout(),
         EnableFocusChange,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        EnableMouseCapture
     ) {
         restore_terminal();
         return Err(err);
@@ -172,7 +173,11 @@ fn spawn_input(tx: mpsc::Sender<Msg>) {
                         break;
                     }
                 }
-                Ok(_) => {}
+                Ok(Event::Mouse(mouse)) => {
+                    if tx.send(Msg::Mouse(mouse)).is_err() {
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         });
@@ -198,6 +203,7 @@ fn restore_terminal() {
         EndSynchronizedUpdate,
         DisableBracketedPaste,
         DisableFocusChange,
+        DisableMouseCapture,
         LeaveAlternateScreen,
         Show
     );

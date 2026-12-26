@@ -42,6 +42,8 @@ pub struct MessageLayout {
     pub line_emoji_files: Vec<Vec<MediaFile>>,
     /// Image boxes for visual attachments.
     pub boxes: Vec<MediaBox>,
+    /// Clickable reaction chips on each line, in display columns.
+    pub line_reactions: Vec<Vec<crate::ui::picker::ReactionChip>>,
 }
 
 /// What `layout_with` needs besides the messages and width.
@@ -137,6 +139,7 @@ fn push_line(
     out.line_messages.push(message);
     out.line_emojis.push(emojis);
     out.line_emoji_files.push(emoji_files);
+    out.line_reactions.push(Vec::new());
 }
 
 fn push_blank(out: &mut MessageLayout) {
@@ -258,8 +261,13 @@ pub fn layout_with(
                 }
             }
         }
-        if let Some(line) = crate::ui::picker::reaction_line(&message.reactions, width) {
+        if let Some((line, chips)) =
+            crate::ui::picker::reaction_line_with_chips(&message.reactions, width)
+        {
             push_line(&mut out, line, Vec::new(), Vec::new(), Some(index));
+            if let Some(last) = out.line_reactions.last_mut() {
+                *last = chips;
+            }
         }
         previous = Some(message);
     }
@@ -363,6 +371,96 @@ fn unix_now() -> i64 {
         .map_or(0, |duration| duration.as_secs() as i64)
 }
 
+fn layout_for_pane(app: &App, pane: &OpenConversation, width: usize) -> MessageLayout {
+    let opts = LayoutOptions {
+        show_spoilers: app.show_spoilers,
+        media: Some(&app.media),
+        account: Some(pane.key.account()),
+    };
+    layout_with(&pane.messages, width, unix_now(), &opts)
+}
+
+/// The half-open line range `[start, end)` on screen, the same for drawing, MarkRead and clicks.
+fn viewport_bounds(
+    total: usize,
+    height: usize,
+    offset_from_bottom: usize,
+) -> (usize, usize) {
+    let offset = offset_from_bottom.min(total.saturating_sub(height));
+    let end = total.saturating_sub(offset);
+    let start = end.saturating_sub(height);
+    (start, end)
+}
+
+/// What a click at a screen cell inside the message pane hits.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MessageClick {
+    /// Select this message.
+    Select(String),
+    /// Reveal spoilers by clicking a covered spoiler.
+    Spoiler,
+    /// Toggle this reaction on the message that owns the clicked chip.
+    Reaction {
+        message_id: String,
+        reaction: protocol::Reaction,
+    },
+}
+
+fn rect_has(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x + rect.width
+        && row >= rect.y
+        && row < rect.y + rect.height
+}
+
+/// Hit-tests a message pane point using the same layout, viewport range and media state the
+/// drawing uses.
+pub fn click_target(app: &App, area: Rect, col: u16, row: u16) -> Option<MessageClick> {
+    let inner = crate::ui::inner(area);
+    if !rect_has(inner, col, row) {
+        return None;
+    }
+    let pane = app.open.as_ref()?;
+    if !pane.loaded || pane.messages.is_empty() {
+        return None;
+    }
+    let laid = layout_for_pane(app, pane, usize::from(inner.width));
+    let (start, end) = viewport_bounds(
+        laid.lines.len(),
+        usize::from(inner.height),
+        pane.offset_from_bottom,
+    );
+    let line_index = start + usize::from(row - inner.y);
+    if line_index >= end {
+        return None;
+    }
+    let col_index = usize::from(col - inner.x);
+    let line = laid.lines.get(line_index)?;
+    if text::hidden_spoiler_at(line, col_index) {
+        return Some(MessageClick::Spoiler);
+    }
+    if let Some(chips) = laid.line_reactions.get(line_index) {
+        for chip in chips {
+            if col_index >= chip.start && col_index < chip.end {
+                let message_index = laid.line_messages.get(line_index).copied().flatten()?;
+                let message = pane.messages.get(message_index)?;
+                return Some(MessageClick::Reaction {
+                    message_id: message.id.clone(),
+                    reaction: chip.reaction.clone(),
+                });
+            }
+        }
+    }
+    let message_index = laid.line_messages.get(line_index).copied().flatten()?;
+    let message = pane.messages.get(message_index)?;
+    if message.kind == MessageKind::System || message.deleted {
+        return None;
+    }
+    Some(MessageClick::Select(message.id.clone()))
+}
+
 pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let title = app
         .open
@@ -398,22 +496,10 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let account = pane.key.account();
-    let opts = LayoutOptions {
-        show_spoilers: app.show_spoilers,
-        media: Some(&app.media),
-        account: Some(account.clone()),
-    };
-    let laid = layout_with(
-        &pane.messages,
-        usize::from(inner.width),
-        unix_now(),
-        &opts,
-    );
+    let laid = layout_for_pane(app, pane, usize::from(inner.width));
     let total = laid.lines.len();
     let height = usize::from(inner.height);
-    let offset = pane.offset_from_bottom.min(total.saturating_sub(height));
-    let end = total.saturating_sub(offset);
-    let start = end.saturating_sub(height);
+    let (start, end) = viewport_bounds(total, height, pane.offset_from_bottom);
     let selected = app
         .picker
         .selected_message_id(&pane.key)
