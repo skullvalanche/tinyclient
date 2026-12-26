@@ -10,7 +10,7 @@ use crate::app::{App, Connection, Tag};
 use crate::text;
 use protocol::{
     AccountKey, AccountStatus, Badge, Conversation, ConversationKind, Folder, Group, InboxCounts,
-    Key, Link, Network, Request, Shelf, Space, TopicSort, PAGE_LIMIT, ROWS_WATCHED,
+    InboxFilter, Key, Link, Network, Request, Shelf, Space, TopicSort, PAGE_LIMIT, ROWS_WATCHED,
 };
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -465,6 +465,82 @@ pub fn inbox_title(app: &App) -> String {
     }
 }
 
+/// The clickable All / Unread control on the Inbox title line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxFilterTarget {
+    All,
+    Unread,
+}
+
+struct FilterCell {
+    target: InboxFilterTarget,
+    start: usize,
+    end: usize,
+}
+
+fn inbox_header(app: &App) -> (Line<'static>, Vec<FilterCell>) {
+    let base = inbox_title(app).trim_end().to_owned();
+    let all_label = if app.inbox.filter == InboxFilter::All {
+        "[All]"
+    } else {
+        "All"
+    };
+    let unread_text = format!("Unread {}", app.inbox.counts.unread);
+    let unread_label = if app.inbox.filter == InboxFilter::Unread {
+        format!("[{unread_text}]")
+    } else {
+        unread_text
+    };
+    let mut cells = Vec::new();
+    let mut col = text::display_width(&base) + 2;
+    let mut spans = vec![Span::raw(format!("{base}  "))];
+    for (target, label, active) in [
+        (InboxFilterTarget::All, all_label, app.inbox.filter == InboxFilter::All),
+        (
+            InboxFilterTarget::Unread,
+            unread_label.as_str(),
+            app.inbox.filter == InboxFilter::Unread,
+        ),
+    ] {
+        let width = text::display_width(label);
+        cells.push(FilterCell {
+            target,
+            start: col,
+            end: col + width,
+        });
+        let style = if active {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        spans.push(Span::styled(label.to_owned(), style));
+        spans.push(Span::raw("  "));
+        col += width + 2;
+    }
+    (Line::from(spans), cells)
+}
+
+/// The All / Unread control under a point on the Inbox title line.
+pub fn inbox_filter_at(
+    app: &App,
+    area: Rect,
+    col: u16,
+    row: u16,
+) -> Option<InboxFilterTarget> {
+    if !app.nav.is_inbox() || row != area.y || col <= area.x || col + 1 >= area.right() {
+        return None;
+    }
+    let (_, cells) = inbox_header(app);
+    let inside = usize::from(col - area.x - 1);
+    cells
+        .into_iter()
+        .find(|cell| inside >= cell.start && inside < cell.end)
+        .map(|cell| cell.target)
+}
+
 fn network_suffix(app: &App, network: Network) -> String {
     match app.network_number(network) {
         Some(number) => format!(" · {number} {}", network.label()),
@@ -563,7 +639,8 @@ pub fn nav_row_at(app: &App, area: Rect, col: u16, row: u16) -> Option<usize> {
 }
 
 fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(inbox_title(app));
+    let (title, _) = inbox_header(app);
+    let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -2134,6 +2211,54 @@ mod tests {
             status_until: None,
             can: Default::default(),
             send_as: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn inbox_title_shows_and_clicks_all_unread_filter_with_unread_count() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.accounts = vec![account(Network::Discord)];
+        app.inbox.counts.unread = 3;
+        app.inbox.loaded = true;
+        let panes = crate::ui::panes_for(&app);
+        let (_, screen) = bar_screen(&app, 80, 24);
+        let title_row = screen.lines().nth(1).unwrap_or("");
+        assert!(title_row.contains("[All]"), "{title_row:?}");
+        assert!(title_row.contains("Unread 3"), "{title_row:?}");
+        let col = title_row.find("Unread 3").unwrap() as u16;
+        app.update(click(col, 1), now);
+        assert_eq!(app.inbox.filter, protocol::InboxFilter::Unread);
+        assert_eq!(app.sidebar_area_filter_at(&panes, col, 1), Some(InboxFilterTarget::Unread));
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            ask.request,
+            Request::Inbox {
+                filter: protocol::InboxFilter::Unread,
+                ..
+            }
+        )));
+        let (_, screen) = bar_screen(&app, 80, 24);
+        let title_row = screen.lines().nth(1).unwrap_or("");
+        assert!(title_row.contains("[Unread 3]"), "{title_row:?}");
+        let all_col = title_row.find("All").unwrap() as u16;
+        assert_eq!(
+            app.sidebar_area_filter_at(&panes, all_col, 1),
+            Some(InboxFilterTarget::All)
+        );
+        app.update(click(all_col, 1), now);
+        assert_eq!(app.inbox.filter, protocol::InboxFilter::All);
+    }
+
+    impl App {
+        fn sidebar_area_filter_at(
+            &self,
+            panes: &crate::ui::Panes,
+            col: u16,
+            row: u16,
+        ) -> Option<InboxFilterTarget> {
+            inbox_filter_at(self, panes.conversations, col, row)
         }
     }
 

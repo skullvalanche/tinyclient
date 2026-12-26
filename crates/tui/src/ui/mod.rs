@@ -290,7 +290,7 @@ fn right_words(app: &App) -> (String, Style) {
     }
     let hint = match app.key_context() {
         KeyContext::Inbox => {
-            "j/k move  Enter open  Ctrl+K  n home  f folders  s spaces  Option+1-9 filter  Option+0 all  r retry  q quit"
+            "j/k move  Enter open  Ctrl+K  u unread  n home  f folders  s spaces  Option+1-9 filter  Option+0 all  r retry  q quit"
         }
         KeyContext::Conversation if app.effective_focus_pane() == crate::app::FocusPane::Thread => {
             "j/k scroll  Ctrl+T conversation  Ctrl+K  Ctrl+O emoji  i write  Esc close thread  q quit"

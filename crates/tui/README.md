@@ -99,6 +99,9 @@ building this.
 - Click an entry in the network bar across the top to filter the Inbox to it (same
   `App::set_inbox_filter` as its number key); click `0 All` to show all networks. Clicking the
   active network again is the same as pressing its number again: it keeps that filter.
+- Click `All` or `Unread N` on the Inbox title line to choose that Inbox filter; the active one is
+  highlighted and bracketed and `N` is the unread count. It combines with the network filter and
+  does not close an open conversation.
 - Click an Inbox row or a navigation row (Home, Folders, Spaces, Tree, Threads, Topics) to
   select and open it through the same path as `Enter`. Headers and empty space do nothing.
 - Click inside the conversation composer or the thread composer to focus that box; the focused
@@ -177,6 +180,7 @@ a conversation); within one pane every key has one meaning.
 | `g` / `Home`, `G` / `End` | First / last selectable row. |
 | `Enter`, `l`, `Right` | Open the selected conversation, folder, Space, group, Threads or Topics view. |
 | `Space` | Collapse/expand the selected group. |
+| `u` | Toggle the Inbox between `All` and `Unread`; works with the network filter and keeps an open conversation open. |
 | `n` | Browse the network Home. |
 | `f` | Browse Folders. |
 | `s` | Browse Spaces. |
@@ -341,6 +345,13 @@ than hiding rows locally, clears the cursor and scroll, reloads the first page, 
 `Watching.rows`, and leaves an open conversation open. The Inbox title also shows the active
 filter. Clicking a bar entry applies its filter; clicking `0 All` clears it.
 
+`u` toggles the Inbox's `All` / `Unread` filter, and the title line shows both choices with the
+unread count and highlights the active one. The toggle is sent to chatd as `InboxFilter::Unread`
+(or `All`) together with the network filter; it stays selected across live updates, reconnects,
+paging, network-filter changes and MarkRead while a conversation is open. A row that is read while
+open stays in the Unread list with its badge cleared until the filter changes, so neither the
+selection nor the open conversation jumps.
+
 Real Alt+digit events work in both panes. iTerm2's default Option setting composes characters
 instead of sending Alt: on a US layout Option+1..9 and Option+0 produce `¡ ™ £ ¢ ∞ § ¶ • ª º`,
 which are accepted as the filter keys only while no text input has focus. Plain digits 0-9 are
@@ -355,7 +366,7 @@ picker and the palette those keys are text (see the key table).
   draft/retry, picker/reactions, palette routing and search, `MarkRead` gating under overlays,
   composer draft isolation across jumps/filters/navigation, mouse clicks/wheel/hover
   hit-testing and its safety rules, drag-to-resize column widths, saved-width parsing and
-  clamping, opening links and files with their scheme/file-type/masked-link/option-like guards,
+  clamping, the Inbox All/Unread toggle, opening links and files with their scheme/file-type/masked-link/option-like guards,
   the chooser, fetch-then-open and failures, and layout with ratatui's `TestBackend`
   (including the network bar's content, clicks and narrow-width shortening). The demo chatd test in `client.rs` runs when `chatd` has been built beside the
   test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.

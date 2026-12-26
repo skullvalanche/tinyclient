@@ -179,11 +179,14 @@ pub struct Ask {
     pub request: Request,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InboxState {
     pub rows: Vec<Conversation>,
+    /// How many server rows are in `rows` (ghost rows kept after being read do not count).
+    pub page_len: usize,
     pub total: u32,
     pub counts: InboxCounts,
+    pub filter: InboxFilter,
     pub selected: usize,
     pub scroll: usize,
     pub loaded: bool,
@@ -193,6 +196,25 @@ pub struct InboxState {
     pub network: Option<Network>,
     /// Bumped for each first-page request so a late answer from a replaced filter is ignored.
     pub epoch: u64,
+}
+
+impl Default for InboxState {
+    fn default() -> Self {
+        InboxState {
+            rows: Vec::new(),
+            page_len: 0,
+            total: 0,
+            counts: InboxCounts::default(),
+            filter: InboxFilter::All,
+            selected: 0,
+            scroll: 0,
+            loaded: false,
+            loading: false,
+            loading_more: false,
+            network: None,
+            epoch: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -537,14 +559,38 @@ impl App {
             return false;
         }
         self.inbox.network = network;
-        self.inbox.rows.clear();
+        self.reset_inbox_page();
         self.inbox.total = 0;
         self.inbox.counts = InboxCounts::default();
+        self.load_inbox_first();
+        self.mark_watch_dirty(now);
+        true
+    }
+
+    fn reset_inbox_page(&mut self) {
+        self.inbox.rows.clear();
+        self.inbox.page_len = 0;
         self.inbox.selected = 0;
         self.inbox.scroll = 0;
         self.inbox.loaded = false;
         self.inbox.loading = false;
         self.inbox.loading_more = false;
+    }
+
+    pub(crate) fn toggle_inbox_filter(&mut self, now: Instant) -> bool {
+        let next = match self.inbox.filter {
+            InboxFilter::Unread => InboxFilter::All,
+            _ => InboxFilter::Unread,
+        };
+        self.set_inbox_kind(next, now)
+    }
+
+    pub(crate) fn set_inbox_kind(&mut self, filter: InboxFilter, now: Instant) -> bool {
+        if self.inbox.filter == filter || !matches!(filter, InboxFilter::All | InboxFilter::Unread) {
+            return false;
+        }
+        self.inbox.filter = filter;
+        self.reset_inbox_page();
         self.load_inbox_first();
         self.mark_watch_dirty(now);
         true
@@ -867,6 +913,13 @@ impl App {
                 };
                 self.set_inbox_filter(next, now) || dirty
             }
+            KeyAction::ToggleInboxFilter => {
+                if self.nav.is_inbox() {
+                    self.toggle_inbox_filter(now) || dirty
+                } else {
+                    dirty
+                }
+            }
             KeyAction::SelectPrev => {
                 let changed = if self.nav.is_inbox() {
                     self.select_inbox_step(-1, now)
@@ -1138,6 +1191,19 @@ impl App {
         }
         if point_in(panes.conversations, col, row) {
             if self.nav.is_inbox() {
+                if let Some(target) =
+                    ui::sidebar::inbox_filter_at(self, panes.conversations, col, row)
+                {
+                    let done = match target {
+                        ui::sidebar::InboxFilterTarget::All => {
+                            self.set_inbox_kind(InboxFilter::All, now)
+                        }
+                        ui::sidebar::InboxFilterTarget::Unread => {
+                            self.set_inbox_kind(InboxFilter::Unread, now)
+                        }
+                    };
+                    return done || dirty;
+                }
                 if let Some(index) =
                     ui::sidebar::inbox_row_at(self, panes.conversations, col, row)
                 {
@@ -1548,7 +1614,7 @@ impl App {
             },
             Request::Inbox {
                 network: self.inbox.network,
-                filter: InboxFilter::All,
+                filter: self.inbox.filter,
                 offset: 0,
                 limit: PAGE_LIMIT,
             },
@@ -1559,14 +1625,14 @@ impl App {
         if self.inbox.loading_more || !self.inbox.loaded {
             return;
         }
-        if self.inbox.rows.len() >= usize::try_from(self.inbox.total).unwrap_or(usize::MAX) {
+        if self.inbox.page_len >= usize::try_from(self.inbox.total).unwrap_or(usize::MAX) {
             return;
         }
         if self.inbox.selected + 3 < self.inbox.rows.len() {
             return;
         }
         self.inbox.loading_more = true;
-        let offset = self.inbox.rows.len() as u32;
+        let offset = self.inbox.page_len as u32;
         let epoch = self.inbox.epoch;
         self.ask(
             Tag::Inbox {
@@ -1576,7 +1642,7 @@ impl App {
             },
             Request::Inbox {
                 network: self.inbox.network,
-                filter: InboxFilter::All,
+                filter: self.inbox.filter,
                 offset,
                 limit: PAGE_LIMIT,
             },
@@ -2614,6 +2680,7 @@ impl App {
         self.inbox.counts = counts;
         if append {
             self.inbox.loading_more = false;
+            self.inbox.page_len += conversations.len();
             for row in conversations {
                 if !self.inbox.rows.iter().any(|known| known.key == row.key) {
                     self.inbox.rows.push(row);
@@ -2622,12 +2689,46 @@ impl App {
         } else {
             self.inbox.loading = false;
             self.inbox.loaded = true;
+            let fresh_len = conversations.len();
             let selected = self
                 .inbox
                 .rows
                 .get(self.inbox.selected)
                 .map(|row| row.key.clone());
-            self.inbox.rows = conversations;
+            if self.inbox.filter == InboxFilter::Unread {
+                // A row read while it is open leaves the fresh page. Keep it in place with
+                // its badge cleared so the selection and the open conversation do not jump.
+                let old = std::mem::take(&mut self.inbox.rows);
+                let fresh_by_key: HashMap<&Key, &Conversation> = conversations
+                    .iter()
+                    .map(|row| (&row.key, row))
+                    .collect();
+                let mut kept = Vec::with_capacity(old.len() + conversations.len());
+                let mut kept_keys = std::collections::HashSet::new();
+                for row in old {
+                    if let Some(now) = fresh_by_key.get(&row.key) {
+                        if kept_keys.insert(row.key.clone()) {
+                            kept.push((*now).clone());
+                        }
+                    } else {
+                        let mut cleared = row;
+                        cleared.unread = 0;
+                        cleared.mentions = 0;
+                        if kept_keys.insert(cleared.key.clone()) {
+                            kept.push(cleared);
+                        }
+                    }
+                }
+                for row in conversations {
+                    if kept_keys.insert(row.key.clone()) {
+                        kept.push(row);
+                    }
+                }
+                self.inbox.rows = kept;
+            } else {
+                self.inbox.rows = conversations;
+            }
+            self.inbox.page_len = fresh_len;
             self.inbox.selected = selected
                 .and_then(|key| self.inbox.rows.iter().position(|row| row.key == key))
                 .unwrap_or(0);
@@ -3688,6 +3789,156 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn unread_toggle_combines_with_network_filter_and_survives_live_updates_reconnects_and_paging() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.accounts = vec![account(Network::Slack), account(Network::Discord)];
+        app.inbox.network = Some(Network::Slack);
+        app.inbox.rows = vec![conversation_on(Network::Slack, "random")];
+        app.inbox.loaded = true;
+        app.inbox.counts.unread = 4;
+        let _ = app.drain_requests();
+
+        app.update(Msg::Key(key_event(KeyCode::Char('u'), KeyModifiers::NONE)), now);
+        assert_eq!(app.inbox.filter, InboxFilter::Unread);
+        assert_eq!(app.inbox.network, Some(Network::Slack));
+        assert_eq!(app.inbox.counts.unread, 4);
+        assert!(!app.inbox.loaded);
+        let asks = app.drain_requests();
+        let ask = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Inbox { .. }))
+            .expect("unread request");
+        assert!(matches!(
+            ask.request,
+            Request::Inbox {
+                network: Some(Network::Slack),
+                filter: InboxFilter::Unread,
+                offset: 0,
+                ..
+            }
+        ));
+        let tag = ask.tag.clone();
+        app.on_answer(
+            tag,
+            Ok(Response::Conversations {
+                conversations: vec![conversation_on(Network::Slack, "random")],
+                total: 150,
+                counts: InboxCounts {
+                    unread: 4,
+                    ..Default::default()
+                },
+            }),
+            now,
+        );
+        // Paging keeps the Unread filter and asks from the server's page offset.
+        let asks = app.drain_requests();
+        let more = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Inbox { offset: 1, .. }))
+            .expect("next unread page");
+        assert!(matches!(
+            more.request,
+            Request::Inbox {
+                network: Some(Network::Slack),
+                filter: InboxFilter::Unread,
+                offset: 1,
+                ..
+            }
+        ));
+        let _ = app.drain_requests();
+        // A live reload and a reconnect both keep the filter.
+        app.update(
+            Msg::Changes {
+                reset: true,
+                changes: Vec::new(),
+            },
+            now,
+        );
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            ask.request,
+            Request::Inbox {
+                filter: InboxFilter::Unread,
+                ..
+            }
+        )));
+        app.update(Msg::Disconnected, now);
+        let status = StatusData {
+            networks: Vec::new(),
+            accounts: vec![account(Network::Slack), account(Network::Discord)],
+            keychain: protocol::Keychain::default(),
+            started: 2,
+        };
+        app.update(Msg::Status(status), now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            ask.request,
+            Request::Inbox {
+                network: Some(Network::Slack),
+                filter: InboxFilter::Unread,
+                ..
+            }
+        )));
+        // Toggling again returns to All with the network filter still applied.
+        app.update(Msg::Key(key_event(KeyCode::Char('u'), KeyModifiers::NONE)), now);
+        assert_eq!(app.inbox.filter, InboxFilter::All);
+        assert_eq!(app.inbox.network, Some(Network::Slack));
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            ask.request,
+            Request::Inbox {
+                network: Some(Network::Slack),
+                filter: InboxFilter::All,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn reading_an_open_conversation_under_unread_keeps_selection_and_open_pane() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.accounts = vec![account(Network::Discord)];
+        app.inbox.filter = InboxFilter::Unread;
+        let a = conversation_on(Network::Discord, "a");
+        let mut b = conversation_on(Network::Discord, "b");
+        b.unread = 2;
+        let c = conversation_on(Network::Discord, "c");
+        app.inbox.rows = vec![a.clone(), b.clone(), c.clone()];
+        app.inbox.page_len = 3;
+        app.inbox.total = 3;
+        app.inbox.loaded = true;
+        app.inbox.selected = 1;
+        app.open_conversation(b.clone(), now);
+        let _ = app.drain_requests();
+        let tag = app
+            .inbox
+            .epoch;
+        let _ = tag;
+        app.apply_inbox_page(
+            false,
+            vec![a.clone(), c.clone()],
+            2,
+            InboxCounts {
+                unread: 1,
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(app.inbox.rows.len(), 3);
+        assert_eq!(
+            app.inbox.rows[app.inbox.selected].key,
+            b.key,
+            "the read row keeps the selection"
+        );
+        assert_eq!(app.inbox.rows[app.inbox.selected].unread, 0);
+        assert_eq!(app.open.as_ref().map(|pane| pane.key.clone()), Some(b.key.clone()));
     }
 
     #[test]
