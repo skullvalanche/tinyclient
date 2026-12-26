@@ -750,7 +750,7 @@ fn jump_to_loaded(app: &mut App, message_id: &str) -> bool {
 }
 
 fn pane_dims(app: &App) -> (usize, usize) {
-    let panes = ui::panes(app.width, app.height);
+    let panes = ui::panes_for(app);
     if panes.too_small {
         return (1, 1);
     }

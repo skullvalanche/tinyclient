@@ -7,6 +7,7 @@
 
 mod app;
 mod client;
+mod columns;
 mod keys;
 mod media;
 mod text;
@@ -51,7 +52,8 @@ fn main() -> io::Result<()> {
         restore_terminal();
         return Err(err);
     }
-    let result = run(&mut terminal, picker);
+    let columns = columns::load_off_thread();
+    let result = run(&mut terminal, picker, columns);
     restore_terminal();
     result
 }
@@ -59,9 +61,10 @@ fn main() -> io::Result<()> {
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     picker: Option<ratatui_image::picker::Picker>,
+    columns: columns::Columns,
 ) -> io::Result<()> {
     let size = terminal.size()?;
-    let mut app = App::new(size.width, size.height);
+    let mut app = App::new_with_columns(size.width, size.height, columns);
     let (tx, rx) = mpsc::channel::<Msg>();
     if let Some(picker) = picker {
         let font = picker.font_size();
@@ -71,9 +74,18 @@ fn run(
     spawn_input(tx.clone());
     client::start(tx.clone());
     let mut dirty = true;
+    let mut last_layout: Option<(u16, u16, u16, bool)> = None;
     loop {
         if dirty {
             flush_requests(&mut app, &tx);
+            let panes = ui::panes_for(&app);
+            if needs_screen_clear(last_layout, &panes) {
+                // Moving images and resized panes must not leave pieces behind. `resize` clears
+                // the fullscreen backend and resets ratatui's back buffer for a full repaint
+                // without the cursor-position query `Terminal::clear` makes.
+                terminal.resize(ratatui::layout::Rect::new(0, 0, app.width, app.height))?;
+            }
+            last_layout = Some(layout_signature(&panes));
             draw_frame(terminal, &app)?;
             dirty = false;
             // Test hook: lets a driven test confirm the panic hook restores the terminal.
@@ -140,6 +152,22 @@ fn flush_requests(app: &mut App, tx: &mpsc::Sender<Msg>) {
     if app.take_restart_client() {
         client::start(tx.clone());
     }
+    if let Some(columns) = app.take_save_columns() {
+        columns::save_off_thread(columns);
+    }
+}
+
+fn layout_signature(panes: &ui::Panes) -> (u16, u16, u16, bool) {
+    (
+        panes.networks.width,
+        panes.conversations.width,
+        panes.messages.width,
+        panes.too_small,
+    )
+}
+
+fn needs_screen_clear(previous: Option<(u16, u16, u16, bool)>, panes: &ui::Panes) -> bool {
+    previous.is_some_and(|previous| previous != layout_signature(panes))
 }
 
 fn spawn_input(tx: mpsc::Sender<Msg>) {
@@ -208,4 +236,22 @@ fn restore_terminal() {
         Show
     );
     let _ = out.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_screen_clears_only_after_column_widths_change() {
+        let first = ui::panes(100, 30);
+        let same = ui::panes(100, 30);
+        let narrow = ui::panes_with(60, 30, columns::Columns::new(30, 50));
+        assert!(!needs_screen_clear(None, &first));
+        assert!(!needs_screen_clear(Some(layout_signature(&first)), &same));
+        assert!(needs_screen_clear(
+            Some(layout_signature(&first)),
+            &narrow
+        ));
+    }
 }

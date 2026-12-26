@@ -847,7 +847,7 @@ fn draw_nav(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn nav_height(app: &App) -> usize {
-    let panes = super::panes(app.width, app.height);
+    let panes = super::panes_for(app);
     if panes.too_small {
         0
     } else {

@@ -1833,8 +1833,8 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn message_dims(width: u16, height: u16) -> Option<(usize, usize)> {
-    let panes = crate::ui::panes(width, height);
+fn message_dims(app: &App) -> Option<(usize, usize)> {
+    let panes = crate::ui::panes_for(app);
     if panes.too_small {
         return None;
     }
@@ -1843,7 +1843,7 @@ fn message_dims(width: u16, height: u16) -> Option<(usize, usize)> {
 }
 
 fn reveal_message(app: &mut App, index: usize) {
-    let Some((width, height)) = message_dims(app.width, app.height) else {
+    let Some((width, height)) = message_dims(app) else {
         return;
     };
     let now = unix_now();

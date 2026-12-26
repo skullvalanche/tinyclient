@@ -242,6 +242,16 @@ impl WatchState {
     }
 }
 
+/// An in-progress drag of a column divider.
+#[derive(Debug, Clone, Copy)]
+struct ColumnDrag {
+    divider: ui::Divider,
+    start_col: u16,
+    start_networks: u16,
+    start_conversations: u16,
+    moved: bool,
+}
+
 pub struct App {
     pub connection: Connection,
     pub networks: Vec<NetworkStatus>,
@@ -251,6 +261,11 @@ pub struct App {
     last_input: Option<Instant>,
     pub width: u16,
     pub height: u16,
+    /// Saved column widths; clamped for drawing but never overwritten by shrinking the window.
+    pub columns: crate::columns::Columns,
+    drag: Option<ColumnDrag>,
+    last_border_click: Option<(ui::Divider, Instant)>,
+    save_columns: bool,
     pub inbox: InboxState,
     pub nav: crate::ui::sidebar::NavState,
     pub open: Option<OpenConversation>,
@@ -281,6 +296,10 @@ impl App {
             last_input: None,
             width,
             height,
+            columns: crate::columns::Columns::default(),
+            drag: None,
+            last_border_click: None,
+            save_columns: false,
             inbox: InboxState::default(),
             nav: crate::ui::sidebar::NavState::default(),
             open: None,
@@ -296,6 +315,23 @@ impl App {
             watch: WatchState::default(),
             read: ReadState::default(),
             started: 0,
+        }
+    }
+
+    /// Builds the app with column widths loaded from the support directory.
+    pub fn new_with_columns(width: u16, height: u16, columns: crate::columns::Columns) -> App {
+        let mut app = App::new(width, height);
+        app.columns = columns;
+        app
+    }
+
+    /// Hands the current widths to the loop to write off the drawing thread after a drag or reset.
+    pub(crate) fn take_save_columns(&mut self) -> Option<crate::columns::Columns> {
+        if self.save_columns {
+            self.save_columns = false;
+            Some(self.columns)
+        } else {
+            None
         }
     }
 
@@ -388,7 +424,7 @@ impl App {
     }
 
     fn inbox_height(&self) -> usize {
-        let panes = ui::panes(self.width, self.height);
+        let panes = ui::panes_for(self);
         if panes.too_small {
             0
         } else {
@@ -397,7 +433,7 @@ impl App {
     }
 
     fn message_dims(&self) -> Option<(usize, usize)> {
-        let panes = ui::panes(self.width, self.height);
+        let panes = ui::panes_for(self);
         if panes.too_small {
             return None;
         }
@@ -768,10 +804,88 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.on_mouse_click(mouse.column, mouse.row, now)
             }
+            MouseEventKind::Drag(MouseButton::Left) => self.on_mouse_drag(mouse.column),
+            MouseEventKind::Up(MouseButton::Left) => self.on_mouse_up(),
             MouseEventKind::ScrollUp => self.on_mouse_wheel(mouse.column, mouse.row, -1, now),
             MouseEventKind::ScrollDown => self.on_mouse_wheel(mouse.column, mouse.row, 1, now),
             _ => false,
         }
+    }
+
+    /// Starts a border drag, or resets to the default widths on a double-click. A border press
+    /// never reaches the panes underneath.
+    fn border_press(&mut self, divider: ui::Divider, col: u16, now: Instant) -> bool {
+        let double = self.last_border_click.is_some_and(|(last, at)| {
+            last == divider && now.saturating_duration_since(at) <= Duration::from_millis(400)
+        });
+        if double {
+            self.last_border_click = None;
+            self.drag = None;
+            let before = ui::panes_for(self);
+            self.columns = crate::columns::Columns::default();
+            self.save_columns = true;
+            let after = ui::panes_for(self);
+            return before.networks.width != after.networks.width
+                || before.conversations.width != after.conversations.width
+                || before.messages.width != after.messages.width;
+        }
+        self.last_border_click = Some((divider, now));
+        let panes = ui::panes_for(self);
+        self.drag = Some(ColumnDrag {
+            divider,
+            start_col: col,
+            start_networks: panes.networks.width,
+            start_conversations: panes.conversations.width,
+            moved: false,
+        });
+        false
+    }
+
+    /// Resizes the dragged column. Returns true only when a drawn column width actually changed.
+    fn on_mouse_drag(&mut self, col: u16) -> bool {
+        let Some(drag) = self.drag else {
+            return false;
+        };
+        let delta = i32::from(col) - i32::from(drag.start_col);
+        let start = match drag.divider {
+            ui::Divider::Networks => drag.start_networks,
+            ui::Divider::Conversations => drag.start_conversations,
+        };
+        let target = (i32::from(start) + delta).clamp(0, i32::from(u16::MAX)) as u16;
+        let mut next = self.columns;
+        match drag.divider {
+            ui::Divider::Networks => next.networks = target,
+            ui::Divider::Conversations => next.conversations = target,
+        }
+        let widths = crate::columns::widths(self.width, next);
+        match drag.divider {
+            ui::Divider::Networks => next.networks = widths.0,
+            ui::Divider::Conversations => next.conversations = widths.1,
+        }
+        let before = ui::panes_for(self);
+        let after = ui::panes_with(self.width, self.height, next);
+        let changed = before.networks.width != after.networks.width
+            || before.conversations.width != after.conversations.width
+            || before.messages.width != after.messages.width;
+        if !changed {
+            return false;
+        }
+        self.columns = next;
+        if let Some(drag) = &mut self.drag {
+            drag.moved = true;
+        }
+        true
+    }
+
+    /// Ends a drag; the loop writes the widths when a drag actually moved them.
+    fn on_mouse_up(&mut self) -> bool {
+        if let Some(drag) = self.drag.take() {
+            if drag.moved {
+                self.save_columns = true;
+                self.last_border_click = None;
+            }
+        }
+        false
     }
 
     fn on_mouse_click(&mut self, col: u16, row: u16, now: Instant) -> bool {
@@ -803,9 +917,12 @@ impl App {
             }
             return dirty || outcome.dirty;
         }
-        let panes = ui::panes(self.width, self.height);
+        let panes = ui::panes_for(self);
         if panes.too_small {
             return dirty;
+        }
+        if let Some(divider) = ui::divider_at(&panes, col, row) {
+            return self.border_press(divider, col, now) || dirty;
         }
         if point_in(panes.networks, col, row) {
             if let Some(network) = ui::sidebar::network_at(self, panes.networks, col, row) {
@@ -904,7 +1021,7 @@ impl App {
             }
             return dirty || outcome.dirty;
         }
-        let panes = ui::panes(self.width, self.height);
+        let panes = ui::panes_for(self);
         if panes.too_small {
             return dirty;
         }
@@ -3214,7 +3331,7 @@ mod tests {
     }
 
     fn app_layout(app: &App) -> messages::MessageLayout {
-        let panes = ui::panes(app.width, app.height);
+        let panes = ui::panes_for(app);
         let inner = ui::inner(panes.messages);
         let pane = app.open.as_ref().unwrap();
         let opts = messages::LayoutOptions {
@@ -3415,6 +3532,258 @@ mod tests {
         assert_eq!(app.composer_draft(&key).as_deref(), Some(""));
         assert!(app.drain_requests().is_empty());
         assert!(app.picker.selected_message_id(&app.open.as_ref().unwrap().key).is_none());
+    }
+
+
+    fn drag_msg(col: u16, row: u16) -> Msg {
+        Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn up_msg(col: u16, row: u16) -> Msg {
+        Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn column_app(width: u16, height: u16) -> (App, Key, Instant) {
+        let now = Instant::now();
+        let mut app = App::new(width, height);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = FocusState::Focused;
+        app.accounts = vec![account(Network::Discord)];
+        let row = conversation("General");
+        let key = row.key.clone();
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row, now);
+        let _ = app.drain_requests();
+        app.open.as_mut().unwrap().messages =
+            vec![Message::plain("m1", "Ada", "hello there", 1, false)];
+        app.open.as_mut().unwrap().loaded = true;
+        app.open.as_mut().unwrap().loading_newest = false;
+        app.open.as_mut().unwrap().last_read = None;
+        let _ = app.drain_requests();
+        (app, key, now)
+    }
+
+    #[test]
+    fn dragging_the_column_borders_resizes_with_minimums_and_never_clicks_underneath() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = FocusState::Focused;
+        app.accounts = vec![account(Network::Discord)];
+        app.inbox.rows = vec![conversation("Alpha"), conversation("Beta")];
+        app.inbox.loaded = true;
+        let _ = app.drain_requests();
+        let panes = ui::panes_for(&app);
+        assert_eq!(
+            (panes.networks.width, panes.conversations.width, panes.messages.width),
+            (14, 32, 54)
+        );
+        let row = 4;
+        let first = panes.networks.right() - 1;
+        // Pressing the border starts a drag and clicks nothing behind it.
+        assert!(!app.update(click_msg(first, row), now));
+        assert!(app.open.is_none());
+        assert_eq!(app.inbox.selected, 0);
+        assert!(app.drain_requests().is_empty());
+        // Dragging right widens Networks, taking width from the message pane.
+        assert!(app.update(drag_msg(first + 6, row), now));
+        let resized = ui::panes_for(&app);
+        assert_eq!(
+            (resized.networks.width, resized.conversations.width, resized.messages.width),
+            (20, 32, 48)
+        );
+        assert!(app.open.is_none());
+        assert_eq!(app.inbox.selected, 0);
+        assert!(app.drain_requests().is_empty());
+        // Dragging past the minimum message width clamps; further movement does not redraw.
+        assert!(app.update(drag_msg(500, row), now));
+        let maxed = ui::panes_for(&app);
+        assert_eq!(maxed.messages.width, crate::columns::MESSAGES_MIN);
+        assert_eq!(
+            maxed.networks.width,
+            100 - crate::columns::CONVERSATIONS_MIN - crate::columns::MESSAGES_MIN
+        );
+        assert!(!app.update(drag_msg(501, row), now), "no width change, no redraw");
+        assert!(!app.update(up_msg(501, row), now));
+        let saved = app.take_save_columns().expect("saved when the drag ends");
+        assert_eq!(saved.networks, maxed.networks.width);
+        assert!(app.take_save_columns().is_none());
+
+        // The second border resizes the conversation list and the message pane.
+        let mut app = App::new(100, 30);
+        app.connection = Connection::Live { started: 1 };
+        let panes = ui::panes_for(&app);
+        let second = panes.conversations.right() - 1;
+        assert!(!app.update(click_msg(second, row), now));
+        assert!(app.update(drag_msg(second - 10, row), now));
+        let resized = ui::panes_for(&app);
+        assert_eq!(
+            (resized.networks.width, resized.conversations.width, resized.messages.width),
+            (14, 22, 64)
+        );
+        // Dragging past the conversation minimum clamps the list and keeps it usable.
+        assert!(app.update(drag_msg(0, row), now));
+        let minned = ui::panes_for(&app);
+        assert_eq!(minned.conversations.width, crate::columns::CONVERSATIONS_MIN);
+        assert!(minned.networks.width >= crate::columns::NETWORKS_MIN);
+        assert!(minned.messages.width >= crate::columns::MESSAGES_MIN);
+        assert_eq!(
+            minned.networks.width + minned.conversations.width + minned.messages.width,
+            100
+        );
+        assert!(!app.update(drag_msg(0, row), now), "clamped width did not change");
+        app.update(up_msg(0, row), now);
+        assert_eq!(
+            app.take_save_columns().map(|cols| cols.conversations),
+            Some(crate::columns::CONVERSATIONS_MIN)
+        );
+
+        // Movement without a held button during a drag does nothing and does not save.
+        let mut app = App::new(100, 30);
+        app.columns = crate::columns::Columns::new(24, 20);
+        let panes = ui::panes_for(&app);
+        let border = panes.networks.right() - 1;
+        assert!(!app.update(click_msg(border, row), now));
+        let moved = Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: border + 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.update(moved, now), "hover never redraws, even during a drag");
+        assert_eq!(app.columns, crate::columns::Columns::new(24, 20));
+        assert!(app.take_save_columns().is_none());
+    }
+
+    #[test]
+    fn double_click_on_a_border_resets_the_default_widths_and_saves() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.columns = crate::columns::Columns::new(24, 20);
+        let panes = ui::panes_for(&app);
+        let border = panes.networks.right() - 1;
+        let row = 3;
+        assert!(!app.update(click_msg(border, row), now));
+        let dirty = app.update(click_msg(border, row), now + Duration::from_millis(120));
+        assert!(dirty, "resetting to defaults changes the drawn widths");
+        assert_eq!(app.columns, crate::columns::Columns::default());
+        assert_eq!(app.take_save_columns(), Some(crate::columns::Columns::default()));
+        // No drag is left running after the reset.
+        assert!(!app.update(drag_msg(border + 8, row), now + Duration::from_millis(130)));
+        assert_eq!(app.columns, crate::columns::Columns::default());
+    }
+
+    #[test]
+    fn shrinking_the_terminal_clamps_for_drawing_without_overwriting_the_saved_widths() {
+        let now = Instant::now();
+        let (mut app, _key, _) = column_app(120, 30);
+        app.columns = crate::columns::Columns::new(30, 50);
+        let wide = ui::panes_for(&app);
+        assert_eq!(
+            (wide.networks.width, wide.conversations.width, wide.messages.width),
+            (30, 50, 40)
+        );
+        app.update(Msg::Resize(60, 30), now);
+        let narrow = ui::panes_for(&app);
+        assert_eq!(
+            (narrow.networks.width, narrow.conversations.width, narrow.messages.width),
+            (28, 12, 20)
+        );
+        assert_eq!(app.columns, crate::columns::Columns::new(30, 50));
+        // Drawing at the narrow width does not touch the stored preference.
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 30)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, &app)).unwrap();
+        assert_eq!(app.columns, crate::columns::Columns::new(30, 50));
+        // Growing the terminal restores the saved preference.
+        app.update(Msg::Resize(120, 30), now);
+        let restored = ui::panes_for(&app);
+        assert_eq!(
+            (restored.networks.width, restored.conversations.width, restored.messages.width),
+            (30, 50, 40)
+        );
+    }
+
+    #[test]
+    fn wrapping_images_clicks_and_mark_read_visibility_follow_the_resized_columns() {
+        let now = Instant::now();
+        let (mut app, key, _) = column_app(100, 30);
+        let long = "word ".repeat(30);
+        let mut file = protocol::MediaFile::new("p1", protocol::MediaKind::Image);
+        file.width = 800;
+        file.height = 600;
+        let mut message = Message::plain("m2", "Ada", &long, 2, false);
+        message.attachments = vec![protocol::Attachment::new("sunset.jpg", file)];
+        app.open.as_mut().unwrap().messages.push(message);
+        app.open.as_mut().unwrap().loaded = true;
+        let wide_lines = app_layout(&app).lines.len();
+        let wide_cols = app_layout(&app).boxes[0].cols;
+        // Make the conversation list wide enough that the message pane is at its minimum.
+        app.columns = crate::columns::Columns::new(14, 66);
+        let panes = ui::panes_for(&app);
+        assert_eq!(panes.messages.width, crate::columns::MESSAGES_MIN);
+        let narrow_lines = app_layout(&app).lines.len();
+        let narrow_cols = app_layout(&app).boxes[0].cols;
+        assert!(narrow_lines > wide_lines, "narrower message pane wraps into more lines");
+        assert!(narrow_cols < wide_cols, "image boxes shrink with the message pane");
+        assert!(narrow_cols <= ui::inner(panes.messages).width);
+
+        // Add older filler messages so scrolling to the top can hide the newest m2.
+        let filler: Vec<Message> = (0..20)
+            .map(|i| Message::plain(format!("old{i}"), "Ada", "hi", i, false))
+            .collect();
+        let mut all = vec![app.open.as_ref().unwrap().messages[0].clone()];
+        all.extend(filler);
+        all.push(app.open.as_ref().unwrap().messages[1].clone());
+        app.open.as_mut().unwrap().messages = all;
+
+        // A click in the message pane hits the line layout at the new width and selects m2.
+        let laid = app_layout(&app);
+        let inner = ui::inner(panes.messages);
+        let line = laid
+            .line_messages
+            .iter()
+            .rposition(|index| index.is_some_and(|i| app.open.as_ref().unwrap().messages[i].id == "m2"))
+            .unwrap();
+        let total = laid.lines.len();
+        let height = usize::from(inner.height);
+        let start = total.saturating_sub(height);
+        if line >= start && line < total {
+            app.update(click_msg(inner.x + 1, inner.y + (line - start) as u16), now);
+            assert_eq!(app.picker.selected_message_id(&key), Some("m2"));
+        }
+
+        // MarkRead uses the resized message pane: scrolling so m2 is off screen sends none.
+        let _ = key;
+        let _ = app.drain_requests();
+        app.read.in_flight = None;
+        app.read.last_sent.clear();
+        app.open.as_mut().unwrap().offset_from_bottom = total;
+        let _ = app.drain_requests();
+        app.maybe_mark_read(now);
+        assert!(app.drain_requests().iter().all(|ask| !matches!(
+            &ask.tag,
+            Tag::MarkRead { message_id, .. } if message_id == "m2"
+        )));
+        app.read.in_flight = None;
+        app.read.last_sent.clear();
+        // Back at the bottom m2 is visible and MarkRead follows.
+        app.open.as_mut().unwrap().offset_from_bottom = 0;
+        app.maybe_mark_read(now);
+        assert!(app
+            .drain_requests()
+            .iter()
+            .any(|ask| matches!(&ask.tag, Tag::MarkRead { message_id, .. } if message_id == "m2")));
     }
 
 }

@@ -14,6 +14,7 @@ pub mod sidebar;
 pub mod signin;
 
 use crate::app::{App, Connection, FocusState};
+use crate::columns::{self, Columns};
 use crate::keys::{KeyContext, ScrollStep};
 use crate::text;
 use protocol::{Compose, Keychain};
@@ -37,9 +38,31 @@ pub struct Panes {
     pub too_small: bool,
 }
 
-/// The pane rectangles for a terminal of this size. Used both for drawing and for knowing how
-/// many lines and rows are on screen (paging, watching, MarkRead).
+/// Which column border is under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Divider {
+    /// Between the Networks rail and the conversation list.
+    Networks,
+    /// Between the conversation list and the message/composer column.
+    Conversations,
+}
+
+/// The pane rectangles for a terminal of this size with the default column widths. Used by
+/// tests and callers without an `App`.
+#[allow(dead_code)]
 pub fn panes(width: u16, height: u16) -> Panes {
+    panes_with(width, height, Columns::default())
+}
+
+/// The pane rectangles for the app, using its saved column widths clamped to the terminal.
+pub fn panes_for(app: &App) -> Panes {
+    panes_with(app.width, app.height, app.columns)
+}
+
+/// The pane rectangles for a terminal of this size and a column preference, clamped for the
+/// current width. Used both for drawing and for knowing how many lines and rows are on screen
+/// (paging, watching, MarkRead, clicks and the wheel).
+pub fn panes_with(width: u16, height: u16, columns: Columns) -> Panes {
     let full = Rect::new(0, 0, width, height);
     if width < MIN_WIDTH || height < MIN_HEIGHT {
         return Panes {
@@ -52,35 +75,41 @@ pub fn panes(width: u16, height: u16) -> Panes {
         };
     }
     let status = Rect::new(0, height - 1, width, 1);
-    let body = Rect::new(0, 0, width, height - 1);
-    let networks_w = if width >= 72 { 14 } else { 10 };
-    let conversations_w = if width >= 72 {
-        32
-    } else if width >= 58 {
-        24
-    } else {
-        18
-    };
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(networks_w),
-            Constraint::Length(conversations_w),
-            Constraint::Min(20),
-        ])
-        .split(body);
+    let body_height = height - 1;
+    let (networks_w, conversations_w, messages_w) = columns::widths(width, columns);
+    let networks = Rect::new(0, 0, networks_w, body_height);
+    let conversations = Rect::new(networks_w, 0, conversations_w, body_height);
+    let right_column = Rect::new(networks_w + conversations_w, 0, messages_w, body_height);
     let right = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(4), Constraint::Length(6)])
-        .split(columns[2]);
+        .split(right_column);
     Panes {
-        networks: columns[0],
-        conversations: columns[1],
+        networks,
+        conversations,
         messages: right[0],
         composer: right[1],
         status,
         too_small: false,
     }
+}
+
+/// The border under a point, when it is on one of the two column dividers in the body rows.
+pub fn divider_at(panes: &Panes, col: u16, row: u16) -> Option<Divider> {
+    if panes.too_small || row >= panes.status.y {
+        return None;
+    }
+    let first_left = panes.networks.right().saturating_sub(1);
+    let first_right = panes.conversations.x;
+    if col >= first_left && col <= first_right {
+        return Some(Divider::Networks);
+    }
+    let second_left = panes.conversations.right().saturating_sub(1);
+    let second_right = panes.messages.x;
+    if col >= second_left && col <= second_right {
+        return Some(Divider::Conversations);
+    }
+    None
 }
 
 /// The inside of a pane's border.
@@ -94,7 +123,7 @@ pub fn inner(rect: Rect) -> Rect {
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let panes = panes(area.width, area.height);
+    let panes = panes_for(app);
     if panes.too_small {
         frame.render_widget(
             Paragraph::new(format!(

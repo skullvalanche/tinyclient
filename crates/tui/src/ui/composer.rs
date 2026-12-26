@@ -532,7 +532,7 @@ impl App {
     }
 
     fn composer_width(&self) -> usize {
-        let panes = ui::panes(self.width, self.height);
+        let panes = ui::panes_for(self);
         let inner = ui::inner(panes.composer);
         usize::from(inner.width).max(1)
     }

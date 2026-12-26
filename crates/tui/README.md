@@ -101,6 +101,27 @@ building this.
   return false from `App::update` and cause no redraw: idle and hover write zero bytes to the
   terminal.
 
+## Column widths
+
+The three columns (Networks, the conversation list and the message/composer column) can be
+resized with the mouse. Drag the border between Networks and the list, or the border between the
+list and the messages, left or right. Dragging a border never clicks, opens or selects anything
+under it. Minimum widths are 8 cells for Networks, 12 for the conversation list and 20 for the
+messages/composer column; a drag clamps at those limits and redraws during the drag only when a
+column width actually changes.
+
+Double-click either border to reset both widths to their defaults (14 and 32). The chosen
+widths are saved when a drag ends in a small file named `tui-layout` inside the support
+directory from `protocol::support_dir()` (so `TINYCLIENT_DIR` runs keep their own). Writing
+happens on a worker thread, not the drawing thread; a missing or bad file means the defaults.
+
+When the terminal window shrinks, the widths are clamped for drawing and hit-testing so every
+column stays usable, without overwriting the saved preference; growing the window restores the
+preference. Drawing, clicks, wheel scrolling, message wrapping, image boxes, paging and the
+`MarkRead` visibility calculation all use the same `ui::panes_for(app)` geometry. When column
+widths change, the screen is cleared and redrawn once so images that moved or resized leave no
+leftover pieces.
+
 ## Complete key table
 
 A key is listed under the pane that has focus. The same letter can mean different things in
@@ -254,6 +275,7 @@ picker and the palette those keys are text (see the key table).
 - `cargo test -p tinyclient-tui` covers wrapping, rich text and media layout, key decoding and
   text-input typing, inbox filtering and watching, navigation, composer send/reply/edit/delete/
   draft/retry, picker/reactions, palette routing and search, `MarkRead` gating under overlays,
-  composer draft isolation across jumps/filters/navigation, mouse clicks/wheel/hover hit-testing
-  and its safety rules, and layout with ratatui's `TestBackend`. The demo chatd test in `client.rs` runs when `chatd` has been built beside the
+  composer draft isolation across jumps/filters/navigation, mouse clicks/wheel/hover
+  hit-testing and its safety rules, drag-to-resize column widths, saved-width parsing and
+  clamping, and layout with ratatui's `TestBackend`. The demo chatd test in `client.rs` runs when `chatd` has been built beside the
   test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.
