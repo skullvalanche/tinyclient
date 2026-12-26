@@ -33,8 +33,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_segmentation::UnicodeSegmentation;
 
-/// A draft goes to chatd once the keys have been still this long.
-const DRAFT_QUIET: Duration = Duration::from_millis(500);
 const COMPLETION_ROWS: usize = 8;
 const SNIPPET_CHARS: usize = 80;
 
@@ -157,11 +155,6 @@ struct Entry {
     tokens: Vec<mention::Token>,
     reply: Option<ReplyTarget>,
     edit: Option<Editing>,
-    saved_draft: String,
-    /// Cleared once the box has been used: a row read before chatd took a later draft
-    /// write would otherwise put old text back.
-    adoptable: bool,
-    draft_due: Option<Instant>,
     last_typing: Option<Instant>,
     pending_send: Option<PendingSend>,
     completion: Option<Completion>,
@@ -170,17 +163,13 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(text: &str, saved: String) -> Entry {
-        let mut editor = Editor::new(true);
-        editor.set_text(text);
+    fn new() -> Entry {
+        let editor = Editor::new(true);
         Entry {
             editor,
             tokens: Vec::new(),
             reply: None,
             edit: None,
-            saved_draft: saved,
-            adoptable: true,
-            draft_due: None,
             last_typing: None,
             pending_send: None,
             completion: None,
@@ -221,93 +210,21 @@ impl Composer {
         self.confirm.is_some()
     }
 
-    fn ensure_entry(&mut self, key: &Key, stored: &str) -> &mut Entry {
-        if !self.entries.contains_key(key) {
-            let text = draft_text(stored);
-            self.entries
-                .insert(key.clone(), Entry::new(&text, text.clone()));
-        }
-        self.entries.get_mut(key).expect("entry just ensured")
+    fn ensure_entry(&mut self, key: &Key) {
+        self.entries.entry(key.clone()).or_insert_with(Entry::new);
     }
 
-    fn park_due(&mut self, now: Instant) {
-        if let Some(key) = self.active.clone() {
-            if let Some(entry) = self.entries.get_mut(&key) {
-                if entry.edit.is_none()
-                    && draft_text(entry.editor.text()) != entry.saved_draft
-                {
-                    entry.draft_due = Some(now);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn open(&mut self, key: Key, stored: &str, now: Instant) {
-        if self.active.as_ref() != Some(&key) {
-            self.park_due(now);
-        }
-        self.ensure_entry(&key, stored);
+    pub(crate) fn open(&mut self, key: Key) {
+        self.ensure_entry(&key);
         self.active = Some(key);
         self.focused = false;
         self.confirm = None;
     }
 
-    pub(crate) fn leave(&mut self, now: Instant) {
-        self.park_due(now);
+    pub(crate) fn leave(&mut self) {
         self.active = None;
         self.focused = false;
         self.confirm = None;
-    }
-
-    pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.entries
-            .values()
-            .filter_map(|entry| entry.draft_due)
-            .min()
-    }
-
-    pub(crate) fn take_due(&mut self, now: Instant) -> Vec<(Key, String)> {
-        let mut out = Vec::new();
-        for (key, entry) in &mut self.entries {
-            if entry.edit.is_some() {
-                entry.draft_due = None;
-                continue;
-            }
-            if entry.draft_due.is_none_or(|at| at > now) {
-                continue;
-            }
-            entry.draft_due = None;
-            entry.adoptable = false;
-            let text = draft_text(entry.editor.text());
-            if text != entry.saved_draft {
-                entry.saved_draft = text.clone();
-                out.push((key.clone(), text));
-            }
-        }
-        out
-    }
-
-    pub(crate) fn adopt_stored_draft(&mut self, key: &Key, stored: &str) {
-        if self.active.as_ref() != Some(key) {
-            return;
-        }
-        let Some(entry) = self.entries.get_mut(key) else {
-            return;
-        };
-        if !entry.adoptable
-            || entry.edit.is_some()
-            || !entry.editor.text().is_empty()
-            || !entry.saved_draft.is_empty()
-            || !entry.tokens.is_empty()
-            || entry.reply.is_some()
-        {
-            return;
-        }
-        let text = draft_text(stored);
-        if !text.is_empty() {
-            entry.editor.set_text(&text);
-            entry.saved_draft = text;
-        }
     }
 }
 
@@ -380,13 +297,6 @@ impl Rows for WrappedRows {
         }
         range.end
     }
-}
-
-fn draft_text(field: &str) -> String {
-    if field.trim().is_empty() {
-        return String::new();
-    }
-    field.chars().take(protocol::DRAFT_LIMIT).collect()
 }
 
 fn typing_interval(network: Network) -> Duration {
@@ -525,14 +435,10 @@ fn wire_and_spans(
 }
 
 impl App {
-    fn ensure_composer_key(&mut self, now: Instant) -> Option<Key> {
-        let (key, stored) = {
-            let open = self.open.as_ref()?;
-            (open.key.clone(), open.row.draft.clone())
-        };
+    fn ensure_composer_key(&mut self) -> Option<Key> {
+        let key = self.open.as_ref()?.key.clone();
         if self.composer.active.as_ref() != Some(&key) {
-            self.composer.open(key.clone(), &stored, now);
-            self.flush_composer_drafts(now);
+            self.composer.open(key.clone());
         }
         Some(key)
     }
@@ -623,23 +529,8 @@ impl App {
         open.messages.last()
     }
 
-    pub(crate) fn flush_composer_drafts(&mut self, now: Instant) {
-        let due = self.composer.take_due(now);
-        for (conversation, text) in due {
-            self.ask(
-                Tag::Draft {
-                    conversation: conversation.clone(),
-                },
-                Request::SetDraft {
-                    conversation,
-                    text,
-                },
-            );
-        }
-    }
-
-    pub(crate) fn focus_composer(&mut self, now: Instant) -> bool {
-        let Some(key) = self.ensure_composer_key(now) else {
+    pub(crate) fn focus_composer(&mut self, _now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key() else {
             return false;
         };
         self.composer.focused = true;
@@ -651,7 +542,7 @@ impl App {
         if self.composer.confirm.is_some() || !self.composer.focused {
             return false;
         }
-        let Some(key) = self.ensure_composer_key(now) else {
+        let Some(key) = self.ensure_composer_key() else {
             return false;
         };
         let old_text = match self.composer.entries.get(&key) {
@@ -666,9 +557,6 @@ impl App {
             let new_text = entry.editor.text().to_owned();
             if new_text != old_text {
                 mention::shift(&mut entry.tokens, &old_text, &new_text);
-                if entry.edit.is_none() {
-                    entry.draft_due = Some(now + DRAFT_QUIET);
-                }
             }
         }
         self.recompute_completion(&key);
@@ -683,7 +571,7 @@ impl App {
         picked: crate::ui::picker::Picked,
         now: Instant,
     ) -> bool {
-        let Some(key) = self.ensure_composer_key(now) else {
+        let Some(key) = self.ensure_composer_key() else {
             return false;
         };
         match picked {
@@ -763,9 +651,6 @@ impl App {
                     kind: mention::Kind::Emoji,
                     id,
                 });
-            }
-            if entry.edit.is_none() {
-                entry.draft_due = Some(now + DRAFT_QUIET);
             }
             entry.completion = None;
             entry.dismissed_emoji = None;
@@ -873,8 +758,8 @@ impl App {
         true
     }
 
-    pub(crate) fn begin_reply(&mut self, now: Instant) -> bool {
-        let Some(key) = self.ensure_composer_key(now) else {
+    pub(crate) fn begin_reply(&mut self, _now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key() else {
             return false;
         };
         let Some(message) = self.selected_message().cloned() else {
@@ -905,9 +790,8 @@ impl App {
         dirty
     }
 
-    pub(crate) fn begin_edit(&mut self, now: Instant) -> bool {
-        self.flush_composer_drafts(now);
-        let Some(key) = self.ensure_composer_key(now) else {
+    pub(crate) fn begin_edit(&mut self, _now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key() else {
             return false;
         };
         let Some(message) = self.selected_message().cloned() else {
@@ -947,7 +831,6 @@ impl App {
             entry.editor.set_text(&source);
             entry.tokens = tokens;
             entry.reply = None;
-            entry.draft_due = None;
             entry.completion = None;
             entry.dismissed_emoji = None;
             entry.dismissed_mention = None;
@@ -958,8 +841,8 @@ impl App {
         dirty
     }
 
-    pub(crate) fn ask_delete_selected(&mut self, now: Instant) -> bool {
-        let Some(key) = self.ensure_composer_key(now) else {
+    pub(crate) fn ask_delete_selected(&mut self, _now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key() else {
             return false;
         };
         let Some(message) = self.selected_message().cloned() else {
@@ -998,8 +881,8 @@ impl App {
         true
     }
 
-    pub(crate) fn retry_failed_send(&mut self, now: Instant) -> bool {
-        let Some(key) = self.ensure_composer_key(now) else {
+    pub(crate) fn retry_failed_send(&mut self, _now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key() else {
             return false;
         };
         let failed = self
@@ -1038,7 +921,7 @@ impl App {
     }
 
     pub(crate) fn on_composer_action(&mut self, action: ComposerAction, now: Instant) -> bool {
-        let Some(key) = self.ensure_composer_key(now) else {
+        let Some(key) = self.ensure_composer_key() else {
             return false;
         };
         if !self.composer.focused {
@@ -1219,9 +1102,6 @@ impl App {
             if new_text != old_text {
                 mention::shift(&mut entry.tokens, &old_text, &new_text);
                 text_changed = true;
-                if entry.edit.is_none() {
-                    entry.draft_due = Some(now + DRAFT_QUIET);
-                }
             }
         }
         self.recompute_completion(&key);
@@ -1231,7 +1111,7 @@ impl App {
         dirty || text_changed
     }
 
-    fn cancel_composer(&mut self, key: &Key, now: Instant) -> bool {
+    fn cancel_composer(&mut self, key: &Key, _now: Instant) -> bool {
         let mut unfocus = false;
         let mut dirty = false;
         if let Some(entry) = self.composer.entries.get_mut(key) {
@@ -1253,11 +1133,6 @@ impl App {
                 entry.completion = None;
                 entry.dismissed_emoji = None;
                 entry.dismissed_mention = None;
-                if draft_text(entry.editor.text()) != entry.saved_draft {
-                    entry.draft_due = Some(now);
-                } else {
-                    entry.draft_due = None;
-                }
                 dirty = true;
             } else if entry.reply.take().is_some() {
                 dirty = true;
@@ -1574,18 +1449,13 @@ impl App {
         if !applied {
             return false;
         }
-        if let Some(entry) = self.composer.entries.get_mut(key) {
-            if entry.edit.is_none() {
-                entry.draft_due = Some(now + DRAFT_QUIET);
-            }
-        }
         self.recompute_completion(key);
         self.send_typing_if_due(key, now);
         true
     }
 
     fn send_composer(&mut self, now: Instant) -> bool {
-        let Some(key) = self.ensure_composer_key(now) else {
+        let Some(key) = self.ensure_composer_key() else {
             return false;
         };
         let (is_editing, pending, field, reply, tokens) = match self.composer.entries.get(&key) {
@@ -1625,7 +1495,6 @@ impl App {
                 reply_to: reply_to.clone(),
             });
             entry.completion = None;
-            entry.adoptable = false;
         }
         self.notice = None;
         self.ask(
@@ -1645,7 +1514,7 @@ impl App {
     }
 
     fn save_edit(&mut self, now: Instant) -> bool {
-        let Some(key) = self.ensure_composer_key(now) else {
+        let Some(key) = self.ensure_composer_key() else {
             return false;
         };
         let (pending, edit) = match self.composer.entries.get(&key) {
@@ -1729,8 +1598,6 @@ impl App {
                     entry.completion = None;
                     entry.dismissed_emoji = None;
                     entry.dismissed_mention = None;
-                    entry.saved_draft.clear();
-                    entry.draft_due = None;
                     entry.last_typing = None;
                     cleared = true;
                 } else if entry.reply.as_ref().map(|reply| reply.id.clone()) == pending.reply_to {
@@ -1739,15 +1606,6 @@ impl App {
             }
         }
         if cleared {
-            self.ask(
-                Tag::Draft {
-                    conversation: conversation.clone(),
-                },
-                Request::SetDraft {
-                    conversation: conversation.clone(),
-                    text: String::new(),
-                },
-            );
             self.ask(
                 Tag::Typing {
                     conversation: conversation.clone(),
@@ -1831,7 +1689,7 @@ impl App {
     }
 }
 
-fn restore_edit(entry: &mut Entry, now: Instant) {
+fn restore_edit(entry: &mut Entry, _now: Instant) {
     if let Some(edit) = entry.edit.take() {
         entry.editor.set_text(&edit.stash.text);
         entry.tokens = edit.stash.tokens;
@@ -1839,11 +1697,6 @@ fn restore_edit(entry: &mut Entry, now: Instant) {
         entry.completion = None;
         entry.dismissed_emoji = None;
         entry.dismissed_mention = None;
-        if draft_text(entry.editor.text()) != entry.saved_draft {
-            entry.draft_due = Some(now);
-        } else {
-            entry.draft_due = None;
-        }
     }
 }
 
@@ -2333,27 +2186,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_row_draft_does_not_refill_the_composer_after_a_send() {
-        let now = Instant::now();
-        let (mut app, key) = open_app("General");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
-        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE, now);
-        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE, now);
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
-        let client_id = app
-            .drain_requests()
-            .into_iter()
-            .find_map(|ask| match ask.request {
-                Request::Send { client_id, .. } => Some(client_id),
-                _ => None,
-            })
-            .expect("a send");
-        app.composer_send_succeeded(&key, &client_id, now);
-        app.composer.adopt_stored_draft(&key, "h");
-        assert_eq!(app.composer_draft(&key).as_deref(), Some(""));
-    }
-
-    #[test]
     fn drafts_stay_with_their_conversation_when_switching() {
         let now = Instant::now();
         let (mut app, key_a) = open_app("A");
@@ -2365,11 +2197,10 @@ mod tests {
         app.open_conversation(row_b, now);
         assert_eq!(app.composer.entries.get(&key_b).unwrap().editor.text(), "");
         assert_eq!(app.composer.entries.get(&key_a).unwrap().editor.text(), "hi");
-        let requests = app.drain_requests();
-        assert!(requests.iter().any(|ask| matches!(
-            &ask.request,
-            Request::SetDraft { conversation, text } if conversation == &key_a && text == "hi"
-        )));
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::SetDraft { .. })));
     }
 
     #[test]
@@ -2527,30 +2358,21 @@ mod tests {
     }
 
     #[test]
-    fn draft_debounce_saves_and_a_stored_draft_comes_back_on_open() {
+    fn drafts_are_neither_saved_nor_loaded() {
         let now = Instant::now();
-        let (mut app, key) = open_app("General");
-        assert!(press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now));
-        assert!(app.update(Msg::Paste("half typed".into()), now));
-        assert!(app.drain_requests().iter().all(|ask| !matches!(ask.request, Request::SetDraft { .. })));
-        assert!(app.next_deadline().is_some());
-        app.on_timer(now + DRAFT_QUIET);
-        let asks = app.drain_requests();
-        assert!(asks.iter().any(|ask| matches!(
-            &ask.request,
-            Request::SetDraft { conversation, text }
-                if conversation == &key && text == "half typed"
-        )));
-
+        let (mut app, _) = open_app("General");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        app.update(Msg::Paste("half typed".into()), now);
+        app.on_timer(now + Duration::from_secs(5));
         let key_b = Key::new(&app.accounts[0].key, "c2");
         let mut row_b = Conversation::new(key_b.clone(), ConversationKind::Direct, "B");
         row_b.draft = "stored draft".into();
         app.open_conversation(row_b, now);
-        let _ = app.drain_requests();
-        assert_eq!(
-            app.composer.entries.get(&key_b).unwrap().editor.text(),
-            "stored draft"
-        );
+        assert_eq!(app.composer_draft(&key_b).as_deref(), Some(""));
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::SetDraft { .. })));
     }
 
     #[test]

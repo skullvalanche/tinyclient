@@ -123,7 +123,6 @@ pub enum Tag {
     Send { conversation: Key, client_id: String },
     Retry { conversation: Key, client_id: String },
     Discard { conversation: Key, client_id: String },
-    Draft { conversation: Key },
     Typing { conversation: Key },
     Edit { conversation: Key, message_id: String },
     Delete { conversation: Key, message_id: String },
@@ -518,9 +517,6 @@ impl App {
         if let Some(due) = self.watch.due {
             consider(due);
         }
-        if let Some(at) = self.composer.next_deadline() {
-            consider(at);
-        }
         if let Some(at) = self.picker.next_deadline() {
             consider(at);
         }
@@ -553,13 +549,6 @@ impl App {
         }
         if self.watch.due.is_some_and(|due| due <= now) {
             self.send_watch(now);
-        }
-        if self
-            .composer
-            .next_deadline()
-            .is_some_and(|due| due <= now)
-        {
-            self.flush_composer_drafts(now);
         }
         let picker_out = self.picker.on_timer(now);
         for (tag, request) in picker_out.asks {
@@ -666,7 +655,6 @@ impl App {
         }
         match action {
             KeyAction::Quit => {
-                self.flush_composer_drafts(now);
                 self.quit = true;
                 true
             }
@@ -682,8 +670,7 @@ impl App {
             }
             KeyAction::Back => {
                 if self.open.take().is_some() {
-                    self.composer.leave(now);
-                    self.flush_composer_drafts(now);
+                    self.composer.leave();
                     let _ = self.read.in_flight.take();
                     self.mark_watch_dirty(now);
                     true
@@ -1331,10 +1318,8 @@ impl App {
 
     pub(crate) fn open_conversation(&mut self, row: Conversation, now: Instant) {
         let key = row.key.clone();
-        let stored_draft = row.draft.clone();
-        self.composer.open(key.clone(), &stored_draft, now);
+        self.composer.open(key.clone());
         self.picker.clear_selection();
-        self.flush_composer_drafts(now);
         self.open = Some(OpenConversation {
             key: key.clone(),
             row,
@@ -1855,7 +1840,7 @@ impl App {
                 self.composer_delete_succeeded(&conversation, &message_id);
                 false
             }
-            (Tag::Draft { .. }, Ok(Response::Ok)) | (Tag::Typing { .. }, Ok(Response::Ok)) => {
+            (Tag::Typing { .. }, Ok(Response::Ok)) => {
                 false
             }
             (
@@ -2024,7 +2009,7 @@ impl App {
                 conversation,
                 message_id,
             } => self.composer_edit_failed(conversation, message_id),
-            Tag::Discard { .. } | Tag::Draft { .. } | Tag::Typing { .. } | Tag::Delete { .. } => {}
+            Tag::Discard { .. } | Tag::Typing { .. } | Tag::Delete { .. } => {}
             Tag::React { .. } | Tag::Reactions { .. } | Tag::Catalog { .. } => {}
             Tag::ComposerEmoji { .. } => {}
             Tag::Find { .. }
@@ -2091,7 +2076,6 @@ impl App {
 
     fn apply_row(&mut self, key: Key, conversation: Conversation, now: Instant) -> bool {
         let mut changed = false;
-        let mut stored_draft = None;
         let in_filter = self
             .inbox
             .network
@@ -2111,15 +2095,11 @@ impl App {
         if let Some(open) = &mut self.open {
             if open.key == key {
                 open.row = conversation.clone();
-                stored_draft = Some(open.row.draft.clone());
                 changed = true;
             }
         }
         if self.nav_apply_row(&key, &conversation) {
             changed = true;
-        }
-        if let Some(draft) = stored_draft {
-            self.composer.adopt_stored_draft(&key, &draft);
         }
         if changed {
             self.clamp_inbox_scroll();
@@ -2379,7 +2359,6 @@ fn action_of(tag: &Tag) -> &'static str {
         Tag::Send { .. } => "send that message",
         Tag::Retry { .. } => "send that message again",
         Tag::Discard { .. } => "discard that message",
-        Tag::Draft { .. } => "save the draft",
         Tag::Typing { .. } => "show that you are typing",
         Tag::Edit { .. } => "save that edit",
         Tag::Delete { .. } => "delete that message",
@@ -3193,19 +3172,6 @@ mod tests {
         assert_eq!(app.open.as_ref().unwrap().key, beta_key);
         assert_eq!(app.composer_draft(&alpha_key).as_deref(), Some("half typed"));
         assert_eq!(app.composer_draft(&beta_key).as_deref(), Some(""));
-
-        // The draft timer saves it to Alpha, never to Beta.
-        app.on_timer(now + Duration::from_secs(1));
-        let asks = app.drain_requests();
-        assert!(asks.iter().any(|ask| matches!(
-            &ask.request,
-            Request::SetDraft { conversation, text }
-                if *conversation == alpha_key && text == "half typed"
-        )));
-        assert!(asks.iter().all(|ask| !matches!(
-            &ask.request,
-            Request::SetDraft { conversation, .. } if *conversation == beta_key
-        )));
 
         // A network filter while the draft is parked leaves the draft untouched.
         app.update(

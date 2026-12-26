@@ -23,8 +23,8 @@ messages.
   person asks, a second `Enter` starts the conversation, and `Esc` cancels.
 - Composer drafts are kept per conversation key. Opening another conversation (palette jump,
   network filter, sidebar navigation) parks the half-typed message with its original
-  conversation; it is never sent to or shown as the draft of the new conversation. Stored
-  drafts and the draft timer only touch their key's entry.
+  conversation; it is never sent to or shown as the draft of the new conversation. Unsent
+  text lasts only while the client runs: drafts are never saved to or loaded from chatd.
 - Typing in the composer, the picker or the palette is text: printable characters, digits,
   the characters iTerm2 composes with Option on a US layout (`¡ ™ £ ¢ ∞ § ¶ • ª º`) and
   Option+digits are inserted into the text/query and never trigger a command or a network
@@ -46,7 +46,7 @@ messages.
 | `src/ui/mod.rs` | `panes(width, height)`, `draw`, status line and hints, shared layout helpers. |
 | `src/ui/sidebar.rs` | Networks rail, Inbox list, Home, Folders, Spaces, Tree, Threads and Topics views, unread badges, watching rows. |
 | `src/ui/messages.rs` | Conversation header/list, rich message layout, reactions, media boxes, selection highlight, `visible_newest`, paging display. |
-| `src/ui/composer.rs` + `composer/{edit,format,mention}.rs` | Multiline composer, sending, reply, edit, delete/discard confirmations, mention and `:name:` completion, drafts, typing notices, failed send retry, picker choices. The emoji table is shared from `ui/picker/emoji.rs` (one copy). |
+| `src/ui/composer.rs` + `composer/{edit,format,mention}.rs` | Multiline composer, sending, reply, edit, delete/discard confirmations, mention and `:name:` completion, typing notices, failed send retry, picker choices. The emoji table is shared from `ui/picker/emoji.rs` (one copy). |
 | `src/ui/picker.rs` + `picker/{emoji,table}.rs` | Emoji, sticker and GIF picker; message selection; reactions; custom emoji drawing from media; the single emoji table and search. |
 | `src/ui/search.rs` | Command palette and message search (`Ctrl+K`), `Find`, `People`, `SearchMessages`, `SearchNetwork`, `StartDirect` confirmation. |
 | `src/ui/{signin,settings}.rs` | Reserved for Phase 3. |
@@ -61,7 +61,7 @@ decode happens on the drawing thread.
 Watch requests are debounced in `App` (`WATCH_QUIET` 200 ms, at most `WATCH_LATEST` 1 s) so the
 event loop has no polling timer. `App::next_deadline` only reports deadlines that are genuinely
 pending: typing expiry, the 5-minute `active` idle drop, the pending watch send, composer
-drafts/typing and the picker/palette search debounce.
+typing and the picker/palette search debounce.
 
 ## Mouse
 
