@@ -9,13 +9,15 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 pub enum KeyContext {
     Inbox,
     Conversation,
+    Composer,
 }
 
 impl KeyContext {
-    /// Whether a text field owns the keyboard. Phase 1 has no editable text input yet.
+    /// Whether a text field owns the keyboard.
     pub fn text_input_focused(self) -> bool {
         match self {
             KeyContext::Inbox | KeyContext::Conversation => false,
+            KeyContext::Composer => true,
         }
     }
 }
@@ -26,6 +28,45 @@ pub enum ScrollStep {
     Line,
     HalfPage,
     Page,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerAction {
+    Insert(char),
+    Newline,
+    Send,
+    Cancel,
+    Left,
+    Right,
+    Up,
+    Down,
+    WordLeft,
+    WordRight,
+    LineStart,
+    LineEnd,
+    DocStart,
+    DocEnd,
+    SelectLeft,
+    SelectRight,
+    SelectUp,
+    SelectDown,
+    SelectWordLeft,
+    SelectWordRight,
+    SelectLineStart,
+    SelectLineEnd,
+    SelectDocStart,
+    SelectDocEnd,
+    Backspace,
+    Delete,
+    DeleteWordLeft,
+    DeleteWordRight,
+    DeleteLineStart,
+    DeleteLineEnd,
+    Undo,
+    Redo,
+    SelectAll,
+    CompleteAccept,
+    CompletePrev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +87,14 @@ pub enum KeyAction {
     ScrollDown(ScrollStep),
     ScrollTop,
     ScrollBottom,
+    FocusComposer,
+    Composer(ComposerAction),
+    SelectMessagePrev,
+    SelectMessageNext,
+    Reply,
+    EditSelected,
+    DeleteSelected,
+    RetryFailed,
 }
 
 fn digit_number(digit: u8) -> KeyAction {
@@ -87,6 +136,9 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return KeyAction::Quit;
+    }
+    if context == KeyContext::Composer {
+        return map_composer(key);
     }
     if key.modifiers.contains(KeyModifiers::ALT)
         && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -132,8 +184,88 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::PageUp | KeyCode::Char('b') => KeyAction::ScrollUp(ScrollStep::Page),
             KeyCode::Char('g') | KeyCode::Home => KeyAction::ScrollTop,
             KeyCode::Char('G') | KeyCode::End => KeyAction::ScrollBottom,
+            KeyCode::Enter | KeyCode::Char('i') => KeyAction::FocusComposer,
+            KeyCode::Char('[') => KeyAction::SelectMessagePrev,
+            KeyCode::Char(']') => KeyAction::SelectMessageNext,
+            KeyCode::Char('R') => KeyAction::Reply,
+            KeyCode::Char('e') => KeyAction::EditSelected,
+            KeyCode::Char('x') => KeyAction::DeleteSelected,
+            KeyCode::Char('t') => KeyAction::RetryFailed,
             _ => KeyAction::None,
         },
+        KeyContext::Composer => map_composer(key),
+    }
+}
+
+/// Keys inside the focused composer. Every printable character, including digits and the
+/// Option-composed characters used for inbox filtering elsewhere, is text here and never a
+/// command. Only Ctrl+C keeps its global meaning.
+fn map_composer(key: KeyEvent) -> KeyAction {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    if ctrl {
+        return match key.code {
+            KeyCode::Char('a') if shift => KeyAction::Composer(ComposerAction::SelectAll),
+            KeyCode::Char('a') => KeyAction::Composer(ComposerAction::LineStart),
+            KeyCode::Char('e') => KeyAction::Composer(ComposerAction::LineEnd),
+            KeyCode::Char('k') => KeyAction::Composer(ComposerAction::DeleteLineEnd),
+            KeyCode::Char('u') => KeyAction::Composer(ComposerAction::DeleteLineStart),
+            KeyCode::Char('w') | KeyCode::Backspace => {
+                KeyAction::Composer(ComposerAction::DeleteWordLeft)
+            }
+            KeyCode::Char('d') | KeyCode::Delete => KeyAction::Composer(ComposerAction::Delete),
+            KeyCode::Char('b') => KeyAction::Composer(ComposerAction::Left),
+            KeyCode::Char('f') => KeyAction::Composer(ComposerAction::Right),
+            KeyCode::Char('h') => KeyAction::Composer(ComposerAction::Backspace),
+            KeyCode::Char('z') if shift => KeyAction::Composer(ComposerAction::Redo),
+            KeyCode::Char('z') => KeyAction::Composer(ComposerAction::Undo),
+            KeyCode::Char('y') => KeyAction::Composer(ComposerAction::Redo),
+            KeyCode::Enter => KeyAction::Composer(ComposerAction::Newline),
+            _ => KeyAction::None,
+        };
+    }
+    if alt {
+        match key.code {
+            KeyCode::Enter => return KeyAction::Composer(ComposerAction::Newline),
+            KeyCode::Backspace => return KeyAction::Composer(ComposerAction::DeleteWordLeft),
+            KeyCode::Delete => return KeyAction::Composer(ComposerAction::DeleteWordRight),
+            KeyCode::Left if shift => return KeyAction::Composer(ComposerAction::SelectWordLeft),
+            KeyCode::Left => return KeyAction::Composer(ComposerAction::WordLeft),
+            KeyCode::Right if shift => return KeyAction::Composer(ComposerAction::SelectWordRight),
+            KeyCode::Right => return KeyAction::Composer(ComposerAction::WordRight),
+            KeyCode::Char(c) if !c.is_control() => {
+                return KeyAction::Composer(ComposerAction::Insert(c));
+            }
+            _ => {}
+        }
+    }
+    match key.code {
+        KeyCode::Enter if shift => KeyAction::Composer(ComposerAction::Newline),
+        KeyCode::Enter => KeyAction::Composer(ComposerAction::Send),
+        KeyCode::Esc => KeyAction::Composer(ComposerAction::Cancel),
+        KeyCode::Tab => KeyAction::Composer(ComposerAction::CompleteAccept),
+        KeyCode::BackTab => KeyAction::Composer(ComposerAction::CompletePrev),
+        KeyCode::Backspace => KeyAction::Composer(ComposerAction::Backspace),
+        KeyCode::Delete => KeyAction::Composer(ComposerAction::Delete),
+        KeyCode::Left if shift => KeyAction::Composer(ComposerAction::SelectLeft),
+        KeyCode::Left => KeyAction::Composer(ComposerAction::Left),
+        KeyCode::Right if shift => KeyAction::Composer(ComposerAction::SelectRight),
+        KeyCode::Right => KeyAction::Composer(ComposerAction::Right),
+        KeyCode::Up if shift => KeyAction::Composer(ComposerAction::SelectUp),
+        KeyCode::Up => KeyAction::Composer(ComposerAction::Up),
+        KeyCode::Down if shift => KeyAction::Composer(ComposerAction::SelectDown),
+        KeyCode::Down => KeyAction::Composer(ComposerAction::Down),
+        KeyCode::Home if ctrl && shift => KeyAction::Composer(ComposerAction::SelectDocStart),
+        KeyCode::Home if ctrl => KeyAction::Composer(ComposerAction::DocStart),
+        KeyCode::Home if shift => KeyAction::Composer(ComposerAction::SelectLineStart),
+        KeyCode::Home => KeyAction::Composer(ComposerAction::LineStart),
+        KeyCode::End if ctrl && shift => KeyAction::Composer(ComposerAction::SelectDocEnd),
+        KeyCode::End if ctrl => KeyAction::Composer(ComposerAction::DocEnd),
+        KeyCode::End if shift => KeyAction::Composer(ComposerAction::SelectLineEnd),
+        KeyCode::End => KeyAction::Composer(ComposerAction::LineEnd),
+        KeyCode::Char(c) if !ctrl => KeyAction::Composer(ComposerAction::Insert(c)),
+        _ => KeyAction::None,
     }
 }
 
@@ -266,6 +398,51 @@ mod tests {
                 KeyAction::None
             );
         }
+    }
+
+    #[test]
+    fn composer_types_digits_composed_chars_q_j_and_option_digits() {
+        for ch in [
+            '0', '1', '9', 'q', 'j', '¡', '™', '£', '¢', '∞', '§', '¶', '•', 'ª', 'º',
+        ] {
+            assert_eq!(
+                map(key(KeyCode::Char(ch), KeyModifiers::NONE), KeyContext::Composer),
+                KeyAction::Composer(ComposerAction::Insert(ch)),
+                "{ch}"
+            );
+        }
+        assert_eq!(
+            map(key(KeyCode::Char('1'), KeyModifiers::ALT), KeyContext::Composer),
+            KeyAction::Composer(ComposerAction::Insert('1'))
+        );
+        assert_eq!(
+            map(key(KeyCode::Char('c'), KeyModifiers::CONTROL), KeyContext::Composer),
+            KeyAction::Quit
+        );
+    }
+
+    #[test]
+    fn composer_enter_sends_and_shift_or_option_enter_adds_a_line() {
+        assert_eq!(
+            map(key(KeyCode::Enter, KeyModifiers::NONE), KeyContext::Composer),
+            KeyAction::Composer(ComposerAction::Send)
+        );
+        assert_eq!(
+            map(key(KeyCode::Enter, KeyModifiers::SHIFT), KeyContext::Composer),
+            KeyAction::Composer(ComposerAction::Newline)
+        );
+        assert_eq!(
+            map(key(KeyCode::Enter, KeyModifiers::ALT), KeyContext::Composer),
+            KeyAction::Composer(ComposerAction::Newline)
+        );
+        assert_eq!(
+            map(key(KeyCode::Esc, KeyModifiers::NONE), KeyContext::Composer),
+            KeyAction::Composer(ComposerAction::Cancel)
+        );
+        assert_eq!(
+            map(key(KeyCode::Char('q'), KeyModifiers::NONE), KeyContext::Composer),
+            KeyAction::Composer(ComposerAction::Insert('q'))
+        );
     }
 
     #[test]
