@@ -41,6 +41,12 @@ pub enum KeyAction {
     SelectFirst,
     SelectLast,
     OpenSelected,
+    ToggleCollapse,
+    GoInbox,
+    BrowseHome,
+    BrowseFolders,
+    BrowseSpaces,
+    BrowseThreads,
     FilterNetwork(Option<u8>),
     ScrollUp(ScrollStep),
     ScrollDown(ScrollStep),
@@ -115,6 +121,12 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::Char('g') | KeyCode::Home => KeyAction::SelectFirst,
             KeyCode::Char('G') | KeyCode::End => KeyAction::SelectLast,
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => KeyAction::OpenSelected,
+            KeyCode::Char(' ') => KeyAction::ToggleCollapse,
+            KeyCode::Char('i') => KeyAction::GoInbox,
+            KeyCode::Char('n') => KeyAction::BrowseHome,
+            KeyCode::Char('f') => KeyAction::BrowseFolders,
+            KeyCode::Char('s') => KeyAction::BrowseSpaces,
+            KeyCode::Char('t') => KeyAction::BrowseThreads,
             KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => KeyAction::Back,
             _ => KeyAction::None,
         },
@@ -256,6 +268,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sidebar_browsing_keys_live_only_in_the_list() {
+        for (code, action) in [
+            (KeyCode::Char('n'), KeyAction::BrowseHome),
+            (KeyCode::Char('f'), KeyAction::BrowseFolders),
+            (KeyCode::Char('s'), KeyAction::BrowseSpaces),
+            (KeyCode::Char('t'), KeyAction::BrowseThreads),
+            (KeyCode::Char('i'), KeyAction::GoInbox),
+            (KeyCode::Char(' '), KeyAction::ToggleCollapse),
+        ] {
+            assert_eq!(map(key(code, KeyModifiers::NONE), KeyContext::Inbox), action);
+        }
+        // In a conversation, `f` and space still page the message list.
+        assert_eq!(
+            map(key(KeyCode::Char('f'), KeyModifiers::NONE), KeyContext::Conversation),
+            KeyAction::ScrollDown(ScrollStep::Page)
+        );
+        assert_eq!(
+            map(key(KeyCode::Char(' '), KeyModifiers::NONE), KeyContext::Conversation),
+            KeyAction::ScrollDown(ScrollStep::Page)
+        );
     }
 
     #[test]

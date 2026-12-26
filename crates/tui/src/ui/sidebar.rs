@@ -1,17 +1,154 @@
-//! The left rail and the Inbox list.
+//! The left rail and the middle navigation pane.
 //!
-//! Phase 1 shows the signed-in networks as a read-only rail and the unified Inbox as one
-//! selectable list. Phase 2 task D replaces this file's sidebar with Home, Folders, Spaces, the
-//! space tree, Threads and Topics, and adds the `Watching.space` and `Watching.people` sources.
+//! Phase 1 showed the signed-in networks as a read-only rail and the unified Inbox as one
+//! selectable list. Phase 2 task D adds the network Home, Folders, Spaces, the Space tree with
+//! its groups, followed Threads and forum Topics, with unread and mention badges. The middle
+//! pane shows one list at a time; `Esc` goes back up the stack, and opening a conversation (a
+//! thread or a forum topic included) shows its messages in place of the message pane.
 
-use crate::app::{App, Connection};
+use crate::app::{App, Connection, Tag};
 use crate::text;
-use protocol::{AccountStatus, Badge, Conversation, Link, Network};
+use protocol::{
+    AccountKey, AccountStatus, Badge, Conversation, ConversationKind, Folder, Group, InboxCounts,
+    Key, Link, Network, Request, Shelf, Space, TopicSort, PAGE_LIMIT, ROWS_WATCHED,
+};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
+use std::collections::HashSet;
+use std::time::Instant;
+
+/// The largest page chatd answers for `Tree` (protocol: up to 500 rows).
+pub const TREE_PAGE: u32 = 500;
+
+/// Which list the middle pane shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Inbox,
+    Home {
+        network: Network,
+        folder: Option<String>,
+        shelf: Shelf,
+    },
+    Folders {
+        network: Network,
+    },
+    Spaces {
+        network: Network,
+        folder: Option<String>,
+    },
+    Tree {
+        space: Key,
+        name: String,
+    },
+    Threads {
+        space: Key,
+        name: String,
+    },
+    Topics {
+        forum: Key,
+        title: String,
+    },
+}
+
+impl View {
+    pub fn is_inbox(&self) -> bool {
+        matches!(self, View::Inbox)
+    }
+
+    fn network(&self) -> Option<Network> {
+        match self {
+            View::Inbox => None,
+            View::Home { network, .. }
+            | View::Folders { network }
+            | View::Spaces { network, .. } => Some(*network),
+            View::Tree { space, .. } | View::Threads { space, .. } => Some(space.network),
+            View::Topics { forum, .. } => Some(forum.network),
+        }
+    }
+}
+
+/// State of the middle navigation pane, separate from the Inbox's own list state.
+#[derive(Debug, Default)]
+pub struct NavState {
+    pub view: View,
+    // navigation data for the active view
+    /// Views to return to with `Esc`, innermost last.
+    pub stack: Vec<View>,
+    pub groups: Vec<Group>,
+    pub conversations: Vec<Conversation>,
+    pub spaces: Vec<Space>,
+    pub folders: Vec<Folder>,
+    pub total: u32,
+    pub conv_loaded: bool,
+    pub conv_loading: bool,
+    pub conv_loading_more: bool,
+    pub folders_loaded: bool,
+    pub folders_loading: bool,
+    pub spaces_loaded: bool,
+    pub spaces_loading: bool,
+    pub selected: usize,
+    pub scroll: usize,
+    pub epoch: u64,
+}
+
+impl NavState {
+    pub fn is_inbox(&self) -> bool {
+        self.view.is_inbox()
+    }
+}
+
+/// One drawn line of a navigation list.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum NavRow {
+    Header(String),
+    Folder(Folder),
+    Space(Space),
+    Group {
+        group: Group,
+        space: Key,
+        rollup: Rollup,
+    },
+    Conversation {
+        row: Conversation,
+        depth: u8,
+    },
+    Threads {
+        space: Key,
+        name: String,
+    },
+}
+
+impl NavRow {
+    fn selectable(&self) -> bool {
+        !matches!(self, NavRow::Header(_))
+    }
+}
+
+/// What a collapsed Group says about its loaded conversations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rollup {
+    pub mentions: u32,
+    pub dot: bool,
+}
+
+impl Rollup {
+    fn of<'a>(rows: impl IntoIterator<Item = &'a Conversation>) -> Rollup {
+        let mut rollup = Rollup::default();
+        for row in rows {
+            if row.mentions > 0 {
+                rollup.mentions += row.mentions;
+            } else if row.unread > 0 && !row.muted {
+                rollup.dot = true;
+            }
+        }
+        rollup
+    }
+}
 
 /// The network to emphasise: the open conversation's when one is open, otherwise the inbox row
 /// under the cursor.
@@ -58,6 +195,51 @@ pub fn inbox_title(app: &App) -> String {
             None => format!(" Inbox · {} ", network.label()),
         },
         None => " Inbox ".to_owned(),
+    }
+}
+
+fn network_suffix(app: &App, network: Network) -> String {
+    match app.network_number(network) {
+        Some(number) => format!(" · {number} {}", network.label()),
+        None => format!(" · {}", network.label()),
+    }
+}
+
+fn view_title(app: &App) -> String {
+    match &app.nav.view {
+        View::Inbox => inbox_title(app),
+        View::Home {
+            network, folder, ..
+        } => match folder {
+            Some(id) => {
+                let name = app
+                    .nav
+                    .folders
+                    .iter()
+                    .find(|folder| folder.key.id == *id)
+                    .map(|folder| folder_name(folder, &app.nav.spaces))
+                    .unwrap_or_else(|| id.clone());
+                format!(" {name} · {} ", network.label())
+            }
+            None => format!(" Home{} ", network_suffix(app, *network)),
+        },
+        View::Folders { network } => format!(" Folders{} ", network_suffix(app, *network)),
+        View::Spaces { network, folder } => match folder {
+            Some(id) => {
+                let name = app
+                    .nav
+                    .folders
+                    .iter()
+                    .find(|folder| folder.key.id == *id)
+                    .map(|folder| folder_name(folder, &app.nav.spaces))
+                    .unwrap_or_else(|| id.clone());
+                format!(" {name} · {} ", network.label())
+            }
+            None => format!(" Spaces{} ", network_suffix(app, *network)),
+        },
+        View::Tree { name, .. } => format!(" Tree · {name} "),
+        View::Threads { name, .. } => format!(" Threads · {name} "),
+        View::Topics { title, .. } => format!(" Topics · {title} "),
     }
 }
 
@@ -117,6 +299,14 @@ pub fn draw_networks(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 pub fn draw_inbox(frame: &mut Frame, app: &App, area: Rect) {
+    if app.nav.is_inbox() {
+        draw_inbox_list(frame, app, area);
+    } else {
+        draw_nav(frame, app, area);
+    }
+}
+
+fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::bordered().title(inbox_title(app));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -160,7 +350,10 @@ pub fn draw_inbox(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn row_style(app: &App, conversation: &Conversation, selected: bool) -> Style {
-    let open = app.open.as_ref().is_some_and(|pane| pane.key == conversation.key);
+    let open = app
+        .open
+        .as_ref()
+        .is_some_and(|pane| pane.key == conversation.key);
     if open {
         Style::default()
             .fg(Color::White)
@@ -200,6 +393,1438 @@ fn inbox_line(conversation: &Conversation, number: Option<usize>, width: usize) 
     Line::from(text::truncate(&words, width))
 }
 
+fn folder_name(folder: &Folder, spaces: &[Space]) -> String {
+    if !folder.name.is_empty() {
+        return folder.name.clone();
+    }
+    let names: Vec<&str> = folder
+        .spaces
+        .iter()
+        .filter_map(|id| {
+            spaces
+                .iter()
+                .find(|space| {
+                    space.key.account == folder.key.account
+                        && space.key.network == folder.key.network
+                        && space.key.id == *id
+                })
+                .map(|space| space.name.as_str())
+        })
+        .take(3)
+        .collect();
+    if names.is_empty() {
+        "Folder".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+fn conversation_badge_words(conversation: &Conversation) -> String {
+    let mut words = String::new();
+    if conversation.mentions > 0 {
+        words.push_str(&format!("@{}", conversation.mentions));
+    }
+    match conversation.badge() {
+        Badge::None => {}
+        Badge::Dot => {
+            if words.is_empty() {
+                words.push('•');
+            }
+        }
+        Badge::Count(count) => {
+            if conversation.mentions == 0 {
+                words.push_str(&count.to_string());
+            } else if count > conversation.mentions {
+                words.push(' ');
+                words.push_str(&count.to_string());
+            }
+        }
+    }
+    words
+}
+
+fn folder_badge_words(folder: &Folder) -> String {
+    let mut words = String::new();
+    if folder.mentions > 0 {
+        words.push_str(&format!("@{}", folder.mentions));
+    }
+    if folder.unread > 0 {
+        if !words.is_empty() {
+            words.push(' ');
+        }
+        words.push_str(&folder.unread.to_string());
+    }
+    words
+}
+
+fn space_badge_words(space: &Space) -> String {
+    if space.attention > 0 {
+        space.attention.to_string()
+    } else if space.unread && !space.muted {
+        "•".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn rollup_words(rollup: Rollup) -> String {
+    let mut words = String::new();
+    if rollup.mentions > 0 {
+        words.push_str(&format!("@{}", rollup.mentions));
+    }
+    if rollup.dot {
+        if !words.is_empty() {
+            words.push(' ');
+        }
+        words.push('•');
+    }
+    words
+}
+
+fn badge_prefix(words: &str) -> String {
+    if words.is_empty() {
+        String::new()
+    } else {
+        format!("{words} ")
+    }
+}
+
+/// The visible lines of the middle pane's current view.
+pub fn nav_rows(app: &App) -> Vec<NavRow> {
+    let nav = &app.nav;
+    match &nav.view {
+        View::Inbox => Vec::new(),
+        View::Home { folder, .. } => {
+            let mut rows = Vec::new();
+            if folder.is_none() {
+                let folder_ids: HashSet<&str> = nav
+                    .folders
+                    .iter()
+                    .map(|folder| folder.key.id.as_str())
+                    .collect();
+                if !nav.folders.is_empty() {
+                    rows.push(NavRow::Header("Folders".to_owned()));
+                    rows.extend(nav.folders.iter().cloned().map(NavRow::Folder));
+                }
+                let ungrouped: Vec<&Space> = nav
+                    .spaces
+                    .iter()
+                    .filter(|space| {
+                        space
+                            .folder
+                            .as_deref()
+                            .is_none_or(|id| !folder_ids.contains(id))
+                    })
+                    .collect();
+                if !ungrouped.is_empty() {
+                    rows.push(NavRow::Header("Spaces".to_owned()));
+                    rows.extend(ungrouped.into_iter().cloned().map(NavRow::Space));
+                }
+                if !nav.conversations.is_empty() && !rows.is_empty() {
+                    rows.push(NavRow::Header("Chats".to_owned()));
+                }
+            }
+            rows.extend(
+                nav.conversations
+                    .iter()
+                    .cloned()
+                    .map(|row| NavRow::Conversation { row, depth: 0 }),
+            );
+            rows
+        }
+        View::Folders { .. } => nav.folders.iter().cloned().map(NavRow::Folder).collect(),
+        View::Spaces { folder, .. } => {
+            let folder_members = folder.as_ref().and_then(|id| {
+                nav.folders
+                    .iter()
+                    .find(|folder| folder.key.id == *id)
+                    .map(|folder| &folder.spaces)
+            });
+            nav.spaces
+                .iter()
+                .filter(|space| match folder {
+                    None => true,
+                    Some(id) => {
+                        space.folder.as_deref() == Some(id.as_str())
+                            || folder_members.is_some_and(|members| members.contains(&space.key.id))
+                    }
+                })
+                .cloned()
+                .map(NavRow::Space)
+                .collect()
+        }
+        View::Tree { space, name } => {
+            let mut rows = Vec::new();
+            rows.push(NavRow::Threads {
+                space: space.clone(),
+                name: name.clone(),
+            });
+            let mut groups: Vec<&Group> = nav.groups.iter().collect();
+            groups.sort_by_key(|group| (group.position, group.id.as_str()));
+            let known: HashSet<&str> = groups.iter().map(|group| group.id.as_str()).collect();
+            let loose: Vec<&Conversation> = nav
+                .conversations
+                .iter()
+                .filter(|row| {
+                    row.group
+                        .as_deref()
+                        .is_none_or(|group| !known.contains(group))
+                })
+                .collect();
+            for conversation in loose {
+                rows.push(NavRow::Conversation {
+                    row: conversation.clone(),
+                    depth: 0,
+                });
+            }
+            for group in groups {
+                let members: Vec<&Conversation> = nav
+                    .conversations
+                    .iter()
+                    .filter(|row| row.group.as_deref() == Some(group.id.as_str()))
+                    .collect();
+                if group.count == 0 && members.is_empty() {
+                    continue;
+                }
+                let rollup = Rollup::of(members.iter().copied());
+                rows.push(NavRow::Group {
+                    group: group.clone(),
+                    space: space.clone(),
+                    rollup,
+                });
+                if !group.collapsed {
+                    for conversation in members {
+                        rows.push(NavRow::Conversation {
+                            row: conversation.clone(),
+                            depth: 1,
+                        });
+                    }
+                }
+            }
+            rows
+        }
+        View::Threads { .. } | View::Topics { .. } => nav
+            .conversations
+            .iter()
+            .cloned()
+            .map(|row| NavRow::Conversation { row, depth: 0 })
+            .collect(),
+    }
+}
+
+fn kind_glyph(kind: ConversationKind) -> &'static str {
+    match kind {
+        ConversationKind::Direct => "@ ",
+        ConversationKind::Group => "% ",
+        ConversationKind::Channel => "# ",
+        ConversationKind::Announcement => "! ",
+        ConversationKind::Voice => "~ ",
+        ConversationKind::Forum => "▤ ",
+        ConversationKind::Thread => "↳ ",
+    }
+}
+
+fn nav_row_style(app: &App, row: &NavRow, selected: bool) -> Style {
+    let open = match row {
+        NavRow::Conversation { row, .. } => {
+            app.open.as_ref().is_some_and(|pane| pane.key == row.key)
+        }
+        _ => false,
+    };
+    if open {
+        return Style::default()
+            .fg(Color::White)
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD);
+    }
+    if selected && app.open.is_none() {
+        return Style::default()
+            .fg(Color::Black)
+            .bg(Color::White)
+            .add_modifier(Modifier::BOLD);
+    }
+    if matches!(row, NavRow::Header(_)) {
+        return Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD);
+    }
+    let muted = match row {
+        NavRow::Space(space) => space.muted,
+        NavRow::Group { group, .. } => group.muted,
+        NavRow::Conversation { row, .. } => row.muted,
+        _ => false,
+    };
+    if muted {
+        return Style::default().fg(Color::DarkGray);
+    }
+    let attention = match row {
+        NavRow::Folder(folder) => folder.unread > 0 || folder.mentions > 0,
+        NavRow::Space(space) => space.attention > 0 || space.unread,
+        NavRow::Group { rollup, .. } => rollup.mentions > 0 || rollup.dot,
+        NavRow::Conversation { row, .. } => row.badge() != Badge::None,
+        _ => false,
+    };
+    if attention {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    }
+}
+
+fn nav_line(app: &App, row: &NavRow, width: usize) -> Line<'static> {
+    let words = match row {
+        NavRow::Header(label) => format!("── {label} ──"),
+        NavRow::Folder(folder) => {
+            let badge = folder_badge_words(folder);
+            format!(
+                "▸ {}{}",
+                badge_prefix(&badge),
+                folder_name(folder, &app.nav.spaces)
+            )
+        }
+        NavRow::Space(space) => {
+            let badge = space_badge_words(space);
+            format!("▸ {}{}", badge_prefix(&badge), space.name)
+        }
+        NavRow::Group { group, rollup, .. } => {
+            let mark = if group.collapsed { "▸" } else { "▾" };
+            let name = if group.emoji.is_empty() {
+                group.name.clone()
+            } else {
+                format!("{} {}", group.emoji, group.name)
+            };
+            let badge = if group.collapsed {
+                rollup_words(*rollup)
+            } else {
+                String::new()
+            };
+            format!("{mark} {}{}", badge_prefix(&badge), name)
+        }
+        NavRow::Threads { .. } => "↳ Threads".to_owned(),
+        NavRow::Conversation { row, depth } => {
+            let indent = "  ".repeat(usize::from(*depth));
+            let badge = conversation_badge_words(row);
+            let title = if row.title.is_empty() {
+                "(untitled)"
+            } else {
+                row.title.as_str()
+            };
+            format!(
+                "{indent}{}{}{}",
+                kind_glyph(row.kind),
+                badge_prefix(&badge),
+                title
+            )
+        }
+    };
+    Line::from(text::truncate(&words, width))
+}
+
+fn nav_busy(app: &App) -> bool {
+    match &app.nav.view {
+        View::Inbox => false,
+        View::Home { .. } => {
+            app.nav.conv_loading || app.nav.folders_loading || app.nav.spaces_loading
+        }
+        View::Folders { .. } => app.nav.folders_loading || app.nav.spaces_loading,
+        View::Spaces { .. } => app.nav.spaces_loading,
+        View::Tree { .. } | View::Threads { .. } | View::Topics { .. } => app.nav.conv_loading,
+    }
+}
+
+fn nav_empty_words(app: &App) -> String {
+    if nav_busy(app) {
+        return match app.connection {
+            Connection::Live { .. } => "Loading…".to_owned(),
+            Connection::Failed(_) => "No connection".to_owned(),
+            _ => "Waiting for chatd…".to_owned(),
+        };
+    }
+    let words = match &app.nav.view {
+        View::Inbox => "No conversations",
+        View::Home {
+            folder: Some(_), ..
+        } => "No chats in this folder",
+        View::Home { .. } => "No conversations",
+        View::Folders { .. } => "No folders",
+        View::Spaces { .. } => "No spaces",
+        View::Tree { .. } => "No channels",
+        View::Threads { .. } => "No threads",
+        View::Topics { .. } => "No topics",
+    };
+    words.to_owned()
+}
+
+fn draw_nav(frame: &mut Frame, app: &App, area: Rect) {
+    let title = view_title(app);
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let rows = nav_rows(app);
+    if rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(text::truncate(
+                &nav_empty_words(app),
+                usize::from(inner.width),
+            ))
+            .style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    }
+    let height = usize::from(inner.height);
+    let selected = app.nav.selected.min(rows.len() - 1);
+    let top = app.nav.scroll.min(rows.len().saturating_sub(1));
+    for row in 0..height {
+        let index = top + row;
+        let Some(entry) = rows.get(index) else {
+            break;
+        };
+        let line = nav_line(app, entry, usize::from(inner.width));
+        let style = nav_row_style(app, entry, index == selected);
+        let y = inner.y + row as u16;
+        frame.render_widget(
+            Paragraph::new(line).style(style),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    }
+}
+
+fn nav_height(app: &App) -> usize {
+    let panes = super::panes(app.width, app.height);
+    if panes.too_small {
+        0
+    } else {
+        usize::from(super::inner(panes.conversations).height)
+    }
+}
+
+/// Conversation rows visible in the middle pane right now, for `Watching::rows`.
+pub fn watched_rows(app: &App) -> Vec<Key> {
+    if app.nav.is_inbox() {
+        let height = nav_height(app);
+        if app.inbox.rows.is_empty() || height == 0 {
+            return Vec::new();
+        }
+        let start = app.inbox.scroll.min(app.inbox.rows.len());
+        let end = (start + height).min(app.inbox.rows.len());
+        return app.inbox.rows[start..end]
+            .iter()
+            .take(ROWS_WATCHED)
+            .map(|row| row.key.clone())
+            .collect();
+    }
+    let rows = nav_rows(app);
+    let height = nav_height(app);
+    if rows.is_empty() || height == 0 {
+        return Vec::new();
+    }
+    let start = app.nav.scroll.min(rows.len());
+    let end = (start + height).min(rows.len());
+    rows[start..end]
+        .iter()
+        .filter_map(|row| match row {
+            NavRow::Conversation { row, .. } => Some(row.key.clone()),
+            _ => None,
+        })
+        .take(ROWS_WATCHED)
+        .collect()
+}
+
+/// The Space whose tree is on screen, for `Watching::space`.
+pub fn watched_space(app: &App) -> Option<Key> {
+    match &app.nav.view {
+        View::Tree { space, .. } => Some(space.clone()),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NavAnchor {
+    Conversation(Key),
+    Space(Key),
+    Folder(Key),
+    Group(String),
+    Threads,
+}
+
+fn anchor_for_row(row: &NavRow) -> Option<NavAnchor> {
+    match row {
+        NavRow::Header(_) => None,
+        NavRow::Folder(folder) => Some(NavAnchor::Folder(folder.key.clone())),
+        NavRow::Space(space) => Some(NavAnchor::Space(space.key.clone())),
+        NavRow::Group { group, .. } => Some(NavAnchor::Group(group.id.clone())),
+        NavRow::Conversation { row, .. } => Some(NavAnchor::Conversation(row.key.clone())),
+        NavRow::Threads { .. } => Some(NavAnchor::Threads),
+    }
+}
+
+fn anchor_matches(row: &NavRow, anchor: &NavAnchor) -> bool {
+    match (anchor_for_row(row), anchor) {
+        (Some(NavAnchor::Conversation(a)), NavAnchor::Conversation(b)) => a == *b,
+        (Some(NavAnchor::Space(a)), NavAnchor::Space(b)) => a == *b,
+        (Some(NavAnchor::Folder(a)), NavAnchor::Folder(b)) => a == *b,
+        (Some(NavAnchor::Group(a)), NavAnchor::Group(b)) => a == *b,
+        (Some(NavAnchor::Threads), NavAnchor::Threads) => true,
+        _ => false,
+    }
+}
+
+fn nav_anchor_row(app: &App) -> Option<NavAnchor> {
+    let rows = nav_rows(app);
+    rows.get(app.nav.selected).and_then(anchor_for_row)
+}
+
+fn clamp_nav(app: &mut App) -> Vec<NavRow> {
+    let rows = nav_rows(app);
+    let selectables: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.selectable())
+        .map(|(index, _)| index)
+        .collect();
+    if selectables.is_empty() {
+        app.nav.selected = 0;
+        app.nav.scroll = 0;
+        return rows;
+    }
+    if !selectables.contains(&app.nav.selected) {
+        let selected = app.nav.selected;
+        app.nav.selected = selectables
+            .iter()
+            .copied()
+            .find(|index| *index >= selected)
+            .unwrap_or(*selectables.last().unwrap());
+    }
+    let height = nav_height(app).max(1);
+    if app.nav.scroll >= rows.len() {
+        app.nav.scroll = rows.len() - 1;
+    }
+    if app.nav.selected < app.nav.scroll {
+        app.nav.scroll = app.nav.selected;
+    }
+    if app.nav.selected >= app.nav.scroll + height {
+        app.nav.scroll = app.nav.selected + 1 - height;
+    }
+    rows
+}
+
+fn restore_nav_anchor(app: &mut App, anchor: Option<NavAnchor>) {
+    if let Some(anchor) = anchor {
+        let rows = nav_rows(app);
+        if let Some(index) = rows.iter().position(|row| anchor_matches(row, &anchor)) {
+            app.nav.selected = index;
+        }
+    }
+    let _ = clamp_nav(app);
+}
+
+fn selectable_indices(rows: &[NavRow]) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| row.selectable())
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn append_conversations(out: &mut Vec<Conversation>, page: Vec<Conversation>) {
+    for row in page {
+        if !out.iter().any(|known| known.key == row.key) {
+            out.push(row);
+        }
+    }
+}
+
+fn nav_maybe_load_more(app: &mut App) {
+    if app.nav.is_inbox() {
+        return;
+    }
+    let rows = nav_rows(app);
+    if rows.is_empty() || app.nav.selected + 3 < rows.len() {
+        return;
+    }
+    let epoch = app.nav.epoch;
+    match app.nav.view.clone() {
+        View::Home {
+            network,
+            folder,
+            shelf,
+        } => {
+            let total = usize::try_from(app.nav.total).unwrap_or(usize::MAX);
+            if app.nav.conv_loaded
+                && !app.nav.conv_loading
+                && !app.nav.conv_loading_more
+                && app.nav.conversations.len() < total
+            {
+                let offset = app.nav.conversations.len() as u32;
+                app.nav.conv_loading_more = true;
+                app.ask(
+                    Tag::NavHome {
+                        offset,
+                        append: true,
+                        epoch,
+                    },
+                    Request::Home {
+                        network,
+                        account: None,
+                        folder,
+                        shelf,
+                        offset,
+                        limit: PAGE_LIMIT,
+                    },
+                );
+            }
+        }
+        View::Tree { space, .. } => {
+            let total = usize::try_from(app.nav.total).unwrap_or(usize::MAX);
+            if app.nav.conv_loaded
+                && !app.nav.conv_loading
+                && !app.nav.conv_loading_more
+                && app.nav.conversations.len() < total
+            {
+                let offset = app.nav.conversations.len() as u32;
+                app.nav.conv_loading_more = true;
+                app.ask(
+                    Tag::NavTree {
+                        space: space.clone(),
+                        offset,
+                        append: true,
+                        epoch,
+                    },
+                    Request::Tree {
+                        space,
+                        offset,
+                        limit: TREE_PAGE,
+                        peek: false,
+                    },
+                );
+            }
+        }
+        View::Threads { space, .. } => {
+            let total = usize::try_from(app.nav.total).unwrap_or(usize::MAX);
+            if app.nav.conv_loaded
+                && !app.nav.conv_loading
+                && !app.nav.conv_loading_more
+                && app.nav.conversations.len() < total
+            {
+                let offset = app.nav.conversations.len() as u32;
+                app.nav.conv_loading_more = true;
+                app.ask(
+                    Tag::NavThreads {
+                        space: space.clone(),
+                        offset,
+                        append: true,
+                        epoch,
+                    },
+                    Request::Threads {
+                        space,
+                        offset,
+                        limit: PAGE_LIMIT,
+                    },
+                );
+            }
+        }
+        View::Topics { forum, .. } => {
+            let total = usize::try_from(app.nav.total).unwrap_or(usize::MAX);
+            if app.nav.conv_loaded
+                && !app.nav.conv_loading
+                && !app.nav.conv_loading_more
+                && app.nav.conversations.len() < total
+            {
+                let offset = app.nav.conversations.len() as u32;
+                app.nav.conv_loading_more = true;
+                app.ask(
+                    Tag::NavTopics {
+                        forum: forum.clone(),
+                        offset,
+                        append: true,
+                        epoch,
+                    },
+                    Request::Topics {
+                        forum,
+                        offset,
+                        limit: PAGE_LIMIT,
+                        landing: false,
+                        sort: TopicSort::Activity,
+                        tag: None,
+                        query: None,
+                    },
+                );
+            }
+        }
+        View::Inbox | View::Folders { .. } | View::Spaces { .. } => {}
+    }
+}
+
+impl App {
+    fn active_browse_network(&self) -> Option<Network> {
+        self.nav
+            .view
+            .network()
+            .or_else(|| emphasised_network(self))
+            .or(self.inbox.network)
+            .or_else(|| {
+                self.numbered_networks()
+                    .first()
+                    .map(|(network, _)| *network)
+            })
+    }
+
+    fn reset_view_data(&mut self) {
+        self.nav.groups.clear();
+        self.nav.conversations.clear();
+        self.nav.spaces.clear();
+        self.nav.folders.clear();
+        self.nav.total = 0;
+        self.nav.conv_loaded = false;
+        self.nav.conv_loading = false;
+        self.nav.conv_loading_more = false;
+        self.nav.folders_loaded = false;
+        self.nav.folders_loading = false;
+        self.nav.spaces_loaded = false;
+        self.nav.spaces_loading = false;
+        self.nav.selected = 0;
+        self.nav.scroll = 0;
+    }
+
+    fn start_requests(&mut self) {
+        let epoch = self.nav.epoch;
+        match self.nav.view.clone() {
+            View::Inbox => {}
+            View::Home {
+                network,
+                folder,
+                shelf,
+            } => {
+                self.nav.conv_loading = true;
+                self.nav.folders_loading = true;
+                self.nav.spaces_loading = true;
+                self.ask(
+                    Tag::NavHome {
+                        offset: 0,
+                        append: false,
+                        epoch,
+                    },
+                    Request::Home {
+                        network,
+                        account: None,
+                        folder,
+                        shelf,
+                        offset: 0,
+                        limit: PAGE_LIMIT,
+                    },
+                );
+                self.ask(Tag::NavFolders { epoch }, Request::Folders { network });
+                self.ask(
+                    Tag::NavSpaces { epoch },
+                    Request::Spaces {
+                        network: Some(network),
+                    },
+                );
+            }
+            View::Folders { network } => {
+                self.nav.folders_loading = true;
+                self.nav.spaces_loading = true;
+                self.ask(Tag::NavFolders { epoch }, Request::Folders { network });
+                self.ask(
+                    Tag::NavSpaces { epoch },
+                    Request::Spaces {
+                        network: Some(network),
+                    },
+                );
+            }
+            View::Spaces { network, .. } => {
+                self.nav.spaces_loading = true;
+                self.ask(
+                    Tag::NavSpaces { epoch },
+                    Request::Spaces {
+                        network: Some(network),
+                    },
+                );
+            }
+            View::Tree { space, .. } => {
+                self.nav.conv_loading = true;
+                self.ask(
+                    Tag::NavTree {
+                        space: space.clone(),
+                        offset: 0,
+                        append: false,
+                        epoch,
+                    },
+                    Request::Tree {
+                        space,
+                        offset: 0,
+                        limit: TREE_PAGE,
+                        peek: false,
+                    },
+                );
+            }
+            View::Threads { space, .. } => {
+                self.nav.conv_loading = true;
+                self.ask(
+                    Tag::NavThreads {
+                        space: space.clone(),
+                        offset: 0,
+                        append: false,
+                        epoch,
+                    },
+                    Request::Threads {
+                        space,
+                        offset: 0,
+                        limit: PAGE_LIMIT,
+                    },
+                );
+            }
+            View::Topics { forum, .. } => {
+                self.nav.conv_loading = true;
+                self.ask(
+                    Tag::NavTopics {
+                        forum: forum.clone(),
+                        offset: 0,
+                        append: false,
+                        epoch,
+                    },
+                    Request::Topics {
+                        forum,
+                        offset: 0,
+                        limit: PAGE_LIMIT,
+                        landing: false,
+                        sort: TopicSort::Activity,
+                        tag: None,
+                        query: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn enter_top(&mut self, view: View, now: Instant) {
+        self.nav.stack.clear();
+        self.enter_view(view, false, now);
+    }
+
+    fn enter_view(&mut self, view: View, push: bool, now: Instant) {
+        if push && !self.nav.view.is_inbox() {
+            self.nav.stack.push(self.nav.view.clone());
+        }
+        self.nav.epoch = self.nav.epoch.wrapping_add(1);
+        self.nav.view = view;
+        self.reset_view_data();
+        self.start_requests();
+        self.notice = None;
+        self.mark_watch_dirty(now);
+    }
+
+    fn switch_to_view(&mut self, view: View, now: Instant) {
+        self.nav.epoch = self.nav.epoch.wrapping_add(1);
+        self.nav.view = view;
+        self.reset_view_data();
+        self.start_requests();
+        self.notice = None;
+        self.mark_watch_dirty(now);
+    }
+
+    fn refresh_view(&mut self, now: Instant) {
+        if self.nav.view.is_inbox() {
+            return;
+        }
+        self.nav.epoch = self.nav.epoch.wrapping_add(1);
+        self.nav.conv_loading = false;
+        self.nav.conv_loading_more = false;
+        self.nav.folders_loading = false;
+        self.nav.spaces_loading = false;
+        self.start_requests();
+        self.mark_watch_dirty(now);
+    }
+
+    /// `n`: the next signed-in network's Home; the emphasised one first from the Inbox.
+    pub(crate) fn nav_browse_home(&mut self, now: Instant) -> bool {
+        let numbered = self.numbered_networks();
+        let Some((first, _)) = numbered.first().copied() else {
+            self.notice = Some("No networks are signed in yet.".to_owned());
+            return true;
+        };
+        let target = if self.nav.view.is_inbox() {
+            emphasised_network(self)
+                .or(self.inbox.network)
+                .filter(|network| numbered.iter().any(|(known, _)| known == network))
+                .unwrap_or(first)
+        } else if let Some(current) = self.nav.view.network() {
+            let position = numbered
+                .iter()
+                .position(|(network, _)| *network == current)
+                .unwrap_or(0);
+            numbered[(position + 1) % numbered.len()].0
+        } else {
+            emphasised_network(self).unwrap_or(first)
+        };
+        self.enter_top(
+            View::Home {
+                network: target,
+                folder: None,
+                shelf: Shelf::Main,
+            },
+            now,
+        );
+        true
+    }
+
+    pub(crate) fn nav_browse_folders(&mut self, now: Instant) -> bool {
+        let Some(network) = self.active_browse_network() else {
+            return false;
+        };
+        self.enter_top(View::Folders { network }, now);
+        true
+    }
+
+    pub(crate) fn nav_browse_spaces(&mut self, now: Instant) -> bool {
+        let Some(network) = self.active_browse_network() else {
+            return false;
+        };
+        self.enter_top(
+            View::Spaces {
+                network,
+                folder: None,
+            },
+            now,
+        );
+        true
+    }
+
+    pub(crate) fn nav_browse_threads(&mut self, now: Instant) -> bool {
+        match self.nav.view.clone() {
+            View::Tree { space, name } => {
+                self.enter_view(View::Threads { space, name }, true, now);
+                true
+            }
+            View::Threads { .. } | View::Topics { .. } | View::Inbox => {
+                if let Some(NavRow::Space(space)) = self.selected_nav_row() {
+                    let view = View::Threads {
+                        space: space.key,
+                        name: space.name,
+                    };
+                    self.enter_view(view, true, now);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                if let Some(NavRow::Space(space)) = self.selected_nav_row() {
+                    let view = View::Threads {
+                        space: space.key,
+                        name: space.name,
+                    };
+                    self.enter_view(view, true, now);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub(crate) fn nav_go_inbox(&mut self, now: Instant) -> bool {
+        if self.nav.is_inbox() {
+            return false;
+        }
+        self.nav.epoch = self.nav.epoch.wrapping_add(1);
+        self.nav.view = View::Inbox;
+        self.nav.stack.clear();
+        self.reset_view_data();
+        self.mark_watch_dirty(now);
+        true
+    }
+
+    pub(crate) fn nav_back(&mut self, now: Instant) -> bool {
+        if self.nav.is_inbox() {
+            return false;
+        }
+        if let Some(previous) = self.nav.stack.pop() {
+            self.switch_to_view(previous, now);
+        } else {
+            self.nav_go_inbox(now);
+        }
+        true
+    }
+
+    fn selected_nav_row(&self) -> Option<NavRow> {
+        let rows = nav_rows(self);
+        rows.get(self.nav.selected).cloned()
+    }
+
+    pub(crate) fn nav_select_step(&mut self, delta: isize, now: Instant) -> bool {
+        let rows = nav_rows(self);
+        let selectables = selectable_indices(&rows);
+        if selectables.is_empty() {
+            return false;
+        }
+        let position = selectables
+            .iter()
+            .position(|index| *index == self.nav.selected)
+            .unwrap_or(0);
+        let next = if delta >= 0 {
+            position
+                .saturating_add(delta as usize)
+                .min(selectables.len() - 1)
+        } else {
+            position.saturating_sub(delta.unsigned_abs())
+        };
+        self.nav_select_to(selectables[next], now)
+    }
+
+    pub(crate) fn nav_select_to(&mut self, index: usize, now: Instant) -> bool {
+        let rows = nav_rows(self);
+        let selectables = selectable_indices(&rows);
+        if selectables.is_empty() {
+            return false;
+        }
+        let target = if index < rows.len() && rows[index].selectable() {
+            index
+        } else {
+            selectables
+                .iter()
+                .copied()
+                .find(|candidate| *candidate >= index)
+                .unwrap_or(*selectables.last().unwrap())
+        };
+        let before_selected = self.nav.selected;
+        let before_scroll = self.nav.scroll;
+        self.nav.selected = target;
+        let _ = clamp_nav(self);
+        let changed = self.nav.selected != before_selected || self.nav.scroll != before_scroll;
+        if changed {
+            self.mark_watch_dirty(now);
+        }
+        nav_maybe_load_more(self);
+        changed
+    }
+
+    pub(crate) fn nav_select_first(&mut self, now: Instant) -> bool {
+        let rows = nav_rows(self);
+        let Some(first) = selectable_indices(&rows).first().copied() else {
+            return false;
+        };
+        self.nav_select_to(first, now)
+    }
+
+    pub(crate) fn nav_select_last(&mut self, now: Instant) -> bool {
+        let rows = nav_rows(self);
+        let Some(last) = selectable_indices(&rows).last().copied() else {
+            return false;
+        };
+        self.nav_select_to(last, now)
+    }
+
+    pub(crate) fn nav_open_selected(&mut self, now: Instant) -> bool {
+        let Some(row) = self.selected_nav_row() else {
+            return false;
+        };
+        self.notice = None;
+        match row {
+            NavRow::Header(_) => false,
+            NavRow::Conversation { row, .. } => {
+                if row.kind == ConversationKind::Forum {
+                    let view = View::Topics {
+                        forum: row.key,
+                        title: row.title,
+                    };
+                    self.enter_view(view, true, now);
+                    true
+                } else {
+                    self.open_conversation(row, now);
+                    true
+                }
+            }
+            NavRow::Folder(folder) => {
+                let network = folder.key.network;
+                let uses_spaces = network == Network::Discord || !folder.spaces.is_empty();
+                let view = if uses_spaces {
+                    View::Spaces {
+                        network,
+                        folder: Some(folder.key.id.clone()),
+                    }
+                } else {
+                    View::Home {
+                        network,
+                        folder: Some(folder.key.id.clone()),
+                        shelf: Shelf::Main,
+                    }
+                };
+                self.enter_view(view, true, now);
+                true
+            }
+            NavRow::Space(space) => {
+                let view = View::Tree {
+                    space: space.key,
+                    name: space.name,
+                };
+                self.enter_view(view, true, now);
+                true
+            }
+            NavRow::Group { group, .. } => self.nav_toggle_group(&group.id, now),
+            NavRow::Threads { space, name } => {
+                self.enter_view(View::Threads { space, name }, true, now);
+                true
+            }
+        }
+    }
+
+    pub(crate) fn nav_toggle_collapsed(&mut self, now: Instant) -> bool {
+        match self.selected_nav_row() {
+            Some(NavRow::Group { group, .. }) => self.nav_toggle_group(&group.id, now),
+            _ => false,
+        }
+    }
+
+    fn nav_toggle_group(&mut self, group_id: &str, now: Instant) -> bool {
+        let View::Tree { space, .. } = self.nav.view.clone() else {
+            return false;
+        };
+        let was_under = {
+            let rows = nav_rows(self);
+            rows.get(self.nav.selected).is_some_and(|row| {
+                matches!(
+                    row,
+                    NavRow::Conversation { row, .. }
+                        if row.group.as_deref() == Some(group_id)
+                )
+            })
+        };
+        let collapsed = {
+            let Some(group) = self
+                .nav
+                .groups
+                .iter_mut()
+                .find(|group| group.id == group_id)
+            else {
+                return false;
+            };
+            let next = !group.collapsed;
+            group.collapsed = next;
+            next
+        };
+        self.ask(
+            Tag::NavCollapse {
+                space: space.clone(),
+                group: group_id.to_owned(),
+            },
+            Request::Collapse {
+                space,
+                group: group_id.to_owned(),
+                collapsed,
+            },
+        );
+        if collapsed && was_under {
+            let rows = nav_rows(self);
+            if let Some(index) = rows
+                .iter()
+                .position(|row| matches!(row, NavRow::Group { group, .. } if group.id == group_id))
+            {
+                self.nav.selected = index;
+            }
+        }
+        let _ = clamp_nav(self);
+        self.mark_watch_dirty(now);
+        true
+    }
+
+    pub(crate) fn nav_has_conversation(&self, key: &Key) -> bool {
+        self.nav.conversations.iter().any(|row| row.key == *key)
+    }
+
+    pub(crate) fn nav_apply_row(&mut self, key: &Key, conversation: &Conversation) -> bool {
+        if let Some(row) = self
+            .nav
+            .conversations
+            .iter_mut()
+            .find(|row| row.key == *key)
+        {
+            *row = conversation.clone();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn nav_on_new_conversation(&mut self, key: &Key, now: Instant) -> bool {
+        if let View::Home { network, .. } = self.nav.view {
+            if network == key.network && self.nav.conv_loaded {
+                self.refresh_view(now);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn nav_changes_spaces(&mut self, account: &AccountKey, now: Instant) -> bool {
+        let relevant = matches!(
+            self.nav.view,
+            View::Home { .. } | View::Folders { .. } | View::Spaces { .. }
+        ) && self.nav.view.network() == Some(account.network);
+        if relevant {
+            self.refresh_view(now);
+        }
+        relevant
+    }
+
+    pub(crate) fn nav_changes_folders(&mut self, account: &AccountKey, now: Instant) -> bool {
+        let relevant = matches!(
+            self.nav.view,
+            View::Home { .. } | View::Folders { .. } | View::Spaces { .. }
+        ) && self.nav.view.network() == Some(account.network);
+        if relevant {
+            self.refresh_view(now);
+        }
+        relevant
+    }
+
+    pub(crate) fn nav_changes_tree(&mut self, space: &Key, now: Instant) -> bool {
+        let relevant =
+            matches!(&self.nav.view, View::Tree { space: viewed, .. } if viewed == space);
+        if relevant {
+            self.refresh_view(now);
+        }
+        relevant
+    }
+
+    pub(crate) fn nav_reload_if_browsing(&mut self, now: Instant) {
+        if !self.nav.is_inbox() {
+            self.refresh_view(now);
+        }
+    }
+
+    pub(crate) fn nav_resize(&mut self, now: Instant) {
+        if !self.nav.is_inbox() {
+            let _ = clamp_nav(self);
+            nav_maybe_load_more(self);
+            self.mark_watch_dirty(now);
+        }
+    }
+
+    pub(crate) fn nav_fail(&mut self, tag: &Tag) {
+        match tag {
+            Tag::NavHome { append, .. } => {
+                if *append {
+                    self.nav.conv_loading_more = false;
+                } else {
+                    self.nav.conv_loading = false;
+                }
+            }
+            Tag::NavFolders { .. } => self.nav.folders_loading = false,
+            Tag::NavSpaces { .. } => self.nav.spaces_loading = false,
+            Tag::NavTree { append, .. }
+            | Tag::NavThreads { append, .. }
+            | Tag::NavTopics { append, .. } => {
+                if *append {
+                    self.nav.conv_loading_more = false;
+                } else {
+                    self.nav.conv_loading = false;
+                }
+            }
+            Tag::NavCollapse { space, group } => {
+                if matches!(&self.nav.view, View::Tree { space: viewed, .. } if viewed == space) {
+                    if let Some(known) = self.nav.groups.iter_mut().find(|known| known.id == *group)
+                    {
+                        known.collapsed = !known.collapsed;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nav_home_page(
+        &mut self,
+        offset: u32,
+        append: bool,
+        epoch: u64,
+        conversations: Vec<Conversation>,
+        total: u32,
+        _counts: InboxCounts,
+        now: Instant,
+    ) -> bool {
+        if epoch != self.nav.epoch || !matches!(self.nav.view, View::Home { .. }) {
+            return false;
+        }
+        if append {
+            if offset != u32::try_from(self.nav.conversations.len()).unwrap_or(u32::MAX) {
+                return false;
+            }
+            self.nav.conv_loading_more = false;
+            append_conversations(&mut self.nav.conversations, conversations);
+        } else {
+            let anchor = nav_anchor_row(self);
+            self.nav.conv_loading = false;
+            self.nav.conv_loaded = true;
+            self.nav.conversations = conversations;
+            restore_nav_anchor(self, anchor);
+        }
+        self.nav.total = total;
+        let _ = clamp_nav(self);
+        self.mark_watch_dirty(now);
+        nav_maybe_load_more(self);
+        true
+    }
+
+    pub(crate) fn nav_folders_page(
+        &mut self,
+        epoch: u64,
+        folders: Vec<Folder>,
+        now: Instant,
+    ) -> bool {
+        if epoch != self.nav.epoch
+            || !matches!(self.nav.view, View::Home { .. } | View::Folders { .. })
+        {
+            return false;
+        }
+        let anchor = nav_anchor_row(self);
+        self.nav.folders_loading = false;
+        self.nav.folders_loaded = true;
+        self.nav.folders = folders;
+        restore_nav_anchor(self, anchor);
+        self.mark_watch_dirty(now);
+        true
+    }
+
+    pub(crate) fn nav_spaces_page(&mut self, epoch: u64, spaces: Vec<Space>, now: Instant) -> bool {
+        if epoch != self.nav.epoch
+            || !matches!(
+                self.nav.view,
+                View::Home { .. } | View::Folders { .. } | View::Spaces { .. }
+            )
+        {
+            return false;
+        }
+        let anchor = nav_anchor_row(self);
+        self.nav.spaces_loading = false;
+        self.nav.spaces_loaded = true;
+        self.nav.spaces = spaces;
+        restore_nav_anchor(self, anchor);
+        self.mark_watch_dirty(now);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nav_tree_page(
+        &mut self,
+        space: Key,
+        answered: Key,
+        offset: u32,
+        append: bool,
+        epoch: u64,
+        groups: Vec<Group>,
+        conversations: Vec<Conversation>,
+        total: u32,
+        now: Instant,
+    ) -> bool {
+        if epoch != self.nav.epoch || answered != space {
+            return false;
+        }
+        if !matches!(&self.nav.view, View::Tree { space: viewed, .. } if *viewed == space) {
+            return false;
+        }
+        if append {
+            if offset != u32::try_from(self.nav.conversations.len()).unwrap_or(u32::MAX) {
+                return false;
+            }
+            self.nav.conv_loading_more = false;
+            self.nav.groups = groups;
+            append_conversations(&mut self.nav.conversations, conversations);
+        } else {
+            let anchor = nav_anchor_row(self);
+            self.nav.conv_loading = false;
+            self.nav.conv_loaded = true;
+            self.nav.groups = groups;
+            self.nav.conversations = conversations;
+            restore_nav_anchor(self, anchor);
+        }
+        self.nav.total = total;
+        let _ = clamp_nav(self);
+        self.mark_watch_dirty(now);
+        nav_maybe_load_more(self);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nav_threads_page(
+        &mut self,
+        space: Key,
+        offset: u32,
+        append: bool,
+        epoch: u64,
+        conversations: Vec<Conversation>,
+        total: u32,
+        now: Instant,
+    ) -> bool {
+        if epoch != self.nav.epoch {
+            return false;
+        }
+        if !matches!(&self.nav.view, View::Threads { space: viewed, .. } if *viewed == space) {
+            return false;
+        }
+        if append {
+            if offset != u32::try_from(self.nav.conversations.len()).unwrap_or(u32::MAX) {
+                return false;
+            }
+            self.nav.conv_loading_more = false;
+            append_conversations(&mut self.nav.conversations, conversations);
+        } else {
+            let anchor = nav_anchor_row(self);
+            self.nav.conv_loading = false;
+            self.nav.conv_loaded = true;
+            self.nav.conversations = conversations;
+            restore_nav_anchor(self, anchor);
+        }
+        self.nav.total = total;
+        let _ = clamp_nav(self);
+        self.mark_watch_dirty(now);
+        nav_maybe_load_more(self);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nav_topics_page(
+        &mut self,
+        forum: Key,
+        offset: u32,
+        append: bool,
+        epoch: u64,
+        conversations: Vec<Conversation>,
+        total: u32,
+        now: Instant,
+    ) -> bool {
+        if epoch != self.nav.epoch {
+            return false;
+        }
+        if !matches!(&self.nav.view, View::Topics { forum: viewed, .. } if *viewed == forum) {
+            return false;
+        }
+        if append {
+            if offset != u32::try_from(self.nav.conversations.len()).unwrap_or(u32::MAX) {
+                return false;
+            }
+            self.nav.conv_loading_more = false;
+            append_conversations(&mut self.nav.conversations, conversations);
+        } else {
+            let anchor = nav_anchor_row(self);
+            self.nav.conv_loading = false;
+            self.nav.conv_loaded = true;
+            self.nav.conversations = conversations;
+            restore_nav_anchor(self, anchor);
+        }
+        self.nav.total = total;
+        let _ = clamp_nav(self);
+        self.mark_watch_dirty(now);
+        nav_maybe_load_more(self);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,11 +1835,8 @@ mod tests {
             network: Network::Discord,
             account: "1".into(),
         };
-        let mut conversation = Conversation::new(
-            Key::new(&account, title),
-            ConversationKind::Direct,
-            title,
-        );
+        let mut conversation =
+            Conversation::new(Key::new(&account, title), ConversationKind::Direct, title);
         conversation.unread = unread;
         conversation.preview = preview.to_owned();
         conversation
@@ -250,8 +1872,14 @@ mod tests {
         let conversation = row("Yusuf Demirci", 3, "hello there");
         let line = inbox_line(&conversation, Some(1), 80);
         assert_eq!(line.to_string(), "1 3 Yusuf Demirci — hello there");
-        assert_eq!(inbox_line(&conversation, Some(1), 10).to_string(), "1 3 Yusuf…");
-        assert_eq!(inbox_line(&conversation, None, 80).to_string(), "3 Yusuf Demirci — hello there");
+        assert_eq!(
+            inbox_line(&conversation, Some(1), 10).to_string(),
+            "1 3 Yusuf…"
+        );
+        assert_eq!(
+            inbox_line(&conversation, None, 80).to_string(),
+            "3 Yusuf Demirci — hello there"
+        );
     }
 
     #[test]
@@ -338,5 +1966,923 @@ mod tests {
         assert!(!network_style(&app, Network::Slack, Color::Green)
             .add_modifier
             .contains(Modifier::BOLD));
+    }
+
+    // --- Phase 2 navigation tests ---
+
+    use crate::app::Msg;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use protocol::Response;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn conversation(
+        account: &AccountKey,
+        id: &str,
+        kind: ConversationKind,
+        title: &str,
+    ) -> Conversation {
+        Conversation::new(Key::new(account, id), kind, title)
+    }
+
+    fn test_app() -> App {
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.accounts = vec![account(Network::Discord), account(Network::Telegram)];
+        app.inbox.network = Some(Network::Discord);
+        app
+    }
+
+    fn answer(app: &mut App, tag: Tag, response: Response, now: Instant) -> bool {
+        app.update(
+            Msg::Answer {
+                tag,
+                result: Ok(Box::new(response)),
+            },
+            now,
+        )
+    }
+
+    fn request_kind(
+        requests: &[crate::app::Ask],
+        wanted: impl Fn(&Request) -> bool,
+    ) -> Option<Request> {
+        requests
+            .iter()
+            .find(|ask| wanted(&ask.request))
+            .map(|ask| ask.request.clone())
+    }
+
+    #[test]
+    fn home_requests_home_folders_and_spaces_and_shows_badges() {
+        let now = Instant::now();
+        let mut app = test_app();
+        let discord = AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        app.update(Msg::Key(key(KeyCode::Char('n'))), now);
+        let requests = app.drain_requests();
+        assert!(matches!(
+            request_kind(&requests, |r| matches!(r, Request::Home { .. })),
+            Some(Request::Home {
+                network: Network::Discord,
+                folder: None,
+                shelf: Shelf::Main,
+                offset: 0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            request_kind(&requests, |r| matches!(
+                r,
+                Request::Folders {
+                    network: Network::Discord
+                }
+            )),
+            Some(Request::Folders { .. })
+        ));
+        assert!(matches!(
+            request_kind(&requests, |r| matches!(
+                r,
+                Request::Spaces {
+                    network: Some(Network::Discord)
+                }
+            )),
+            Some(Request::Spaces { .. })
+        ));
+        let epoch = app.nav.epoch;
+        let home_tag = requests
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::NavHome { .. }))
+            .unwrap()
+            .tag
+            .clone();
+        let folders_tag = requests
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::NavFolders { .. }))
+            .unwrap()
+            .tag
+            .clone();
+        let spaces_tag = requests
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::NavSpaces { .. }))
+            .unwrap()
+            .tag
+            .clone();
+
+        let mut dm = conversation(&discord, "dm1", ConversationKind::Direct, "Yusuf");
+        dm.unread = 4;
+        answer(
+            &mut app,
+            home_tag,
+            Response::Conversations {
+                conversations: vec![dm],
+                total: 1,
+                counts: InboxCounts::default(),
+            },
+            now,
+        );
+        let mut folder = Folder {
+            key: Key::new(&discord, "family"),
+            name: "Family".into(),
+            position: 0,
+            color: None,
+            spaces: Vec::new(),
+            unread: 2,
+            mentions: 1,
+        };
+        folder.mentions = 1;
+        answer(
+            &mut app,
+            folders_tag,
+            Response::Folders {
+                folders: vec![folder],
+            },
+            now,
+        );
+        let mut space = Space {
+            key: Key::new(&discord, "s1"),
+            name: "Driftwood".into(),
+            icon: None,
+            position: 0,
+            attention: 3,
+            unread: true,
+            folder: None,
+            muted: false,
+            hide_muted: false,
+            can_create_channels: false,
+            can_create_invites: false,
+            opt_in_channels: false,
+            rights: Default::default(),
+            can_manage_webhooks: false,
+            can_manage_guild: false,
+            can_manage_expressions: false,
+        };
+        space.attention = 3;
+        answer(
+            &mut app,
+            spaces_tag,
+            Response::Spaces {
+                spaces: vec![space],
+            },
+            now,
+        );
+        assert_eq!(app.nav.epoch, epoch);
+        let drawn = nav_rows(&app);
+        let lines: Vec<String> = drawn
+            .iter()
+            .map(|row| nav_line(&app, row, 40).to_string())
+            .collect();
+        assert_eq!(lines[0], "── Folders ──");
+        assert_eq!(lines[1], "▸ @1 2 Family");
+        assert_eq!(lines[2], "── Spaces ──");
+        assert_eq!(lines[3], "▸ 3 Driftwood");
+        assert_eq!(lines[4], "── Chats ──");
+        assert_eq!(lines[5], "@ 4 Yusuf");
+        // Selection skips headers: going to the top lands on the folder, not the header.
+        app.nav_select_first(now);
+        assert_eq!(app.nav.selected, 1);
+        assert!(matches!(
+            nav_rows(&app)[app.nav.selected],
+            NavRow::Folder(_)
+        ));
+    }
+
+    #[test]
+    fn folder_and_space_drill_in_and_back_returns() {
+        let now = Instant::now();
+        let mut app = test_app();
+        let discord = AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        app.nav.view = View::Folders {
+            network: Network::Discord,
+        };
+        app.nav.folders_loaded = true;
+        app.nav.folders = vec![Folder {
+            key: Key::new(&discord, "nature"),
+            name: "Nature".into(),
+            position: 0,
+            color: None,
+            spaces: vec!["s1".into()],
+            unread: 1,
+            mentions: 0,
+        }];
+        let _ = clamp_nav(&mut app);
+        app.update(Msg::Key(key(KeyCode::Enter)), now);
+        assert!(matches!(
+            app.nav.view,
+            View::Spaces {
+                network: Network::Discord,
+                folder: Some(ref id)
+            } if id == "nature"
+        ));
+        let asks = app.drain_requests();
+        assert!(matches!(
+            request_kind(&asks, |r| matches!(
+                r,
+                Request::Spaces {
+                    network: Some(Network::Discord)
+                }
+            )),
+            Some(Request::Spaces { .. })
+        ));
+        let spaces_tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::NavSpaces { .. }))
+            .unwrap()
+            .tag
+            .clone();
+        let space = Space {
+            key: Key::new(&discord, "s2"),
+            name: "Elsewhere".into(),
+            icon: None,
+            position: 0,
+            attention: 0,
+            unread: false,
+            folder: Some("nature".into()),
+            muted: false,
+            hide_muted: false,
+            can_create_channels: false,
+            can_create_invites: false,
+            opt_in_channels: false,
+            rights: Default::default(),
+            can_manage_webhooks: false,
+            can_manage_guild: false,
+            can_manage_expressions: false,
+        };
+        answer(
+            &mut app,
+            spaces_tag,
+            Response::Spaces {
+                spaces: vec![space],
+            },
+            now,
+        );
+        let rows = nav_rows(&app);
+        assert_eq!(rows.len(), 1);
+        app.update(Msg::Key(key(KeyCode::Enter)), now);
+        assert!(matches!(
+            app.nav.view,
+            View::Tree { ref space, .. } if space.id == "s2"
+        ));
+        let asks = app.drain_requests();
+        assert!(matches!(
+            request_kind(
+                &asks,
+                |r| matches!(r, Request::Tree { space, offset: 0, limit: TREE_PAGE, peek: false } if space.id == "s2")
+            ),
+            Some(Request::Tree { .. })
+        ));
+        app.update(Msg::Key(key(KeyCode::Esc)), now);
+        assert!(matches!(app.nav.view, View::Spaces { .. }));
+        app.update(Msg::Key(key(KeyCode::Esc)), now);
+        assert!(matches!(app.nav.view, View::Folders { .. }));
+        app.update(Msg::Key(key(KeyCode::Esc)), now);
+        assert!(app.nav.is_inbox());
+    }
+
+    #[test]
+    fn telegram_folder_opens_home_with_that_folder() {
+        let now = Instant::now();
+        let mut app = test_app();
+        let telegram = AccountKey {
+            network: Network::Telegram,
+            account: "1".into(),
+        };
+        app.nav.view = View::Folders {
+            network: Network::Telegram,
+        };
+        app.nav.folders_loaded = true;
+        app.nav.folders = vec![Folder {
+            key: Key::new(&telegram, "work"),
+            name: "Work".into(),
+            position: 0,
+            color: None,
+            spaces: Vec::new(),
+            unread: 1,
+            mentions: 0,
+        }];
+        let _ = clamp_nav(&mut app);
+        app.update(Msg::Key(key(KeyCode::Enter)), now);
+        assert!(matches!(
+            app.nav.view,
+            View::Home { network: Network::Telegram, folder: Some(ref id), .. } if id == "work"
+        ));
+        let asks = app.drain_requests();
+        assert!(matches!(
+            request_kind(
+                &asks,
+                |r| matches!(r, Request::Home { network: Network::Telegram, folder: Some(id), .. } if id == "work")
+            ),
+            Some(Request::Home { .. })
+        ));
+    }
+
+    #[test]
+    fn tree_shows_groups_badges_collapse_and_paging() {
+        let now = Instant::now();
+        let mut app = test_app();
+        let discord = AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        let space_key = Key::new(&discord, "s1");
+        app.update(Msg::Key(key(KeyCode::Char('s'))), now);
+        let asks = app.drain_requests();
+        assert!(matches!(
+            request_kind(&asks, |r| matches!(r, Request::Spaces { .. })),
+            Some(Request::Spaces { .. })
+        ));
+        let spaces_tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::NavSpaces { .. }))
+            .unwrap()
+            .tag
+            .clone();
+        answer(
+            &mut app,
+            spaces_tag,
+            Response::Spaces {
+                spaces: vec![Space {
+                    key: space_key.clone(),
+                    name: "Driftwood".into(),
+                    icon: None,
+                    position: 0,
+                    attention: 0,
+                    unread: false,
+                    folder: None,
+                    muted: false,
+                    hide_muted: false,
+                    can_create_channels: false,
+                    can_create_invites: false,
+                    opt_in_channels: false,
+                    rights: Default::default(),
+                    can_manage_webhooks: false,
+                    can_manage_guild: false,
+                    can_manage_expressions: false,
+                }],
+            },
+            now,
+        );
+        let _ = clamp_nav(&mut app);
+        app.update(Msg::Key(key(KeyCode::Char('t'))), now);
+        // `t` opens Threads for the Space under the cursor, not the tree.
+        assert!(matches!(app.nav.view, View::Threads { .. }));
+        app.update(Msg::Key(key(KeyCode::Esc)), now);
+        assert!(matches!(app.nav.view, View::Spaces { .. }));
+        let asks = app.drain_requests();
+        let back_spaces_tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::NavSpaces { .. }))
+            .expect("spaces requested again on back")
+            .tag
+            .clone();
+        let back_space = Space {
+            key: space_key.clone(),
+            name: "Driftwood".into(),
+            icon: None,
+            position: 0,
+            attention: 0,
+            unread: false,
+            folder: None,
+            muted: false,
+            hide_muted: false,
+            can_create_channels: false,
+            can_create_invites: false,
+            opt_in_channels: false,
+            rights: Default::default(),
+            can_manage_webhooks: false,
+            can_manage_guild: false,
+            can_manage_expressions: false,
+        };
+        answer(
+            &mut app,
+            back_spaces_tag,
+            Response::Spaces {
+                spaces: vec![back_space],
+            },
+            now,
+        );
+        let _ = clamp_nav(&mut app);
+        app.update(Msg::Key(key(KeyCode::Enter)), now);
+        assert!(matches!(app.nav.view, View::Tree { ref space, .. } if *space == space_key));
+        let asks = app.drain_requests();
+        let tree_tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::NavTree { .. }))
+            .unwrap()
+            .tag
+            .clone();
+
+        let mut general = conversation(&discord, "general", ConversationKind::Channel, "general");
+        general.space = Some("s1".into());
+        general.group = Some("text".into());
+        general.unread = 1;
+        let mut design = conversation(&discord, "design", ConversationKind::Channel, "design");
+        design.space = Some("s1".into());
+        design.group = Some("text".into());
+        design.mentions = 2;
+        let mut voice = conversation(&discord, "lounge", ConversationKind::Voice, "lounge");
+        voice.space = Some("s1".into());
+        voice.group = Some("voice".into());
+        answer(
+            &mut app,
+            tree_tag,
+            Response::Tree {
+                space: space_key.clone(),
+                groups: vec![
+                    Group {
+                        id: "text".into(),
+                        name: "Text".into(),
+                        position: 0,
+                        collapsed: false,
+                        kind: Default::default(),
+                        count: 2,
+                        muted: false,
+                        unread_only: false,
+                        emoji: String::new(),
+                        sort: String::new(),
+                    },
+                    Group {
+                        id: "voice".into(),
+                        name: "Voice".into(),
+                        position: 1,
+                        collapsed: false,
+                        kind: Default::default(),
+                        count: 1,
+                        muted: true,
+                        unread_only: false,
+                        emoji: String::new(),
+                        sort: String::new(),
+                    },
+                ],
+                conversations: vec![general, design, voice],
+                total: 3,
+            },
+            now,
+        );
+        let rows = nav_rows(&app);
+        assert!(matches!(rows[0], NavRow::Threads { .. }));
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|row| nav_line(&app, row, 40).to_string())
+            .collect();
+        assert_eq!(lines[0], "↳ Threads");
+        assert_eq!(lines[1], "▾ Text");
+        assert_eq!(lines[2], "  # • general");
+        assert_eq!(lines[3], "  # @2 design");
+        assert_eq!(lines[4], "▾ Voice");
+        assert_eq!(lines[5], "  ~ lounge");
+
+        // Move to the Text group and toggle it closed with space.
+        app.update(Msg::Key(key(KeyCode::Char('j'))), now);
+        assert!(matches!(app.selected_nav_row(), Some(NavRow::Group { .. })));
+        app.update(Msg::Key(key(KeyCode::Char(' '))), now);
+        let asks = app.drain_requests();
+        assert!(matches!(
+            request_kind(
+                &asks,
+                |r| matches!(r, Request::Collapse { space, group, collapsed: true } if *space == space_key && group == "text")
+            ),
+            Some(Request::Collapse { .. })
+        ));
+        let rows = nav_rows(&app);
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|row| nav_line(&app, row, 40).to_string())
+            .collect();
+        assert_eq!(lines[1], "▸ @2 • Text");
+        assert!(lines.iter().all(|line| !line.contains("general")));
+    }
+
+    #[test]
+    fn tree_pages_with_the_tree_limit_and_appends() {
+        let now = Instant::now();
+        let mut app = test_app();
+        let discord = AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        let space = Key::new(&discord, "s1");
+        app.nav.view = View::Tree {
+            space: space.clone(),
+            name: "Driftwood".into(),
+        };
+        app.nav.epoch = 7;
+        app.nav.conv_loaded = true;
+        app.nav.conversations = (0..500)
+            .map(|n| {
+                conversation(
+                    &discord,
+                    &format!("c{n}"),
+                    ConversationKind::Channel,
+                    &format!("c{n}"),
+                )
+            })
+            .collect();
+        app.nav.total = 700;
+        app.nav.selected = 499;
+        let _ = clamp_nav(&mut app);
+        nav_maybe_load_more(&mut app);
+        let asks = app.drain_requests();
+        assert!(matches!(
+            request_kind(
+                &asks,
+                |r| matches!(r, Request::Tree { space: s, offset: 500, limit: 500, peek: false } if *s == space)
+            ),
+            Some(Request::Tree { .. })
+        ));
+        let tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::NavTree { .. }))
+            .unwrap()
+            .tag
+            .clone();
+        let more: Vec<Conversation> = (500..700)
+            .map(|n| {
+                conversation(
+                    &discord,
+                    &format!("c{n}"),
+                    ConversationKind::Channel,
+                    &format!("c{n}"),
+                )
+            })
+            .collect();
+        answer(
+            &mut app,
+            tag,
+            Response::Tree {
+                space,
+                groups: Vec::new(),
+                conversations: more,
+                total: 700,
+            },
+            now,
+        );
+        assert_eq!(app.nav.conversations.len(), 700);
+        assert!(app.nav.conversations.iter().any(|row| row.key.id == "c699"));
+    }
+
+    #[test]
+    fn thread_and_topic_lists_page_and_open_in_the_message_pane() {
+        let now = Instant::now();
+        let mut app = test_app();
+        let discord = AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        let space = Key::new(&discord, "s1");
+        let forum = Key::new(&discord, "forum1");
+        // Threads.
+        app.nav.view = View::Threads {
+            space: space.clone(),
+            name: "Driftwood".into(),
+        };
+        app.nav.epoch = 3;
+        app.nav.conv_loaded = true;
+        app.nav.total = 250;
+        app.nav.selected = 199;
+        app.nav.conversations = (0..200)
+            .map(|n| {
+                conversation(
+                    &discord,
+                    &format!("t{n}"),
+                    ConversationKind::Thread,
+                    &format!("Thread {n}"),
+                )
+            })
+            .collect();
+        let _ = clamp_nav(&mut app);
+        nav_maybe_load_more(&mut app);
+        let asks = app.drain_requests();
+        assert!(matches!(
+            request_kind(
+                &asks,
+                |r| matches!(r, Request::Threads { space: s, offset: 200, limit: PAGE_LIMIT } if *s == space)
+            ),
+            Some(Request::Threads { .. })
+        ));
+        let tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::NavThreads { .. }))
+            .unwrap()
+            .tag
+            .clone();
+        let page: Vec<Conversation> = (200..250)
+            .map(|n| {
+                conversation(
+                    &discord,
+                    &format!("t{n}"),
+                    ConversationKind::Thread,
+                    &format!("Thread {n}"),
+                )
+            })
+            .collect();
+        answer(
+            &mut app,
+            tag,
+            Response::Conversations {
+                conversations: page,
+                total: 250,
+                counts: InboxCounts::default(),
+            },
+            now,
+        );
+        assert_eq!(app.nav.conversations.len(), 250);
+
+        // Opening a thread opens its conversation in the message pane.
+        app.update(Msg::Key(key(KeyCode::Enter)), now);
+        let open_key = {
+            let open = app.open.as_ref().expect("thread open in the message pane");
+            assert_eq!(open.key.id, "t199");
+            assert_eq!(open.row.kind, ConversationKind::Thread);
+            open.key.clone()
+        };
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Messages { conversation, page: protocol::Page::Newest, .. } if *conversation == open_key
+        )));
+
+        // A forum opens its Topics list, then a topic opens in the message pane.
+        app.open = None;
+        app.nav.view = View::Tree {
+            space: space.clone(),
+            name: "Driftwood".into(),
+        };
+        app.nav.epoch = 4;
+        app.nav.conv_loaded = true;
+        let mut forum_row = conversation(&discord, "forum1", ConversationKind::Forum, "Forum");
+        forum_row.space = Some("s1".into());
+        app.nav.conversations = vec![forum_row];
+        let _ = clamp_nav(&mut app);
+        app.update(Msg::Key(key(KeyCode::Char('j'))), now);
+        app.update(Msg::Key(key(KeyCode::Enter)), now);
+        assert!(matches!(app.nav.view, View::Topics { forum: ref f, .. } if *f == forum));
+        assert!(
+            app.open.is_none(),
+            "forum opens its topic list, not a message pane"
+        );
+        let asks = app.drain_requests();
+        assert!(matches!(
+            request_kind(
+                &asks,
+                |r| matches!(r, Request::Topics { forum: f, offset: 0, landing: false, sort: TopicSort::Activity, .. } if *f == forum)
+            ),
+            Some(Request::Topics { .. })
+        ));
+        let tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::NavTopics { .. }))
+            .unwrap()
+            .tag
+            .clone();
+        let topic = {
+            let mut row = conversation(&discord, "topic1", ConversationKind::Thread, "Topic one");
+            row.title = "Topic one".into();
+            row
+        };
+        answer(
+            &mut app,
+            tag,
+            Response::Conversations {
+                conversations: vec![topic],
+                total: 1,
+                counts: InboxCounts::default(),
+            },
+            now,
+        );
+        app.update(Msg::Key(key(KeyCode::Enter)), now);
+        assert_eq!(app.open.as_ref().unwrap().key.id, "topic1");
+    }
+
+    #[test]
+    fn watching_space_and_rows_follow_the_tree_on_screen() {
+        let now = Instant::now();
+        let mut app = test_app();
+        let discord = AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        let space = Key::new(&discord, "s1");
+        app.nav.view = View::Tree {
+            space: space.clone(),
+            name: "Driftwood".into(),
+        };
+        app.nav.epoch = 1;
+        app.nav.conv_loaded = true;
+        let mut general = conversation(&discord, "general", ConversationKind::Channel, "general");
+        general.space = Some("s1".into());
+        general.group = Some("text".into());
+        app.nav.groups = vec![Group {
+            id: "text".into(),
+            name: "Text".into(),
+            position: 0,
+            collapsed: false,
+            kind: Default::default(),
+            count: 1,
+            muted: false,
+            unread_only: false,
+            emoji: String::new(),
+            sort: String::new(),
+        }];
+        app.nav.conversations = vec![general.clone()];
+        let _ = clamp_nav(&mut app);
+        assert_eq!(watched_space(&app), Some(space.clone()));
+        assert_eq!(watched_rows(&app), vec![general.key.clone()]);
+        app.nav.groups[0].collapsed = true;
+        let _ = clamp_nav(&mut app);
+        assert!(
+            watched_rows(&app).is_empty(),
+            "collapsed children are not on screen"
+        );
+        app.nav.view = View::Inbox;
+        assert_eq!(watched_space(&app), None);
+
+        // Watch updates carry the space and visible rows.
+        app.nav.view = View::Tree {
+            space: space.clone(),
+            name: "Driftwood".into(),
+        };
+        app.nav.groups[0].collapsed = false;
+        let _ = clamp_nav(&mut app);
+        app.mark_watch_dirty(now);
+        app.on_timer(now + crate::app::WATCH_LATEST + std::time::Duration::from_secs(1));
+        let watch = app
+            .drain_requests()
+            .into_iter()
+            .find_map(|ask| match ask.request {
+                Request::Watch(watching) => Some(watching),
+                _ => None,
+            })
+            .expect("watch sent");
+        assert_eq!(watch.space, Some(space));
+        assert_eq!(watch.rows, vec![general.key]);
+    }
+
+    #[test]
+    fn browser_views_do_not_mark_read_until_a_conversation_is_open_and_visible() {
+        let now = Instant::now();
+        let mut app = test_app();
+        app.update(Msg::Focus(true), now);
+        let discord = AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        let space = Key::new(&discord, "s1");
+        app.nav.view = View::Threads {
+            space: space.clone(),
+            name: "Driftwood".into(),
+        };
+        app.nav.epoch = 1;
+        app.nav.conv_loaded = true;
+        app.nav.conversations = vec![conversation(
+            &discord,
+            "t1",
+            ConversationKind::Thread,
+            "Thread one",
+        )];
+        let _ = clamp_nav(&mut app);
+        let _ = app.drain_requests();
+        // Selecting in the list marks nothing read; no conversation is open.
+        app.update(Msg::Key(key(KeyCode::Char('j'))), now);
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.tag, Tag::MarkRead { .. })));
+        // Opening sends Messages; MarkRead still waits for a visible sent message.
+        app.update(Msg::Key(key(KeyCode::Enter)), now);
+        let asks = app.drain_requests();
+        assert!(asks
+            .iter()
+            .all(|ask| !matches!(ask.tag, Tag::MarkRead { .. })));
+        let key = app.open.as_ref().unwrap().key.clone();
+        let tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::MessagesNewest { .. }))
+            .unwrap()
+            .tag
+            .clone();
+        answer(
+            &mut app,
+            tag,
+            Response::Messages {
+                conversation: key.clone(),
+                messages: vec![protocol::Message::plain("m1", "Ada", "reply", 1, false)],
+                last_read: None,
+                older: false,
+                newer: false,
+            },
+            now,
+        );
+        let asks = app.drain_requests();
+        assert!(asks
+            .iter()
+            .any(|ask| matches!(&ask.tag, Tag::MarkRead { key: k, message_id } if *k == key && message_id == "m1")));
+    }
+
+    #[test]
+    fn open_key_opens_a_known_row_and_asks_for_an_unknown_one() {
+        let now = Instant::now();
+        let mut app = test_app();
+        let discord = AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        let row = conversation(&discord, "c1", ConversationKind::Channel, "general");
+        app.nav.conversations = vec![row.clone()];
+        app.open_key(row.key.clone(), now);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.key, row.key);
+        assert_eq!(open.row.title, "general");
+        let asks = app.drain_requests();
+        assert!(asks.iter().all(|ask| !matches!(ask.tag, Tag::Row { .. })));
+        assert!(asks
+            .iter()
+            .any(|ask| matches!(ask.tag, Tag::MessagesNewest { .. })));
+
+        let unknown = Key::new(&discord, "c9");
+        app.open_key(unknown.clone(), now);
+        let asks = app.drain_requests();
+        assert!(asks
+            .iter()
+            .any(|ask| matches!(&ask.tag, Tag::Row { key } if *key == unknown)));
+        assert!(app.open.as_ref().is_some_and(|pane| pane.key == unknown));
+    }
+
+    #[test]
+    fn nav_renders_in_the_middle_pane_with_badges() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let now = Instant::now();
+        let mut app = test_app();
+        let discord = AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        app.nav.view = View::Home {
+            network: Network::Discord,
+            folder: None,
+            shelf: Shelf::Main,
+        };
+        app.nav.folders_loaded = true;
+        app.nav.spaces_loaded = true;
+        app.nav.conv_loaded = true;
+        app.nav.folders = vec![Folder {
+            key: Key::new(&discord, "work"),
+            name: "Work".into(),
+            position: 0,
+            color: None,
+            spaces: Vec::new(),
+            unread: 2,
+            mentions: 1,
+        }];
+        app.nav.spaces = vec![Space {
+            key: Key::new(&discord, "s1"),
+            name: "Driftwood".into(),
+            icon: None,
+            position: 0,
+            attention: 3,
+            unread: true,
+            folder: None,
+            muted: false,
+            hide_muted: false,
+            can_create_channels: false,
+            can_create_invites: false,
+            opt_in_channels: false,
+            rights: Default::default(),
+            can_manage_webhooks: false,
+            can_manage_guild: false,
+            can_manage_expressions: false,
+        }];
+        let mut dm = conversation(&discord, "dm1", ConversationKind::Direct, "Yusuf");
+        dm.unread = 4;
+        app.nav.conversations = vec![dm];
+        let _ = clamp_nav(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = usize::from(buffer.area.width);
+        let screen: String = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("Home · 2 Discord"), "{screen}");
+        assert!(
+            screen.contains("Family") || screen.contains("Work"),
+            "{screen}"
+        );
+        assert!(screen.contains("@1 2 Work"), "{screen}");
+        assert!(screen.contains("3 Driftwood"), "{screen}");
+        assert!(screen.contains("@ 4 Yusuf"), "{screen}");
+        let _ = now;
     }
 }

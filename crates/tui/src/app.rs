@@ -14,7 +14,6 @@ use crossterm::event::{KeyEvent, KeyEventKind};
 use protocol::{
     Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key, Keychain, Message, Network,
     NetworkStatus, Page, Request, Response, SendState, Typist, Watching, AccountStatus, PAGE_LIMIT,
-    ROWS_WATCHED,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -89,6 +88,32 @@ pub enum Tag {
     MessagesOlder { key: Key },
     Watch { conversation: Option<Key> },
     MarkRead { key: Key, message_id: String },
+    NavHome {
+        offset: u32,
+        append: bool,
+        epoch: u64,
+    },
+    NavFolders { epoch: u64 },
+    NavSpaces { epoch: u64 },
+    NavTree {
+        space: Key,
+        offset: u32,
+        append: bool,
+        epoch: u64,
+    },
+    NavThreads {
+        space: Key,
+        offset: u32,
+        append: bool,
+        epoch: u64,
+    },
+    NavTopics {
+        forum: Key,
+        offset: u32,
+        append: bool,
+        epoch: u64,
+    },
+    NavCollapse { space: Key, group: String },
 }
 
 /// Every kind of input reaches `App::update` as one of these.
@@ -191,6 +216,7 @@ pub struct App {
     pub width: u16,
     pub height: u16,
     pub inbox: InboxState,
+    pub nav: crate::ui::sidebar::NavState,
     pub open: Option<OpenConversation>,
     /// A one-line message from a refusal or a failed request, cleared on the next keypress.
     pub notice: Option<String>,
@@ -214,6 +240,7 @@ impl App {
             width,
             height,
             inbox: InboxState::default(),
+            nav: crate::ui::sidebar::NavState::default(),
             open: None,
             notice: None,
             quit: false,
@@ -289,7 +316,7 @@ impl App {
         true
     }
 
-    fn ask(&mut self, tag: Tag, request: Request) {
+    pub(crate) fn ask(&mut self, tag: Tag, request: Request) {
         self.outbox.push(Ask { tag, request });
     }
 
@@ -330,31 +357,20 @@ impl App {
         }
     }
 
-    fn mark_watch_dirty(&mut self, now: Instant) {
+    pub(crate) fn mark_watch_dirty(&mut self, now: Instant) {
         let first = *self.watch.changed_at.get_or_insert(now);
         let proposed = (now + WATCH_QUIET).min(first + WATCH_LATEST);
         self.watch.due = Some(self.watch.due.map_or(proposed, |old| old.min(proposed)));
     }
 
     fn wanted_watching(&self, now: Instant) -> Watching {
-        let rows = if self.inbox.rows.is_empty() || self.inbox_height() == 0 {
-            Vec::new()
-        } else {
-            let height = self.inbox_height();
-            let start = self.inbox.scroll.min(self.inbox.rows.len());
-            let end = (start + height).min(self.inbox.rows.len());
-            self.inbox.rows[start..end]
-                .iter()
-                .take(ROWS_WATCHED)
-                .map(|row| row.key.clone())
-                .collect()
-        };
+        let rows = crate::ui::sidebar::watched_rows(self);
         let focused = self.focus == FocusState::Focused;
         Watching {
             conversation: self.open.as_ref().map(|pane| pane.key.clone()),
             people: Vec::new(),
             members: None,
-            space: None,
+            space: crate::ui::sidebar::watched_space(self),
             rows,
             focused,
             active: self.is_active(now),
@@ -487,7 +503,7 @@ impl App {
                     self.mark_watch_dirty(now);
                     true
                 } else {
-                    dirty
+                    self.nav_back(now) || dirty
                 }
             }
             KeyAction::FilterNetwork(number) => {
@@ -500,29 +516,73 @@ impl App {
                 };
                 self.set_inbox_filter(next, now) || dirty
             }
-            KeyAction::SelectPrev => self.select_inbox_step(-1, now) || dirty,
-            KeyAction::SelectNext => self.select_inbox_step(1, now) || dirty,
+            KeyAction::SelectPrev => {
+                let changed = if self.nav.is_inbox() {
+                    self.select_inbox_step(-1, now)
+                } else {
+                    self.nav_select_step(-1, now)
+                };
+                changed || dirty
+            }
+            KeyAction::SelectNext => {
+                let changed = if self.nav.is_inbox() {
+                    self.select_inbox_step(1, now)
+                } else {
+                    self.nav_select_step(1, now)
+                };
+                changed || dirty
+            }
             KeyAction::SelectPagePrev => {
                 let step = ui::step_lines(ScrollStep::Page, self.inbox_height()) as isize;
-                self.select_inbox_step(-step, now) || dirty
+                let changed = if self.nav.is_inbox() {
+                    self.select_inbox_step(-step, now)
+                } else {
+                    self.nav_select_step(-step, now)
+                };
+                changed || dirty
             }
             KeyAction::SelectPageNext => {
                 let step = ui::step_lines(ScrollStep::Page, self.inbox_height()) as isize;
-                self.select_inbox_step(step, now) || dirty
+                let changed = if self.nav.is_inbox() {
+                    self.select_inbox_step(step, now)
+                } else {
+                    self.nav_select_step(step, now)
+                };
+                changed || dirty
             }
-            KeyAction::SelectFirst => self.select_inbox_to(0, now) || dirty,
+            KeyAction::SelectFirst => {
+                let changed = if self.nav.is_inbox() {
+                    self.select_inbox_to(0, now)
+                } else {
+                    self.nav_select_first(now)
+                };
+                changed || dirty
+            }
             KeyAction::SelectLast => {
-                let last = self.inbox.rows.len().saturating_sub(1);
-                self.select_inbox_to(last, now) || dirty
+                let changed = if self.nav.is_inbox() {
+                    let last = self.inbox.rows.len().saturating_sub(1);
+                    self.select_inbox_to(last, now)
+                } else {
+                    self.nav_select_last(now)
+                };
+                changed || dirty
             }
             KeyAction::OpenSelected => {
-                if let Some(row) = self.inbox.rows.get(self.inbox.selected).cloned() {
+                if !self.nav.is_inbox() {
+                    self.nav_open_selected(now) || dirty
+                } else if let Some(row) = self.inbox.rows.get(self.inbox.selected).cloned() {
                     self.open_conversation(row, now);
                     true
                 } else {
                     dirty
                 }
             }
+            KeyAction::ToggleCollapse => self.nav_toggle_collapsed(now) || dirty,
+            KeyAction::GoInbox => self.nav_go_inbox(now) || dirty,
+            KeyAction::BrowseHome => self.nav_browse_home(now) || dirty,
+            KeyAction::BrowseFolders => self.nav_browse_folders(now) || dirty,
+            KeyAction::BrowseSpaces => self.nav_browse_spaces(now) || dirty,
+            KeyAction::BrowseThreads => self.nav_browse_threads(now) || dirty,
             KeyAction::ScrollUp(step) => {
                 let lines = ui::step_lines(step, self.message_dims().map_or(1, |(_, h)| h));
                 self.scroll_messages_up(lines, now) || dirty
@@ -564,6 +624,7 @@ impl App {
         self.height = height;
         self.clamp_inbox_scroll();
         self.clamp_open_scroll();
+        self.nav_resize(now);
         self.mark_watch_dirty(now);
         self.maybe_load_inbox_more();
         self.maybe_load_older();
@@ -619,7 +680,8 @@ impl App {
                     || self
                         .open
                         .as_ref()
-                        .is_some_and(|pane| pane.key == conversation);
+                        .is_some_and(|pane| pane.key == conversation)
+                    || self.nav_has_conversation(&conversation);
                 if known {
                     self.ask(
                         Tag::Row {
@@ -632,7 +694,7 @@ impl App {
                     self.load_inbox_first();
                     true
                 } else {
-                    false
+                    self.nav_on_new_conversation(&conversation, now)
                 }
             }
             Change::Messages { conversation } => {
@@ -677,12 +739,16 @@ impl App {
                 }
                 false
             }
+            Change::Spaces { account } => self.nav_changes_spaces(&account, now),
+            Change::Folders { account } => self.nav_changes_folders(&account, now),
+            Change::Tree { space } => self.nav_changes_tree(&space, now),
             _ => false,
         }
     }
 
     fn reload_all(&mut self, now: Instant) {
         self.load_inbox_first();
+        self.nav_reload_if_browsing(now);
         if let Some((key, id)) = self.read.in_flight.take() {
             if self.read.last_sent.get(&key) == Some(&id) {
                 self.read.last_sent.remove(&key);
@@ -809,7 +875,7 @@ impl App {
         changed
     }
 
-    fn open_conversation(&mut self, row: Conversation, now: Instant) {
+    pub(crate) fn open_conversation(&mut self, row: Conversation, now: Instant) {
         let key = row.key.clone();
         self.open = Some(OpenConversation {
             key: key.clone(),
@@ -835,6 +901,46 @@ impl App {
                 limit: PAGE_LIMIT,
             },
         );
+    }
+
+    /// Opens any conversation by key: a loaded row when one is known, otherwise a placeholder
+    /// whose row is refreshed by `Conversation`. The palette and search can call this.
+    #[allow(dead_code)]
+    pub fn open_key(&mut self, key: Key, now: Instant) {
+        let known = self
+            .inbox
+            .rows
+            .iter()
+            .find(|row| row.key == key)
+            .cloned()
+            .or_else(|| {
+                self.open
+                    .as_ref()
+                    .filter(|pane| pane.key == key)
+                    .map(|pane| pane.row.clone())
+            })
+            .or_else(|| {
+                self.nav
+                    .conversations
+                    .iter()
+                    .find(|row| row.key == key)
+                    .cloned()
+            });
+        match known {
+            Some(row) => self.open_conversation(row, now),
+            None => {
+                let row = Conversation::new(
+                    key.clone(),
+                    protocol::ConversationKind::Channel,
+                    key.id.clone(),
+                );
+                self.open_conversation(row, now);
+                self.ask(
+                    Tag::Row { key: key.clone() },
+                    Request::Conversation { conversation: key },
+                );
+            }
+        }
     }
 
     fn message_line_count(&self) -> usize {
@@ -1065,6 +1171,71 @@ impl App {
                 }
                 false
             }
+            (
+                Tag::NavHome {
+                    offset,
+                    append,
+                    epoch,
+                },
+                Ok(Response::Conversations {
+                    conversations,
+                    total,
+                    counts,
+                }),
+            ) => self.nav_home_page(offset, append, epoch, conversations, total, counts, now),
+            (Tag::NavFolders { epoch }, Ok(Response::Folders { folders })) => {
+                self.nav_folders_page(epoch, folders, now)
+            }
+            (Tag::NavSpaces { epoch }, Ok(Response::Spaces { spaces })) => {
+                self.nav_spaces_page(epoch, spaces, now)
+            }
+            (
+                Tag::NavTree {
+                    space,
+                    offset,
+                    append,
+                    epoch,
+                },
+                Ok(Response::Tree {
+                    space: answered,
+                    groups,
+                    conversations,
+                    total,
+                }),
+            ) => self.nav_tree_page(
+                space,
+                answered,
+                offset,
+                append,
+                epoch,
+                groups,
+                conversations,
+                total,
+                now,
+            ),
+            (
+                Tag::NavThreads {
+                    space,
+                    offset,
+                    append,
+                    epoch,
+                },
+                Ok(Response::Conversations {
+                    conversations, total, ..
+                }),
+            ) => self.nav_threads_page(space, offset, append, epoch, conversations, total, now),
+            (
+                Tag::NavTopics {
+                    forum,
+                    offset,
+                    append,
+                    epoch,
+                },
+                Ok(Response::Conversations {
+                    conversations, total, ..
+                }),
+            ) => self.nav_topics_page(forum, offset, append, epoch, conversations, total, now),
+            (Tag::NavCollapse { .. }, Ok(Response::Ok)) => false,
             (Tag::MarkRead { .. }, Ok(Response::Ok)) => {
                 self.read.in_flight = None;
                 self.maybe_mark_read(now);
@@ -1123,6 +1294,13 @@ impl App {
                 }
             }
             Tag::Row { .. } | Tag::Status | Tag::Watch { .. } => {}
+            Tag::NavHome { .. }
+            | Tag::NavFolders { .. }
+            | Tag::NavSpaces { .. }
+            | Tag::NavTree { .. }
+            | Tag::NavThreads { .. }
+            | Tag::NavTopics { .. }
+            | Tag::NavCollapse { .. } => self.nav_fail(tag),
             Tag::MarkRead { .. } => {
                 if let Some((key, id)) = self.read.in_flight.take() {
                     if self.read.last_sent.get(&key) == Some(&id) {
@@ -1200,9 +1378,12 @@ impl App {
         }
         if let Some(open) = &mut self.open {
             if open.key == key {
-                open.row = conversation;
+                open.row = conversation.clone();
                 changed = true;
             }
+        }
+        if self.nav_apply_row(&key, &conversation) {
+            changed = true;
         }
         if changed {
             self.clamp_inbox_scroll();
@@ -1353,6 +1534,13 @@ fn action_of(tag: &Tag) -> &'static str {
         Tag::MessagesOlder { .. } => "load earlier messages",
         Tag::Watch { .. } => "watch the open chats",
         Tag::MarkRead { .. } => "mark that read",
+        Tag::NavHome { .. } => "load that network home",
+        Tag::NavFolders { .. } => "load folders",
+        Tag::NavSpaces { .. } => "load spaces",
+        Tag::NavTree { .. } => "load that space",
+        Tag::NavThreads { .. } => "load threads",
+        Tag::NavTopics { .. } => "load forum topics",
+        Tag::NavCollapse { .. } => "update that group",
     }
 }
 
