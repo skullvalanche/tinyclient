@@ -831,7 +831,7 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-fn raw_iterm2_protocol(payload: &[u8], cols: u16, rows: u16) -> Protocol {
+pub(crate) fn raw_iterm2_protocol(payload: &[u8], cols: u16, rows: u16) -> Protocol {
     let b64 = base64_encode(payload);
     let data = format!(
         "\x1b]1337;File=inline=1;size={};width={};height={};preserveAspectRatio=0:{}\x07",

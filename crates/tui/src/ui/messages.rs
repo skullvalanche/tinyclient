@@ -10,7 +10,7 @@ use protocol::{AccountKey, MediaFile, Message, MessageKind, SendState};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Paragraph, Widget};
 use ratatui::Frame;
 
 /// Consecutive messages from one sender within this many seconds share a name line.
@@ -24,6 +24,9 @@ pub struct MediaBox {
     pub cols: u16,
     pub rows: u16,
     pub file: MediaFile,
+    /// The labelled file row shown in the box's first row; reused when the box is partly
+    /// scrolled off the top and the image itself cannot draw those rows.
+    pub label: Line<'static>,
     /// Longest side in device pixels asked of `Fetch`.
     pub size: u32,
     pub animated_gif: bool,
@@ -247,11 +250,13 @@ pub fn layout_with(
                     attachment_media,
                 );
                 if let Some(plan) = rows.image {
+                    let label = rows.lines.first().cloned().unwrap_or_default();
                     out.boxes.push(MediaBox {
                         top: out.lines.len(),
                         cols: plan.cols,
                         rows: plan.rows,
                         file: plan.file,
+                        label,
                         size: plan.fetch_size,
                         animated_gif: plan.animated_gif,
                     });
@@ -547,22 +552,31 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             if top >= view_rows || bottom <= 0 {
                 continue;
             }
-            let Some(prepared) =
-                app.media
-                    .get(&account, &image.file.id, image.cols, image.rows)
-            else {
-                continue;
-            };
-            if top >= 0 && bottom <= view_rows {
-                let cols = image.cols.min(inner.width);
-                if cols > 0 && image.rows > 0 {
-                    prepared.draw_full(
-                        Rect::new(inner.x, inner.y + top as u16, cols, image.rows),
-                        buf,
-                    );
+            let drawn = match app
+                .media
+                .get(&account, &image.file.id, image.cols, image.rows)
+            {
+                Some(prepared) if top >= 0 && bottom <= view_rows => {
+                    let cols = image.cols.min(inner.width);
+                    if cols > 0 && image.rows > 0 {
+                        prepared.draw_full(
+                            Rect::new(inner.x, inner.y + top as u16, cols, image.rows),
+                            buf,
+                        );
+                    }
+                    true
                 }
-            } else {
-                let _ = prepared.draw_sliced(inner, 0, top as i16, buf);
+                Some(prepared) => prepared.draw_sliced(inner, 0, top as i16, buf),
+                None => false,
+            };
+            if !drawn && top < 0 {
+                // The box's own labelled first row scrolled off the top. Without a sliced
+                // image draw its label on the first visible row so the reserved rows are
+                // never unexplained blank space.
+                Paragraph::new(image.label.clone()).render(
+                    Rect::new(inner.x, inner.y, inner.width, 1),
+                    buf,
+                );
             }
         }
     }
@@ -1006,4 +1020,82 @@ mod tests {
         let wants = visible_wants(&waiting, 0, waiting.lines.len(), media::DEFAULT_FONT);
         assert!(wants.iter().any(|want| want.file.id == "e1" && want.cols == 2 && want.rows == 1));
     }
+
+    #[test]
+    fn a_partly_visible_image_without_a_sliced_form_still_shows_a_labelled_placeholder() {
+        let mut file = MediaFile::new("p1", MediaKind::Image);
+        file.width = 800;
+        file.height = 600;
+        let attachment = Attachment::new("sunset.jpg", file);
+        let mut image_message = Message::plain("m1", "Ada", "look", 1_700_000_000, false);
+        image_message.attachments.push(attachment);
+        let mut messages = vec![image_message];
+        for i in 0..30 {
+            messages.push(Message::plain(format!("t{i}"), "Ada", format!("line {i}"), 1_700_000_100 + i, false));
+        }
+        let mut app = test_app_with(messages);
+        let account = app.open.as_ref().unwrap().key.account();
+        let opts = LayoutOptions {
+            show_spoilers: false,
+            media: Some(&app.media),
+            account: Some(account.clone()),
+        };
+        let laid = layout_with(&app.open.as_ref().unwrap().messages, 100, 1_700_000_000, &opts);
+        let image = laid.boxes[0].clone();
+        assert!(image.rows > 2);
+        // The image is ready but has no sliced form (as happens when slicing fails or is
+        // unsupported); the box is scrolled two rows above the top of the viewport.
+        let prepared = media::Prepared {
+            full: media::raw_iterm2_protocol(b"x", image.cols, image.rows),
+            sliced: None,
+            weight: 10,
+        };
+        app.media.insert_for_test(
+            media::CacheKey {
+                account,
+                id: "p1".into(),
+                cols: image.cols,
+                rows: image.rows,
+            },
+            prepared,
+        );
+        let height = 28usize;
+        let start = image.top + 2;
+        let end = (start + height).min(laid.lines.len());
+        app.open.as_mut().unwrap().offset_from_bottom = laid.lines.len() - end;
+        let drawn = screen(&app);
+        let first_pane_row = drawn.lines().nth(1).unwrap_or("");
+        assert!(first_pane_row.contains("sunset.jpg"), "{drawn}");
+        assert!(first_pane_row.contains('▣'), "{drawn}");
+    }
+
+    #[test]
+    fn a_partly_visible_unloaded_image_shows_its_label_when_the_top_row_is_scrolled_off() {
+        let mut file = MediaFile::new("p1", MediaKind::Image);
+        file.width = 800;
+        file.height = 600;
+        let attachment = Attachment::new("sunset.jpg", file);
+        let mut image_message = Message::plain("m1", "Ada", "look", 1_700_000_000, false);
+        image_message.attachments.push(attachment);
+        let mut messages = vec![image_message];
+        for i in 0..30 {
+            messages.push(Message::plain(format!("t{i}"), "Ada", format!("line {i}"), 1_700_000_100 + i, false));
+        }
+        let mut app = test_app_with(messages);
+        let opts = LayoutOptions {
+            show_spoilers: false,
+            media: Some(&app.media),
+            account: Some(app.open.as_ref().unwrap().key.account()),
+        };
+        let laid = layout_with(&app.open.as_ref().unwrap().messages, 100, 1_700_000_000, &opts);
+        let image = laid.boxes[0].clone();
+        let height = 28usize;
+        let start = image.top + 2;
+        let end = (start + height).min(laid.lines.len());
+        app.open.as_mut().unwrap().offset_from_bottom = laid.lines.len() - end;
+        let drawn = screen(&app);
+        let first_pane_row = drawn.lines().nth(1).unwrap_or("");
+        assert!(first_pane_row.contains("sunset.jpg"), "{drawn}");
+    }
+
 }
