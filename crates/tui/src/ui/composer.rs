@@ -190,7 +190,6 @@ pub struct Composer {
     entries: HashMap<Key, Entry>,
     active: Option<Key>,
     pub focused: bool,
-    selected_message: Option<String>,
     confirm: Option<Confirm>,
 }
 
@@ -200,7 +199,6 @@ impl Composer {
             entries: HashMap::new(),
             active: None,
             focused: false,
-            selected_message: None,
             confirm: None,
         }
     }
@@ -241,7 +239,6 @@ impl Composer {
         self.ensure_entry(&key, stored);
         self.active = Some(key);
         self.focused = false;
-        self.selected_message = None;
         self.confirm = None;
     }
 
@@ -249,7 +246,6 @@ impl Composer {
         self.park_due(now);
         self.active = None;
         self.focused = false;
-        self.selected_message = None;
         self.confirm = None;
     }
 
@@ -481,21 +477,6 @@ fn snippet_of(message: &Message) -> String {
     out
 }
 
-fn selected_message<'a>(
-    open: &'a OpenConversation,
-    selected: &Option<String>,
-) -> Option<&'a Message> {
-    if open.messages.is_empty() {
-        return None;
-    }
-    if let Some(id) = selected {
-        if let Some(message) = open.messages.iter().find(|message| message.id == *id) {
-            return Some(message);
-        }
-    }
-    open.messages.last()
-}
-
 fn wire_and_spans(
     field: &str,
     tokens: &[mention::Token],
@@ -567,7 +548,15 @@ impl App {
 
     pub(crate) fn selected_message(&self) -> Option<&Message> {
         let open = self.open.as_ref()?;
-        selected_message(open, &self.composer.selected_message)
+        if open.messages.is_empty() {
+            return None;
+        }
+        if let Some(id) = self.picker.selected_message_id(&open.key) {
+            if let Some(message) = open.messages.iter().find(|message| message.id == id) {
+                return Some(message);
+            }
+        }
+        open.messages.last()
     }
 
     pub(crate) fn flush_composer_drafts(&mut self, now: Instant) {
@@ -678,25 +667,6 @@ impl App {
                 );
             }
         }
-        true
-    }
-
-    pub(crate) fn step_selected_message(&mut self, delta: isize) -> bool {
-        let Some(open) = &self.open else {
-            return false;
-        };
-        if open.messages.is_empty() {
-            return false;
-        }
-        let current = selected_message(open, &self.composer.selected_message)
-            .and_then(|message| open.messages.iter().position(|m| m.id == message.id))
-            .unwrap_or(open.messages.len() - 1);
-        let next = if delta >= 0 {
-            current.saturating_add(delta as usize).min(open.messages.len() - 1)
-        } else {
-            current.saturating_sub(delta.unsigned_abs())
-        };
-        self.composer.selected_message = Some(open.messages[next].id.clone());
         true
     }
 
@@ -1603,9 +1573,8 @@ impl App {
             .open
             .as_ref()
             .is_some_and(|open| open.key == *conversation)
-            && self.composer.selected_message.as_deref() == Some(message_id)
         {
-            self.composer.selected_message = None;
+            self.picker.clear_selection_of(message_id);
         }
     }
 }
@@ -1731,14 +1700,14 @@ fn draw_confirm(frame: &mut Frame, confirm: &Confirm, inner: Rect) {
 fn draw_unfocused(
     frame: &mut Frame,
     app: &App,
-    open: &OpenConversation,
+    _open: &OpenConversation,
     entry: &Entry,
     inner: Rect,
 ) {
     let width = usize::from(inner.width);
     let height = usize::from(inner.height);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Some(message) = selected_message(open, &app.composer.selected_message) {
+    if let Some(message) = app.selected_message() {
         let state = match &message.state {
             SendState::Sent if message.edited => " (edited)".to_owned(),
             SendState::Sent => String::new(),
@@ -2182,6 +2151,7 @@ mod tests {
 
         // Escape back to the conversation, select the sent message and edit it.
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char('['), KeyModifiers::NONE, now);
         press(&mut app, KeyCode::Char('['), KeyModifiers::NONE, now);
         press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE, now);
         assert!(app.composer.focused);

@@ -10,6 +10,7 @@ pub enum KeyContext {
     Inbox,
     Conversation,
     Composer,
+    Picker,
 }
 
 impl KeyContext {
@@ -17,7 +18,7 @@ impl KeyContext {
     pub fn text_input_focused(self) -> bool {
         match self {
             KeyContext::Inbox | KeyContext::Conversation => false,
-            KeyContext::Composer => true,
+            KeyContext::Composer | KeyContext::Picker => true,
         }
     }
 }
@@ -101,6 +102,7 @@ pub enum KeyAction {
     EditSelected,
     DeleteSelected,
     RetryFailed,
+    OpenReactions,
 }
 
 fn digit_number(digit: u8) -> KeyAction {
@@ -203,9 +205,11 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::Char('e') => KeyAction::EditSelected,
             KeyCode::Char('x') => KeyAction::DeleteSelected,
             KeyCode::Char('t') => KeyAction::RetryFailed,
+            KeyCode::Char('+') | KeyCode::Char('=') => KeyAction::OpenReactions,
             _ => KeyAction::None,
         },
         KeyContext::Composer => map_composer(key),
+        KeyContext::Picker => KeyAction::None,
     }
 }
 
@@ -477,6 +481,26 @@ mod tests {
         assert_eq!(
             map(key(KeyCode::Char('q'), KeyModifiers::NONE), KeyContext::Composer),
             KeyAction::Composer(ComposerAction::Insert('q'))
+        );
+    }
+
+    #[test]
+    fn message_selection_and_reaction_keys() {
+        assert_eq!(
+            map(key(KeyCode::Char('['), KeyModifiers::NONE), KeyContext::Conversation),
+            KeyAction::SelectMessagePrev
+        );
+        assert_eq!(
+            map(key(KeyCode::Char(']'), KeyModifiers::NONE), KeyContext::Conversation),
+            KeyAction::SelectMessageNext
+        );
+        assert_eq!(
+            map(key(KeyCode::Char('+'), KeyModifiers::SHIFT), KeyContext::Conversation),
+            KeyAction::OpenReactions
+        );
+        assert_eq!(
+            map(key(KeyCode::Enter, KeyModifiers::NONE), KeyContext::Picker),
+            KeyAction::None
         );
     }
 
