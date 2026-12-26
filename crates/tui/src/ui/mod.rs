@@ -181,7 +181,7 @@ fn right_words(app: &App) -> (String, Style) {
     }
     let hint = match app.key_context() {
         KeyContext::Inbox => {
-            "j/k move  Enter open  Option+1-9 filter  Option+0 all  r retry  q quit"
+            "j/k move  Enter open  n home  f folders  s spaces  Option+1-9 filter  Option+0 all  r retry  q quit"
         }
         KeyContext::Conversation => {
             "j/k scroll  PgUp/PgDn  Option+1-9 filter  Option+0 all  Esc back  q quit"
