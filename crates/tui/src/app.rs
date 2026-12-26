@@ -187,6 +187,8 @@ pub struct InboxState {
     pub total: u32,
     pub counts: InboxCounts,
     pub filter: InboxFilter,
+    pub apps_open: bool,
+    pub apps_all: bool,
     pub selected: usize,
     pub scroll: usize,
     pub loaded: bool,
@@ -206,6 +208,8 @@ impl Default for InboxState {
             total: 0,
             counts: InboxCounts::default(),
             filter: InboxFilter::All,
+            apps_open: false,
+            apps_all: false,
             selected: 0,
             scroll: 0,
             loaded: false,
@@ -899,6 +903,8 @@ impl App {
                     let _ = self.read.in_flight.take();
                     self.mark_watch_dirty(now);
                     true
+                } else if self.nav.is_inbox() && self.inbox.apps_open {
+                    self.close_apps(now) || dirty
                 } else {
                     self.nav_back(now) || dirty
                 }
@@ -964,7 +970,7 @@ impl App {
             }
             KeyAction::SelectLast => {
                 let changed = if self.nav.is_inbox() {
-                    let last = self.inbox.rows.len().saturating_sub(1);
+                    let last = self.inbox_len().saturating_sub(1);
                     self.select_inbox_to(last, now)
                 } else {
                     self.nav_select_last(now)
@@ -974,11 +980,8 @@ impl App {
             KeyAction::OpenSelected => {
                 if !self.nav.is_inbox() {
                     self.nav_open_selected(now) || dirty
-                } else if let Some(row) = self.inbox.rows.get(self.inbox.selected).cloned() {
-                    self.open_conversation(row, now);
-                    true
                 } else {
-                    dirty
+                    self.activate_inbox_index(self.inbox.selected, now) || dirty
                 }
             }
             KeyAction::ToggleCollapse => self.nav_toggle_collapsed(now) || dirty,
@@ -1208,12 +1211,8 @@ impl App {
                     ui::sidebar::inbox_row_at(self, panes.conversations, col, row)
                 {
                     let moved = self.select_inbox_to(index, now);
-                    if let Some(conversation) = self.inbox.rows.get(self.inbox.selected).cloned()
-                    {
-                        self.open_conversation(conversation, now);
-                        return true;
-                    }
-                    return moved || dirty;
+                    let activated = self.activate_inbox_index(self.inbox.selected, now);
+                    return moved || activated || dirty;
                 }
             } else if let Some(index) =
                 ui::sidebar::nav_row_at(self, panes.conversations, col, row)
@@ -1628,7 +1627,7 @@ impl App {
         if self.inbox.page_len >= usize::try_from(self.inbox.total).unwrap_or(usize::MAX) {
             return;
         }
-        if self.inbox.selected + 3 < self.inbox.rows.len() {
+        if self.inbox.selected + 3 < self.inbox_len() {
             return;
         }
         self.inbox.loading_more = true;
@@ -1649,8 +1648,12 @@ impl App {
         );
     }
 
+    fn inbox_len(&self) -> usize {
+        ui::sidebar::inbox_row_count(self)
+    }
+
     fn clamp_inbox_scroll(&mut self) {
-        let len = self.inbox.rows.len();
+        let len = self.inbox_len();
         if len == 0 {
             self.inbox.selected = 0;
             self.inbox.scroll = 0;
@@ -1672,12 +1675,13 @@ impl App {
     }
 
     fn select_inbox_step(&mut self, delta: isize, now: Instant) -> bool {
-        if self.inbox.rows.is_empty() {
+        let len = self.inbox_len();
+        if len == 0 {
             return false;
         }
-        let current = self.inbox.selected.min(self.inbox.rows.len() - 1);
+        let current = self.inbox.selected.min(len - 1);
         let next = if delta >= 0 {
-            current.saturating_add(delta as usize).min(self.inbox.rows.len() - 1)
+            current.saturating_add(delta as usize).min(len - 1)
         } else {
             current.saturating_sub(delta.unsigned_abs())
         };
@@ -1685,10 +1689,11 @@ impl App {
     }
 
     pub(crate) fn select_inbox_to(&mut self, index: usize, now: Instant) -> bool {
-        if self.inbox.rows.is_empty() {
+        let len = self.inbox_len();
+        if len == 0 {
             return false;
         }
-        let index = index.min(self.inbox.rows.len() - 1);
+        let index = index.min(len - 1);
         let before_selected = self.inbox.selected;
         let before_scroll = self.inbox.scroll;
         self.inbox.selected = index;
@@ -1699,6 +1704,55 @@ impl App {
         }
         self.maybe_load_inbox_more();
         changed
+    }
+
+    /// Opens the selected Inbox display row: a conversation, the Apps fold, or Show n more.
+    pub(crate) fn activate_inbox_index(&mut self, index: usize, now: Instant) -> bool {
+        let Some(row) = ui::sidebar::inbox_rows(self).get(index).cloned() else {
+            return false;
+        };
+        match row {
+            ui::sidebar::InboxRow::Conversation(row) | ui::sidebar::InboxRow::App(row) => {
+                self.open_conversation(row, now);
+                true
+            }
+            ui::sidebar::InboxRow::Apps(apps) => {
+                self.inbox.apps_open = !apps.open;
+                if !self.inbox.apps_open {
+                    self.inbox.apps_all = false;
+                }
+                let anchor = ui::sidebar::InboxAnchor::Apps;
+                if let Some(index) = ui::sidebar::inbox_anchor_index(self, &anchor) {
+                    self.inbox.selected = index;
+                }
+                let _ = self.clamp_inbox_scroll();
+                true
+            }
+            ui::sidebar::InboxRow::AppsMore(_) => {
+                self.inbox.apps_all = true;
+                let anchor = ui::sidebar::InboxAnchor::Apps;
+                if let Some(index) = ui::sidebar::inbox_anchor_index(self, &anchor) {
+                    self.inbox.selected = index;
+                }
+                let _ = self.clamp_inbox_scroll();
+                true
+            }
+        }
+    }
+
+    fn close_apps(&mut self, now: Instant) -> bool {
+        if !self.inbox.apps_open {
+            return false;
+        }
+        self.inbox.apps_open = false;
+        self.inbox.apps_all = false;
+        let anchor = ui::sidebar::InboxAnchor::Apps;
+        if let Some(index) = ui::sidebar::inbox_anchor_index(self, &anchor) {
+            self.inbox.selected = index;
+        }
+        let _ = self.clamp_inbox_scroll();
+        self.mark_watch_dirty(now);
+        true
     }
 
     pub(crate) fn open_conversation(&mut self, row: Conversation, now: Instant) {
@@ -2690,11 +2744,7 @@ impl App {
             self.inbox.loading = false;
             self.inbox.loaded = true;
             let fresh_len = conversations.len();
-            let selected = self
-                .inbox
-                .rows
-                .get(self.inbox.selected)
-                .map(|row| row.key.clone());
+            let selected = ui::sidebar::inbox_anchor_at(self, self.inbox.selected);
             if self.inbox.filter == InboxFilter::Unread {
                 // A row read while it is open leaves the fresh page. Keep it in place with
                 // its badge cleared so the selection and the open conversation do not jump.
@@ -2730,7 +2780,8 @@ impl App {
             }
             self.inbox.page_len = fresh_len;
             self.inbox.selected = selected
-                .and_then(|key| self.inbox.rows.iter().position(|row| row.key == key))
+                .as_ref()
+                .and_then(|anchor| ui::sidebar::inbox_anchor_index(self, anchor))
                 .unwrap_or(0);
             self.inbox.scroll = 0;
         }
@@ -3939,6 +3990,114 @@ mod tests {
         );
         assert_eq!(app.inbox.rows[app.inbox.selected].unread, 0);
         assert_eq!(app.open.as_ref().map(|pane| pane.key.clone()), Some(b.key.clone()));
+    }
+
+    #[test]
+    fn apps_row_opens_lists_apps_and_esc_goes_back() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.accounts = vec![account(Network::Discord)];
+        let mut bot = conversation_on(Network::Discord, "Deploybot");
+        bot.bot = true;
+        bot.unread = 2;
+        bot.updated = 100;
+        app.inbox.rows = vec![conversation_on(Network::Discord, "Ada"), bot.clone()];
+        app.inbox.page_len = 2;
+        app.inbox.total = 2;
+        app.inbox.loaded = true;
+        let rows = ui::sidebar::inbox_rows(&app);
+        let apps_index = rows
+            .iter()
+            .position(|row| matches!(row, ui::sidebar::InboxRow::Apps(_)))
+            .expect("Apps row shown while unread");
+        app.inbox.selected = apps_index;
+        let _ = app.drain_requests();
+
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert!(app.inbox.apps_open);
+        let listed = ui::sidebar::inbox_rows(&app);
+        assert!(listed
+            .iter()
+            .any(|row| matches!(row, ui::sidebar::InboxRow::App(row) if row.key == bot.key)));
+        // Select the listed app and open it with Enter.
+        let bot_index = listed
+            .iter()
+            .position(|row| matches!(row, ui::sidebar::InboxRow::App(row) if row.key == bot.key))
+            .unwrap();
+        app.select_inbox_to(bot_index, now);
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert_eq!(app.open.as_ref().map(|pane| pane.key.clone()), Some(bot.key.clone()));
+        // Esc closes the conversation, then the next Esc folds the Apps row back.
+        app.update(Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)), now);
+        assert!(app.open.is_none());
+        assert!(app.inbox.apps_open);
+        app.update(Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)), now);
+        assert!(!app.inbox.apps_open);
+        let folded = ui::sidebar::inbox_rows(&app);
+        assert!(folded.iter().all(|row| !matches!(row, ui::sidebar::InboxRow::App(_))));
+
+        // Clicking the Apps row opens it too, and clicking an app opens that conversation.
+        app.inbox.selected = apps_index;
+        let panes = ui::panes_for(&app);
+        let inner = ui::inner(panes.conversations);
+        let col = inner.x + 1;
+        let click_row = inner.y + apps_index as u16;
+        app.update(
+            Msg::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row: click_row,
+                modifiers: KeyModifiers::NONE,
+            }),
+            now,
+        );
+        assert!(app.inbox.apps_open);
+        let listed = ui::sidebar::inbox_rows(&app);
+        let bot_index = listed
+            .iter()
+            .position(|row| matches!(row, ui::sidebar::InboxRow::App(row) if row.key == bot.key))
+            .unwrap();
+        app.update(
+            Msg::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row: inner.y + bot_index as u16,
+                modifiers: KeyModifiers::NONE,
+            }),
+            now,
+        );
+        assert_eq!(app.open.as_ref().map(|pane| pane.key.clone()), Some(bot.key));
+    }
+
+    #[test]
+    fn palette_still_finds_folded_bots() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.accounts = vec![account(Network::Discord)];
+        let mut bot = conversation_on(Network::Discord, "Deploybot");
+        bot.bot = true;
+        app.inbox.rows = vec![bot.clone()];
+        app.inbox.loaded = true;
+        ui::search::open(&mut app);
+        let asks = app.drain_requests();
+        let seq = asks
+            .iter()
+            .find_map(|ask| match ask.tag {
+                Tag::Find { seq } => Some(seq),
+                _ => None,
+            })
+            .expect("palette Find request");
+        assert!(ui::search::on_find(&mut app, seq, vec![bot.clone()]));
+        let entries = app.search.entries(&app);
+        assert!(entries
+            .iter()
+            .any(|entry| matches!(entry, ui::search::Entry::Conversation(row) if row.key == bot.key)));
+        app.search.selected = entries
+            .iter()
+            .position(|entry| matches!(entry, ui::search::Entry::Conversation(row) if row.key == bot.key))
+            .unwrap();
+        let _ = now;
     }
 
     #[test]

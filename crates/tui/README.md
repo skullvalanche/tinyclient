@@ -99,6 +99,8 @@ building this.
 - Click an entry in the network bar across the top to filter the Inbox to it (same
   `App::set_inbox_filter` as its number key); click `0 All` to show all networks. Clicking the
   active network again is the same as pressing its number again: it keeps that filter.
+- Click the `Apps` row to open or close it, `Show N more` to list all its apps, or one of its apps
+  to open that conversation, through the same path as `Enter`.
 - Click `All` or `Unread N` on the Inbox title line to choose that Inbox filter; the active one is
   highlighted and bracketed and `N` is the unread count. It combines with the network filter and
   does not close an open conversation.
@@ -178,7 +180,7 @@ a conversation); within one pane every key has one meaning.
 | `j` / `Down`, `k` / `Up` | Move selection down / up. |
 | `PgDn`, `PgUp` | Move selection one page down / up. |
 | `g` / `Home`, `G` / `End` | First / last selectable row. |
-| `Enter`, `l`, `Right` | Open the selected conversation, folder, Space, group, Threads or Topics view. |
+| `Enter`, `l`, `Right` | Open the selected conversation, folder, Space, group, Threads or Topics view; open or close the Apps row; show all its apps. |
 | `Space` | Collapse/expand the selected group. |
 | `u` | Toggle the Inbox between `All` and `Unread`; works with the network filter and keeps an open conversation open. |
 | `n` | Browse the network Home. |
@@ -186,7 +188,7 @@ a conversation); within one pane every key has one meaning.
 | `s` | Browse Spaces. |
 | `t` | Browse Threads. |
 | `i` | Back to Inbox view. |
-| `Esc`, `h`, `Left`, `Backspace` | Back one navigation view, or close the open conversation when in the Inbox. |
+| `Esc`, `h`, `Left`, `Backspace` | Back one navigation view, close the open conversation, or fold an open Apps row back when in the Inbox. |
 | `1`–`9`, `Option+1`–`Option+9` | Filter the Inbox to that numbered network (`Option` is optional; the iTerm2-composed `¡ ™ £ ¢ ∞ § ¶ • ª` count as the same digits). |
 | `0`, `Option+0`, `º` | Clear the network filter and show all networks. |
 | `r` | Retry the connection when chatd is down. |
@@ -352,6 +354,12 @@ paging, network-filter changes and MarkRead while a conversation is open. A row 
 open stays in the Unread list with its badge cleared until the filter changes, so neither the
 selection nor the open conversation jumps.
 
+Bots and apps in the Inbox are folded into one `Apps` row, as on the desktop: they are ordered
+newest first and the row shows only while an app is unread or the user has opened it (in the All
+list it sits after the people of its day group; in Unread it sits at the end). Opening the row
+lists up to eight apps and `Show N more` reveals the rest; `Esc` folds it back. The command
+palette's `Find` results still include every bot.
+
 Real Alt+digit events work in both panes. iTerm2's default Option setting composes characters
 instead of sending Alt: on a US layout Option+1..9 and Option+0 produce `¡ ™ £ ¢ ∞ § ¶ • ª º`,
 which are accepted as the filter keys only while no text input has focus. Plain digits 0-9 are
@@ -366,7 +374,7 @@ picker and the palette those keys are text (see the key table).
   draft/retry, picker/reactions, palette routing and search, `MarkRead` gating under overlays,
   composer draft isolation across jumps/filters/navigation, mouse clicks/wheel/hover
   hit-testing and its safety rules, drag-to-resize column widths, saved-width parsing and
-  clamping, the Inbox All/Unread toggle, opening links and files with their scheme/file-type/masked-link/option-like guards,
+  clamping, the Inbox All/Unread toggle and Apps fold, opening links and files with their scheme/file-type/masked-link/option-like guards,
   the chooser, fetch-then-open and failures, and layout with ratatui's `TestBackend`
   (including the network bar's content, clicks and narrow-width shortening). The demo chatd test in `client.rs` runs when `chatd` has been built beside the
   test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.

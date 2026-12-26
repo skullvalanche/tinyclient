@@ -129,6 +129,188 @@ impl NavRow {
     }
 }
 
+/// Apps listed under the open Apps row before "Show n more".
+pub const APPS_SHOWN: usize = 8;
+
+/// The folded bots and apps in the Inbox, newest first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppsDisplay {
+    pub members: Vec<Conversation>,
+    pub open: bool,
+}
+
+impl AppsDisplay {
+    pub fn unread(&self) -> bool {
+        self.members.iter().any(|app| app.badge() != Badge::None)
+    }
+
+    pub fn mentions(&self) -> u32 {
+        self.members
+            .iter()
+            .filter(|app| !app.muted)
+            .map(|app| app.mentions)
+            .sum()
+    }
+
+    pub fn names(&self) -> String {
+        let names: Vec<&str> = self
+            .members
+            .iter()
+            .take(3)
+            .map(|app| app.title.as_str())
+            .collect();
+        match self.members.len().saturating_sub(3) {
+            0 => names.join(", "),
+            more => format!("{} +{more}", names.join(", ")),
+        }
+    }
+}
+
+/// One drawn row of the Inbox list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InboxRow {
+    Conversation(Conversation),
+    Apps(AppsDisplay),
+    App(Conversation),
+    AppsMore(usize),
+}
+
+impl InboxRow {
+    pub fn conversation(&self) -> Option<&Conversation> {
+        match self {
+            InboxRow::Conversation(row) | InboxRow::App(row) => Some(row),
+            _ => None,
+        }
+    }
+}
+
+/// What the Inbox selection keeps its place by when rows change under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxAnchor {
+    Conversation(Key),
+    Apps,
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+fn same_day(now: i64, at: i64) -> bool {
+    let left = crate::time::local_day(now);
+    let right = crate::time::local_day(at);
+    left.year == right.year && left.of_year == right.of_year
+}
+
+fn days_ago(now: i64, at: i64) -> u32 {
+    (0..7)
+        .find(|days| same_day(now - i64::from(*days) * 86_400, at))
+        .unwrap_or(7)
+}
+
+fn day_order(now: i64, conversation: &Conversation, all: bool) -> u8 {
+    if all && conversation.starred {
+        0
+    } else {
+        match days_ago(now, conversation.updated) {
+            0 => 1,
+            1 => 2,
+            2..=6 => 3,
+            _ => 4,
+        }
+    }
+}
+
+fn folded_bot(conversation: &Conversation, filter: InboxFilter) -> bool {
+    conversation.bot
+        && !conversation.starred
+        && !(conversation.mentions > 0 && filter == InboxFilter::Mentions)
+}
+
+fn push_apps_rows(out: &mut Vec<InboxRow>, apps: &AppsDisplay, apps_all: bool) {
+    out.push(InboxRow::Apps(apps.clone()));
+    if apps.open {
+        let shown = if apps_all {
+            apps.members.len()
+        } else {
+            APPS_SHOWN.min(apps.members.len())
+        };
+        out.extend(
+            apps.members
+                .iter()
+                .take(shown)
+                .cloned()
+                .map(InboxRow::App),
+        );
+        if apps.members.len() > shown {
+            out.push(InboxRow::AppsMore(apps.members.len() - shown));
+        }
+    }
+}
+
+/// The Inbox as drawn: bots and apps folded into one Apps row, shown only while unread or open,
+/// placed after the people of its day group (or at the end of a Unread list).
+pub fn inbox_rows(app: &App) -> Vec<InboxRow> {
+    let now = unix_now();
+    let filter = app.inbox.filter;
+    let all = !matches!(filter, InboxFilter::Unread);
+    let mut members: Vec<Conversation> = app
+        .inbox
+        .rows
+        .iter()
+        .filter(|row| folded_bot(row, filter))
+        .cloned()
+        .collect();
+    members.sort_by_key(|app| std::cmp::Reverse(app.updated));
+    let apps = AppsDisplay {
+        members,
+        open: app.inbox.apps_open,
+    };
+    let shown_apps = !apps.members.is_empty() && (apps.open || apps.unread());
+    let apps_day = shown_apps.then(|| day_order(now, &apps.members[0], false));
+    let mut out = Vec::with_capacity(app.inbox.rows.len() + 8);
+    let mut apps_left = shown_apps.then_some(apps);
+    for row in app.inbox.rows.iter().filter(|row| !folded_bot(row, filter)) {
+        if all {
+            if let (Some(apps), Some(wanted)) = (&apps_left, apps_day) {
+                if day_order(now, row, true) > wanted {
+                    push_apps_rows(&mut out, apps, app.inbox.apps_all);
+                    apps_left = None;
+                }
+            }
+        }
+        out.push(InboxRow::Conversation(row.clone()));
+    }
+    if let Some(apps) = apps_left {
+        push_apps_rows(&mut out, &apps, app.inbox.apps_all);
+    }
+    out
+}
+
+pub fn inbox_row_count(app: &App) -> usize {
+    inbox_rows(app).len()
+}
+
+pub fn inbox_anchor_at(app: &App, index: usize) -> Option<InboxAnchor> {
+    match inbox_rows(app).get(index)? {
+        InboxRow::Conversation(row) | InboxRow::App(row) => {
+            Some(InboxAnchor::Conversation(row.key.clone()))
+        }
+        InboxRow::Apps(_) | InboxRow::AppsMore(_) => Some(InboxAnchor::Apps),
+    }
+}
+
+pub fn inbox_anchor_index(app: &App, anchor: &InboxAnchor) -> Option<usize> {
+    inbox_rows(app).iter().position(|row| match (row, anchor) {
+        (InboxRow::Conversation(known) | InboxRow::App(known), InboxAnchor::Conversation(key)) => {
+            known.key == *key
+        }
+        (InboxRow::Apps(_) | InboxRow::AppsMore(_), InboxAnchor::Apps) => true,
+        _ => false,
+    })
+}
+
 /// What a collapsed Group says about its loaded conversations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rollup {
@@ -620,9 +802,10 @@ pub fn inbox_row_at(app: &App, area: Rect, col: u16, row: u16) -> Option<usize> 
         return None;
     }
     let (_, _, offset) = point_in_inner(area, col, row)?;
-    let top = list_top(app.inbox.scroll, app.inbox.rows.len());
+    let rows = inbox_rows(app);
+    let top = list_top(app.inbox.scroll, rows.len());
     let index = top + offset;
-    (index < app.inbox.rows.len()).then_some(index)
+    (index < rows.len()).then_some(index)
 }
 
 /// The navigation row index under a point in the conversations pane, using the same top and
@@ -647,7 +830,8 @@ fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let height = usize::from(inner.height);
-    if app.inbox.rows.is_empty() {
+    let rows = inbox_rows(app);
+    if rows.is_empty() {
         let words = if app.inbox.loaded {
             "No conversations".to_owned()
         } else {
@@ -664,16 +848,16 @@ fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    let selected = app.inbox.selected.min(app.inbox.rows.len() - 1);
-    let top = list_top(app.inbox.scroll, app.inbox.rows.len());
+    let selected = app.inbox.selected.min(rows.len() - 1);
+    let top = list_top(app.inbox.scroll, rows.len());
     for row in 0..height {
         let index = top + row;
-        let Some(conversation) = app.inbox.rows.get(index) else {
+        let Some(entry) = rows.get(index) else {
             break;
         };
-        let number = app.network_number(conversation.key.network);
-        let line = inbox_line(conversation, number, usize::from(inner.width));
-        let style = row_style(app, conversation, index == selected);
+        let width = usize::from(inner.width);
+        let line = inbox_row_line(app, entry, width);
+        let style = inbox_row_style(app, entry, index == selected);
         let y = inner.y + row as u16;
         frame.render_widget(
             Paragraph::new(line).style(style),
@@ -682,29 +866,77 @@ fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn row_style(app: &App, conversation: &Conversation, selected: bool) -> Style {
-    let open = app
-        .open
-        .as_ref()
-        .is_some_and(|pane| pane.key == conversation.key);
-    if open {
-        Style::default()
-            .fg(Color::White)
-            .bg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD)
-    } else if selected && app.open.is_none() {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::White)
-            .add_modifier(Modifier::BOLD)
-    } else if conversation.muted {
-        Style::default().fg(Color::DarkGray)
-    } else if conversation.badge() != Badge::None {
-        Style::default().add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
+fn inbox_row_line(app: &App, row: &InboxRow, width: usize) -> Line<'static> {
+    match row {
+        InboxRow::Conversation(conversation) => {
+            let number = app.network_number(conversation.key.network);
+            inbox_line(conversation, number, width)
+        }
+        InboxRow::App(conversation) => {
+            let words = inbox_line(conversation, None, width.saturating_sub(2)).to_string();
+            Line::from(text::truncate(&format!("  {words}"), width))
+        }
+        InboxRow::Apps(apps) => {
+            let mark = if apps.open { "▾" } else { "▸" };
+            let mut badge = String::new();
+            if apps.mentions() > 0 {
+                badge.push_str(&format!("@{} ", apps.mentions()));
+            }
+            if apps.unread() && badge.is_empty() {
+                badge.push_str("• ");
+            }
+            let names = apps.names();
+            let names = if names.is_empty() {
+                "Apps".to_owned()
+            } else {
+                format!("Apps — {names}")
+            };
+            Line::from(text::truncate(&format!("{mark} {badge}{names}"), width))
+        }
+        InboxRow::AppsMore(more) => {
+            Line::from(text::truncate(&format!("  Show {more} more"), width))
+        }
     }
 }
+
+fn inbox_row_style(app: &App, row: &InboxRow, selected: bool) -> Style {
+    let conversation = row.conversation();
+    let open = conversation.is_some_and(|conversation| {
+        app.open
+            .as_ref()
+            .is_some_and(|pane| pane.key == conversation.key)
+    });
+    if open {
+        return Style::default()
+            .fg(Color::White)
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD);
+    }
+    if selected && app.open.is_none() {
+        return Style::default()
+            .fg(Color::Black)
+            .bg(Color::White)
+            .add_modifier(Modifier::BOLD);
+    }
+    if let Some(conversation) = conversation {
+        if conversation.muted {
+            return Style::default().fg(Color::DarkGray);
+        }
+        if conversation.badge() != Badge::None {
+            return Style::default().add_modifier(Modifier::BOLD);
+        }
+        return Style::default();
+    }
+    match row {
+        InboxRow::Apps(apps) if apps.unread() || apps.mentions() > 0 => {
+            Style::default().add_modifier(Modifier::BOLD)
+        }
+        InboxRow::AppsMore(_) => Style::default().fg(Color::DarkGray),
+        _ => Style::default(),
+    }
+}
+
+
 
 fn inbox_line(conversation: &Conversation, number: Option<usize>, width: usize) -> Line<'static> {
     let badge = match conversation.badge() {
@@ -1139,15 +1371,16 @@ fn nav_height(app: &App) -> usize {
 pub fn watched_rows(app: &App) -> Vec<Key> {
     if app.nav.is_inbox() {
         let height = nav_height(app);
-        if app.inbox.rows.is_empty() || height == 0 {
+        let rows = inbox_rows(app);
+        if rows.is_empty() || height == 0 {
             return Vec::new();
         }
-        let start = app.inbox.scroll.min(app.inbox.rows.len());
-        let end = (start + height).min(app.inbox.rows.len());
-        return app.inbox.rows[start..end]
+        let start = app.inbox.scroll.min(rows.len());
+        let end = (start + height).min(rows.len());
+        return rows[start..end]
             .iter()
+            .filter_map(|row| row.conversation().map(|row| row.key.clone()))
             .take(ROWS_WATCHED)
-            .map(|row| row.key.clone())
             .collect();
     }
     let rows = nav_rows(app);
@@ -2212,6 +2445,67 @@ mod tests {
             can: Default::default(),
             send_as: Vec::new(),
         }
+    }
+
+    #[test]
+    fn bots_fold_into_apps_row_shown_only_while_unread_or_open() {
+        let mut app = App::new(80, 24);
+        let now = unix_now();
+        let mut ines = row("ines", 0, "");
+        ines.updated = now;
+        let mut deploybot = row("deploybot", 2, "");
+        deploybot.bot = true;
+        deploybot.updated = now - 30;
+        let mut ticketly = row("ticketly", 0, "");
+        ticketly.bot = true;
+        ticketly.updated = now - 40;
+        let mut mara = row("mara", 0, "");
+        mara.updated = now - 86_400;
+        app.inbox.rows = vec![
+            ines.clone(),
+            deploybot.clone(),
+            ticketly.clone(),
+            mara.clone(),
+        ];
+        let shape = |app: &App| -> Vec<String> {
+            inbox_rows(app)
+                .into_iter()
+                .map(|row| match row {
+                    InboxRow::Conversation(row) => row.title,
+                    InboxRow::Apps(apps) => format!("Apps({})", apps.names()),
+                    InboxRow::App(row) => format!(".{}", row.title),
+                    InboxRow::AppsMore(more) => format!("+{more}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            shape(&app),
+            ["ines", "Apps(deploybot, ticketly)", "mara"]
+        );
+        // All read: no Apps row at all until the user opens it.
+        app.inbox.rows.iter_mut().for_each(|row| row.unread = 0);
+        assert_eq!(shape(&app), ["ines", "mara"]);
+        app.inbox.apps_open = true;
+        assert_eq!(
+            shape(&app),
+            ["ines", "Apps(deploybot, ticketly)", ".deploybot", ".ticketly", "mara"]
+        );
+        // Eleven apps open: eight shown, then Show 3 more; expanding shows all.
+        let mut many: Vec<Conversation> = (0..11)
+            .map(|n| {
+                let mut app = row(&format!("app{n}"), 1, "");
+                app.bot = true;
+                app.updated = now - 3 * 86_400 - n;
+                app
+            })
+            .collect();
+        let mut rows = vec![ines];
+        rows.append(&mut many);
+        app.inbox.rows = rows;
+        assert_eq!(shape(&app).len(), 1 + 1 + 8 + 1);
+        assert_eq!(shape(&app)[10], "+3");
+        app.inbox.apps_all = true;
+        assert_eq!(shape(&app).len(), 1 + 1 + 11);
     }
 
     #[test]
