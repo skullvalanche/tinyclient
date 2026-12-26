@@ -138,6 +138,7 @@ pub enum Tag {
         token: u64,
         append: bool,
     },
+    ComposerEmoji { account: AccountKey },
     Fetch { account: AccountKey, ids: Vec<String> },
     Find { seq: u64 },
     People { seq: u64 },
@@ -318,13 +319,11 @@ impl App {
     }
 
     /// Opens the emoji, sticker and GIF picker for the composer.
-    #[allow(dead_code)]
     pub fn open_composer_picker(&mut self) -> bool {
         ui::picker::open_for_composer(self)
     }
 
     /// A pick made in the composer picker: an emoji to insert, or a sticker/GIF to send.
-    #[allow(dead_code)]
     pub fn take_picker_choice(&mut self) -> Option<ui::picker::Picked> {
         self.picker.take_composer_choice()
     }
@@ -569,8 +568,8 @@ impl App {
                 dirty = true;
             }
             self.touch_input(now);
-            if self.composer.has_confirm() {
-                return self.on_confirm_key(key) || dirty;
+            if self.composer.has_confirm() && self.on_confirm_key(key) {
+                return true;
             }
         }
         if self.picker.is_open() {
@@ -581,12 +580,23 @@ impl App {
                 self.quit = true;
                 return true;
             }
+            if key.kind == KeyEventKind::Press
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('k')
+            {
+                self.picker.close();
+                search::open(self);
+                return true;
+            }
             let outcome = self.picker.on_key(key, now, self.width, self.height);
             for (tag, request) in outcome.asks {
                 self.ask(tag, request);
             }
             if let Some((message_id, picked)) = outcome.react {
                 dirty |= ui::picker::apply_reaction_choice(self, &message_id, picked);
+            }
+            if let Some(picked) = self.take_picker_choice() {
+                dirty |= self.apply_composer_pick(picked, now);
             }
             if let Some(words) = outcome.notice {
                 self.notice = Some(words);
@@ -733,6 +743,7 @@ impl App {
             KeyAction::RetryFailed => self.retry_failed_send(now) || dirty,
             KeyAction::OpenReactions => ui::picker::open_for_reactions(self) || dirty,
             KeyAction::OpenPalette => search::open(self) || dirty,
+            KeyAction::OpenComposerPicker => self.open_composer_picker() || self.notice.is_some() || dirty,
             KeyAction::None => dirty,
         }
     }
@@ -1211,6 +1222,11 @@ impl App {
         if self.focus != FocusState::Focused || self.read.in_flight.is_some() {
             return;
         }
+        // The palette and the picker cover the message pane, so what is "on screen" is not
+        // readable and must not be marked read.
+        if self.picker.is_open() || self.search.open {
+            return;
+        }
         let Some((width, height)) = self.message_dims() else {
             return;
         };
@@ -1297,6 +1313,21 @@ impl App {
         })() else {
             return;
         };
+        let mut wants = wants;
+        if self.picker.is_open() {
+            let font = self.media.font();
+            for (file, cols, rows, animated_gif) in
+                self.picker.visible_files(self.width, self.height)
+            {
+                wants.push(messages::VisibleFile {
+                    file,
+                    cols,
+                    rows,
+                    size: media::fetch_size(cols, rows, font),
+                    animated_gif,
+                });
+            }
+        }
         let live = matches!(self.connection, Connection::Live { .. });
         let mut seen = std::collections::HashSet::new();
         let mut fetch_groups: HashMap<u32, Vec<String>> = HashMap::new();
@@ -1606,6 +1637,9 @@ impl App {
                     self, key, message_id, messages, last_read, older, newer,
                 )
             }
+            (Tag::ComposerEmoji { account }, Ok(Response::Catalog { items, .. })) => {
+                self.composer_customs_loaded(&account, items)
+            }
             (tag, Ok(Response::Error { code, detail })) => {
                 let words = error_words(action_of(&tag), code, &detail);
                 if let Tag::React { conversation, .. } = &tag {
@@ -1692,6 +1726,7 @@ impl App {
             } => self.composer_edit_failed(conversation, message_id),
             Tag::Discard { .. } | Tag::Draft { .. } | Tag::Typing { .. } | Tag::Delete { .. } => {}
             Tag::React { .. } | Tag::Reactions { .. } | Tag::Catalog { .. } => {}
+            Tag::ComposerEmoji { .. } => {}
             Tag::Find { .. }
             | Tag::People { .. }
             | Tag::Search { .. }
@@ -1969,6 +2004,7 @@ fn action_of(tag: &Tag) -> &'static str {
         Tag::React { .. } => "react to that message",
         Tag::Reactions { .. } => "check what reactions this chat takes",
         Tag::Catalog { .. } => "load the picker",
+        Tag::ComposerEmoji { .. } => "load the custom emoji",
         Tag::Fetch { .. } => "load that picture",
         Tag::Find { .. } => "find conversations",
         Tag::People { .. } => "find people",
@@ -2621,4 +2657,215 @@ mod tests {
         );
         assert!(app.open.is_none());
     }
+
+    #[test]
+    fn mark_read_is_not_sent_while_palette_or_picker_covers_messages() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = FocusState::Focused;
+        app.accounts = vec![account(Network::Discord)];
+        let row = conversation("General");
+        let key = row.key.clone();
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row, now);
+        let _ = app.drain_requests();
+
+        // The palette covers the message pane: loading messages must not mark read.
+        app.update(
+            Msg::Key(key_event(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+            now,
+        );
+        assert!(app.search.open);
+        let _ = app.drain_requests();
+        app.update(
+            Msg::Answer {
+                tag: Tag::MessagesNewest { key: key.clone() },
+                result: Ok(Box::new(Response::Messages {
+                    conversation: key.clone(),
+                    messages: vec![Message::plain("m1", "Ada", "hello", 1, false)],
+                    last_read: None,
+                    older: false,
+                    newer: false,
+                })),
+            },
+            now,
+        );
+        let asks = app.drain_requests();
+        assert!(
+            asks.iter().all(|ask| !matches!(ask.tag, Tag::MarkRead { .. })),
+            "MarkRead must wait while the palette covers the message pane"
+        );
+        // Closing the palette lets the visible message be marked read.
+        app.update(
+            Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)),
+            now,
+        );
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.tag,
+            Tag::MarkRead { key: k, message_id } if *k == key && message_id == "m1"
+        )));
+        app.update(
+            Msg::Answer {
+                tag: Tag::MarkRead {
+                    key: key.clone(),
+                    message_id: "m1".into(),
+                },
+                result: Ok(Box::new(Response::Ok)),
+            },
+            now,
+        );
+        let _ = app.drain_requests();
+
+        // The picker also covers the message pane.
+        app.update(
+            Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            now,
+        );
+        assert!(app.picker.is_open());
+        let _ = app.drain_requests();
+        app.update(
+            Msg::Answer {
+                tag: Tag::MessagesNewest { key: key.clone() },
+                result: Ok(Box::new(Response::Messages {
+                    conversation: key.clone(),
+                    messages: vec![Message::plain("m2", "Ada", "newer", 2, false)],
+                    last_read: None,
+                    older: false,
+                    newer: false,
+                })),
+            },
+            now,
+        );
+        let asks = app.drain_requests();
+        assert!(
+            asks.iter().all(|ask| !matches!(ask.tag, Tag::MarkRead { .. })),
+            "MarkRead must wait while the picker covers the message pane"
+        );
+        app.update(
+            Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)),
+            now,
+        );
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.tag,
+            Tag::MarkRead { message_id, .. } if message_id == "m2"
+        )));
+    }
+
+    #[test]
+    fn half_typed_composer_text_stays_with_its_conversation_across_jumps_filters_and_navigation() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = FocusState::Focused;
+        app.accounts = vec![account(Network::Discord)];
+        let alpha = conversation("Alpha");
+        let beta = conversation("Beta");
+        let alpha_key = alpha.key.clone();
+        let beta_key = beta.key.clone();
+        app.inbox.rows = vec![alpha.clone(), beta.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(alpha.clone(), now);
+        let _ = app.drain_requests();
+
+        // Half-type a message in Alpha.
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        app.update(Msg::Paste("half typed".into()), now);
+        assert_eq!(app.composer_draft(&alpha_key).as_deref(), Some("half typed"));
+
+        // The palette opens over the composer and jumps to Beta.
+        app.update(
+            Msg::Key(key_event(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+            now,
+        );
+        assert!(app.search.open);
+        let asks = app.drain_requests();
+        let find_tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::Find { .. }))
+            .map(|ask| ask.tag.clone())
+            .expect("Find asked");
+        app.update(
+            Msg::Answer {
+                tag: find_tag,
+                result: Ok(Box::new(Response::Conversations {
+                    conversations: vec![alpha.clone(), beta.clone()],
+                    total: 2,
+                    counts: InboxCounts::default(),
+                })),
+            },
+            now,
+        );
+        let entries = app.search.entries(&app);
+        let index = entries
+            .iter()
+            .position(|entry| {
+                matches!(entry, crate::ui::search::Entry::Conversation(row) if row.key == beta_key)
+            })
+            .expect("Beta in palette");
+        app.search.selected = index;
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert_eq!(app.open.as_ref().unwrap().key, beta_key);
+        assert_eq!(app.composer_draft(&alpha_key).as_deref(), Some("half typed"));
+        assert_eq!(app.composer_draft(&beta_key).as_deref(), Some(""));
+
+        // The draft timer saves it to Alpha, never to Beta.
+        app.on_timer(now + Duration::from_secs(1));
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::SetDraft { conversation, text }
+                if *conversation == alpha_key && text == "half typed"
+        )));
+        assert!(asks.iter().all(|ask| !matches!(
+            &ask.request,
+            Request::SetDraft { conversation, .. } if *conversation == beta_key
+        )));
+
+        // A network filter while the draft is parked leaves the draft untouched.
+        app.update(
+            Msg::Key(key_event(KeyCode::Char('1'), KeyModifiers::ALT)),
+            now,
+        );
+        assert_eq!(app.inbox.network, Some(Network::Discord));
+        let _ = app.drain_requests();
+        assert_eq!(app.composer_draft(&alpha_key).as_deref(), Some("half typed"));
+
+        // Leaving the conversation and browsing the sidebar keeps it too.
+        app.update(
+            Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)),
+            now,
+        );
+        assert!(app.open.is_none());
+        let _ = app.drain_requests();
+        app.update(
+            Msg::Key(key_event(KeyCode::Char('s'), KeyModifiers::NONE)),
+            now,
+        );
+        let _ = app.drain_requests();
+        assert_eq!(app.composer_draft(&alpha_key).as_deref(), Some("half typed"));
+
+        // Back in Alpha the draft is there and sends to Alpha only.
+        app.open_key(alpha_key.clone(), now);
+        let _ = app.drain_requests();
+        assert_eq!(app.composer_draft(&alpha_key).as_deref(), Some("half typed"));
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert_eq!(app.key_context(), KeyContext::Composer);
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        let asks = app.drain_requests();
+        let sent = asks
+            .iter()
+            .find_map(|ask| match &ask.request {
+                Request::Send {
+                    conversation, text, ..
+                } => Some((conversation.clone(), text.clone())),
+                _ => None,
+            })
+            .expect("send");
+        assert_eq!(sent, (alpha_key, "half typed".to_owned()));
+    }
+
 }

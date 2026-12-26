@@ -62,7 +62,6 @@ pub enum ComposerAction {
     DeleteWordLeft,
     DeleteWordRight,
     DeleteLineStart,
-    DeleteLineEnd,
     Undo,
     Redo,
     SelectAll,
@@ -105,6 +104,7 @@ pub enum KeyAction {
     OpenReactions,
     ToggleSpoilers,
     OpenPalette,
+    OpenComposerPicker,
 }
 
 fn digit_number(digit: u8) -> KeyAction {
@@ -149,6 +149,9 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
         return KeyAction::OpenPalette;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
+        return KeyAction::OpenComposerPicker;
     }
     if context == KeyContext::Composer {
         return map_composer(key);

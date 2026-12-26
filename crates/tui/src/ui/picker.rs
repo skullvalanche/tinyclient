@@ -6,7 +6,7 @@
 //! not drawn here: the places task A plugs a picture in are marked `IMAGE HOOK`, and until then
 //! custom emoji, stickers and GIFs are shown by name.
 
-mod emoji;
+pub(crate) mod emoji;
 mod table;
 
 use crate::app::{App, Tag};
@@ -215,7 +215,7 @@ fn wanted_query(tab: Tab, raw: &str) -> String {
     }
 }
 
-fn custom_from_item(item: CatalogItem) -> emoji::Custom {
+pub(crate) fn custom_from_item(item: CatalogItem) -> emoji::Custom {
     // A Unicode favorite has no file. Wrapping it as `:glyph:` would draw a blank tile.
     let glyph = item.file.is_none() && !item.name.starts_with(':') && !item.id.starts_with("emoji:");
     emoji::Custom {
@@ -939,7 +939,7 @@ impl Picker {
                     InnerOutcome::default()
                 }
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::ALT) => {
+            KeyCode::Char(c) if !c.is_control() => {
                 self.query.push(c);
                 self.query_changed(now);
                 InnerOutcome {
@@ -1411,7 +1411,7 @@ impl Picker {
         format!("Search: {placeholder}")
     }
 
-    fn draw_emoji_grid(&self, frame: &mut Frame, area: Rect) {
+    fn draw_emoji_grid(&self, frame: &mut Frame, app: &App, area: Rect) {
         let width = usize::from(area.width);
         if self.rows.is_empty() {
             let words = if self.setup.rules.as_ref().is_some_and(|rules| rules.set == ReactionSet::Off) {
@@ -1459,13 +1459,32 @@ impl Picker {
                 emoji::Row::Cells(cells) => {
                     let row_index = start + offset;
                     let mut spans = Vec::new();
+                    let mut pictures: Vec<(Rect, &crate::media::Prepared)> = Vec::new();
                     for (col, cell) in cells.iter().enumerate() {
-                        // IMAGE HOOK: task A's media module draws a custom emoji's picture here.
-                        // `Cell::Custom(ix)` carries `file` on `self.customs[ix]`; until it is
-                        // drawn, the cell shows its `:name:`.
-                        let raw = emoji::text_of(cell, self.tone, &self.customs);
-                        let shown = text::truncate(&raw, CELL_WIDTH.saturating_sub(1));
-                        let used = text::display_width(&shown);
+                        let picture = match cell {
+                            emoji::Cell::Custom(ix) => self
+                                .customs
+                                .get(*ix as usize)
+                                .and_then(|custom| custom.file.as_ref())
+                                .and_then(|file| {
+                                    app.media.get(
+                                        &self.setup.account,
+                                        &file.id,
+                                        crate::media::EMOJI_COLS,
+                                        crate::media::EMOJI_ROWS,
+                                    )
+                                }),
+                            _ => None,
+                        };
+                        let (raw, shown, used) = if picture.is_some() {
+                            (String::new(), String::new(), 0)
+                        } else {
+                            let raw = emoji::text_of(cell, self.tone, &self.customs);
+                            let shown = text::truncate(&raw, CELL_WIDTH.saturating_sub(1));
+                            let used = text::display_width(&shown);
+                            (raw, shown, used)
+                        };
+                        let _ = raw;
                         let padded = format!(
                             "{shown}{}",
                             " ".repeat(CELL_WIDTH.saturating_sub(used))
@@ -1482,17 +1501,35 @@ impl Picker {
                             Style::default()
                         };
                         spans.push(Span::styled(padded, style));
+                        if let Some(prepared) = picture {
+                            let x = area.x + (col as u16) * CELL_WIDTH as u16;
+                            if x.saturating_add(crate::media::EMOJI_COLS) <= area.right() {
+                                pictures.push((
+                                    Rect::new(
+                                        x,
+                                        y,
+                                        crate::media::EMOJI_COLS,
+                                        crate::media::EMOJI_ROWS,
+                                    ),
+                                    prepared,
+                                ));
+                            }
+                        }
                     }
                     frame.render_widget(
                         Paragraph::new(Line::from(spans)),
                         Rect::new(area.x, y, area.width, 1),
                     );
+                    let buf = frame.buffer_mut();
+                    for (rect, prepared) in pictures {
+                        prepared.draw_full(rect, buf);
+                    }
                 }
             }
         }
     }
 
-    fn draw_catalog_list(&self, frame: &mut Frame, area: Rect) {
+    fn draw_catalog_list(&self, frame: &mut Frame, app: &App, area: Rect) {
         let width = usize::from(area.width);
         let state = self.catalog(self.tab);
         if state.items.is_empty() {
@@ -1535,8 +1572,17 @@ impl Picker {
         {
             let y = area.y + offset as u16;
             let selected = index == state.selected;
-            // IMAGE HOOK: task A's media module replaces this name line with `item.file`'s
-            // picture; `item.id` stays what Enter sends as a `Pick`.
+            let picture = item
+                .file
+                .as_ref()
+                .and_then(|file| {
+                    app.media.get(
+                        &self.setup.account,
+                        &file.id,
+                        crate::media::EMOJI_COLS,
+                        crate::media::EMOJI_ROWS,
+                    )
+                });
             let name = if item.name.is_empty() {
                 item.id.clone()
             } else {
@@ -1550,8 +1596,13 @@ impl Picker {
             if item.locked {
                 words.push_str("  [locked]");
             }
-            let shown = text::truncate(&words, width);
-            let pad = width.saturating_sub(text::display_width(&shown));
+            let (text_x, text_width) = if picture.is_some() {
+                (area.x.saturating_add(crate::media::EMOJI_COLS), width.saturating_sub(usize::from(crate::media::EMOJI_COLS)))
+            } else {
+                (area.x, width)
+            };
+            let shown = text::truncate(&words, text_width);
+            let pad = text_width.saturating_sub(text::display_width(&shown));
             let padded = format!("{shown}{}", " ".repeat(pad));
             let style = if selected {
                 Style::default()
@@ -1563,8 +1614,19 @@ impl Picker {
             };
             frame.render_widget(
                 Paragraph::new(Span::styled(padded, style)),
-                Rect::new(area.x, y, area.width, 1),
+                Rect::new(text_x, y, text_width as u16, 1),
             );
+            if let Some(prepared) = picture {
+                prepared.draw_full(
+                    Rect::new(
+                        area.x,
+                        y,
+                        crate::media::EMOJI_COLS,
+                        crate::media::EMOJI_ROWS,
+                    ),
+                    frame.buffer_mut(),
+                );
+            }
         }
     }
 }
@@ -1625,8 +1687,8 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     if grid_height > 0 {
         let grid = Rect::new(inner.x, y, inner.width, grid_height);
         match picker.tab {
-            Tab::Emoji => picker.draw_emoji_grid(frame, grid),
-            Tab::Gifs | Tab::Stickers => picker.draw_catalog_list(frame, grid),
+            Tab::Emoji => picker.draw_emoji_grid(frame, app, grid),
+            Tab::Gifs | Tab::Stickers => picker.draw_catalog_list(frame, app, grid),
         }
     }
     let footer = picker.footer_words();
@@ -1707,8 +1769,14 @@ impl PickerState {
         self.picker.is_some()
     }
 
+    /// Closes the picker without picking anything.
+    pub fn close(&mut self) {
+        self.picker = None;
+        self.composer_choice = None;
+    }
+
     pub fn hint(&self) -> &'static str {
-        "type search  arrows move  Enter pick  Tab tabs  Ctrl+T tone  Esc close"
+        "type search  arrows move  Enter pick  Tab tabs  Ctrl+T tone  Ctrl+K palette  Esc close"
     }
 
     pub fn clear_selection(&mut self) {
@@ -1808,6 +1876,53 @@ impl PickerState {
             }
         }
         Vec::new()
+    }
+
+    /// The pictures the open picker can show right now, for fetching and decoding.
+    pub fn visible_files(&self, width: u16, height: u16) -> Vec<(protocol::MediaFile, u16, u16, bool)> {
+        let Some(picker) = self.picker.as_ref() else {
+            return Vec::new();
+        };
+        let (_, visible) = layout_metrics(width, height, picker.setup.tabs.len());
+        let mut files = Vec::new();
+        match picker.tab {
+            Tab::Emoji => {
+                let start = picker.emoji_scroll.min(picker.rows.len().saturating_sub(visible));
+                for row in picker.rows.iter().skip(start).take(visible) {
+                    if let emoji::Row::Cells(cells) = row {
+                        for cell in cells {
+                            if let emoji::Cell::Custom(ix) = cell {
+                                if let Some(custom) = picker.customs.get(*ix as usize) {
+                                    if let Some(file) = &custom.file {
+                                        files.push((
+                                            file.clone(),
+                                            crate::media::EMOJI_COLS,
+                                            crate::media::EMOJI_ROWS,
+                                            custom.animated,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Tab::Gifs | Tab::Stickers => {
+                let state = picker.catalog(picker.tab);
+                let start = state.scroll.min(state.items.len().saturating_sub(visible));
+                for item in state.items.iter().skip(start).take(visible) {
+                    if let Some(file) = &item.file {
+                        files.push((
+                            file.clone(),
+                            crate::media::EMOJI_COLS,
+                            crate::media::EMOJI_ROWS,
+                            item.animated,
+                        ));
+                    }
+                }
+            }
+        }
+        files
     }
 
     pub fn forget_rules(&mut self, conversation: &Key) {
@@ -2369,10 +2484,13 @@ mod tests {
         assert!(find_emoji_position(picker, ":party_parrot:").is_some());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
         assert!(!app.picker.is_open());
-        assert!(matches!(
-            app.take_picker_choice(),
-            Some(Picked::Custom { name, id, .. }) if name == ":party_parrot:" && id == "file-1"
-        ));
+        let key = app.open.as_ref().unwrap().key.clone();
+        assert_eq!(app.composer_draft(&key).as_deref(), Some(":party_parrot:"));
+        assert!(!app.composer.has_confirm());
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Send { .. } | Request::React { .. })));
 
         // Switching to GIFs asks only then; a search waits for the timer.
         assert!(open_for_composer(&mut app));
@@ -2444,10 +2562,23 @@ mod tests {
         assert_eq!(app.picker.picker.as_ref().unwrap().gifs.items.len(), 1);
         let _ = (kind, token, append);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
-        assert!(matches!(
-            app.take_picker_choice(),
-            Some(Picked::Pick(Pick { kind: CatalogKind::Gifs, id })) if id == "gif-2"
-        ));
+        assert!(!app.picker.is_open());
+        assert!(app.composer.has_confirm(), "a GIF waits for confirmation");
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Send { .. })));
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        let sent = asks
+            .iter()
+            .find_map(|ask| match &ask.request {
+                Request::Send { text, with, .. } => Some((text.clone(), with.pick.clone())),
+                _ => None,
+            })
+            .expect("confirming sends the GIF");
+        assert_eq!(sent, (String::new(), Some(Pick { kind: CatalogKind::Gifs, id: "gif-2".into() })));
+        assert_eq!(app.composer_draft(&key).as_deref(), Some(":party_parrot:"), "typed text stays");
 
         // Stickers tab is asked on open too; the list shows the name.
         assert!(open_for_composer(&mut app));
@@ -2670,4 +2801,74 @@ mod tests {
         assert!(screen.contains("Trending"), "{screen}");
         assert!(screen.contains("Search:"), "{screen}");
     }
+
+    #[test]
+    fn picker_search_types_option_digits_composed_chars_and_command_keys_as_text() {
+        let messages = vec![Message::plain("m1", "Yusuf", "hello", 1, false)];
+        let (mut app, now) = app_with(Network::Discord, Capabilities::default(), messages);
+        let _ = app.drain_requests();
+        assert!(open_for_composer(&mut app));
+        let _ = app.drain_requests();
+        press(&mut app, KeyCode::Char('1'), KeyModifiers::ALT, now);
+        press(&mut app, KeyCode::Char('¡'), KeyModifiers::NONE, now);
+        for c in ['q', 'j', 'k', 'x', 't', 's', 'i', 'n', 'f', 'r', ' '] {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE, now);
+        }
+        assert_eq!(app.picker.picker.as_ref().unwrap().query, "1¡qjkxtsinfr ");
+        assert!(!app.quit);
+        assert_eq!(app.inbox.network, None);
+        let asks = app.drain_requests();
+        assert!(asks
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Inbox { .. } | Request::React { .. } | Request::Send { .. })));
+        assert!(app.picker.is_open());
+    }
+
+
+    #[test]
+    fn picker_asks_media_for_visible_custom_emoji_pictures() {
+        let can = Capabilities {
+            custom_emoji: EmojiScope::All,
+            ..Capabilities::default()
+        };
+        let (mut app, now) = app_with(Network::Discord, can, Vec::new());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        app.configure_media(crate::media::DEFAULT_FONT, tx);
+        let _ = app.drain_requests();
+        assert!(open_for_composer(&mut app));
+        let asks = app.drain_requests();
+        let tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::Catalog { kind: CatalogKind::Emoji, .. }))
+            .map(|ask| ask.tag.clone())
+            .expect("emoji catalog asked");
+        app.update(
+            Msg::Answer {
+                tag,
+                result: Ok(Box::new(Response::Catalog {
+                    items: vec![CatalogItem {
+                        id: "file-1".into(),
+                        name: ":party_parrot:".into(),
+                        file: Some(MediaFile::new("file-1", MediaKind::Image)),
+                        pack: String::new(),
+                        animated: false,
+                        set: String::new(),
+                        locked: false,
+                    }],
+                    cursor: None,
+                })),
+            },
+            now,
+        );
+        let asks = app.drain_requests();
+        assert!(
+            asks.iter().any(|ask| matches!(
+                &ask.request,
+                Request::Fetch { ids, .. } if ids.iter().any(|id| id == "file-1")
+            )),
+            "the visible custom emoji picture is fetched: {:?}",
+            asks.iter().map(|ask| &ask.request).collect::<Vec<_>>()
+        );
+    }
+
 }

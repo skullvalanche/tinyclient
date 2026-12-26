@@ -7,30 +7,27 @@
 #[allow(dead_code)]
 mod edit;
 #[allow(dead_code)]
-mod emoji;
-#[allow(dead_code)]
 mod format;
 #[allow(dead_code)]
 mod mention;
-#[allow(dead_code)]
-mod table;
 
 use crate::app::{App, OpenConversation, Tag};
 use crate::keys::ComposerAction;
 use crate::text;
 use crate::ui;
+use crate::ui::picker::emoji;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use edit::{Editor, Motion, Rows};
 use protocol::{
-    Compose, ConversationKind, DeleteScope, Key, Link, Message, Network, Outgoing,
-    Request, SendState,
+    AccountKey, CatalogItem, CatalogKind, Compose, ConversationKind, DeleteScope, EmojiScope, Key,
+    Link, Message, Network, Outgoing, Pick, Request, SendState,
 };
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -147,6 +144,11 @@ enum Confirm {
         client_id: String,
         label: String,
     },
+    Pick {
+        conversation: Key,
+        pick: Pick,
+        label: String,
+    },
 }
 
 #[derive(Debug)]
@@ -191,6 +193,8 @@ pub struct Composer {
     active: Option<Key>,
     pub focused: bool,
     confirm: Option<Confirm>,
+    customs: HashMap<AccountKey, Vec<emoji::Custom>>,
+    customs_asked: HashSet<AccountKey>,
 }
 
 impl Composer {
@@ -200,6 +204,8 @@ impl Composer {
             active: None,
             focused: false,
             confirm: None,
+            customs: HashMap::new(),
+            customs_asked: HashSet::new(),
         }
     }
 
@@ -546,6 +552,35 @@ impl App {
             .map_or(Link::SignedOut, |account| account.link)
     }
 
+    pub(crate) fn composer_customs_loaded(
+        &mut self,
+        account: &AccountKey,
+        items: Vec<CatalogItem>,
+    ) -> bool {
+        let customs: Vec<emoji::Custom> = items
+            .into_iter()
+            .map(crate::ui::picker::custom_from_item)
+            .collect();
+        self.composer.customs.insert(account.clone(), customs);
+        let Some(open) = &self.open else {
+            return false;
+        };
+        if open.key.account() != *account || !self.composer.is_focused_for(&open.key) {
+            return false;
+        }
+        let key = open.key.clone();
+        self.recompute_completion(&key);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn composer_draft(&self, key: &Key) -> Option<String> {
+        self.composer
+            .entries
+            .get(key)
+            .map(|entry| entry.editor.text().to_owned())
+    }
+
     pub(crate) fn selected_message(&self) -> Option<&Message> {
         let open = self.open.as_ref()?;
         if open.messages.is_empty() {
@@ -612,6 +647,109 @@ impl App {
         true
     }
 
+    /// Uses a choice made in the emoji, sticker and GIF picker: an emoji goes into the draft
+    /// without sending, and a sticker or GIF only opens a visible confirmation first.
+    pub(crate) fn apply_composer_pick(
+        &mut self,
+        picked: crate::ui::picker::Picked,
+        now: Instant,
+    ) -> bool {
+        let Some(key) = self.ensure_composer_key(now) else {
+            return false;
+        };
+        match picked {
+            crate::ui::picker::Picked::Emoji(text) => {
+                self.insert_picked_text(&key, &text, None, now)
+            }
+            crate::ui::picker::Picked::Custom {
+                name,
+                id,
+                animated,
+            } => {
+                let token_id = if id.is_empty() {
+                    String::new()
+                } else if animated {
+                    format!("a:{id}")
+                } else {
+                    id
+                };
+                let token = (!token_id.is_empty()).then(|| (name.clone(), token_id));
+                self.insert_picked_text(&key, &name, token, now)
+            }
+            crate::ui::picker::Picked::Pick(pick) => {
+                let title = self
+                    .open
+                    .as_ref()
+                    .map(|open| {
+                        if open.row.title.trim().is_empty() {
+                            "(untitled)".to_owned()
+                        } else {
+                            open.row.title.clone()
+                        }
+                    })
+                    .unwrap_or_default();
+                let kind = match pick.kind {
+                    CatalogKind::Gifs => "GIF",
+                    CatalogKind::Stickers => "sticker",
+                    CatalogKind::Emoji => "emoji",
+                };
+                self.composer.confirm = Some(Confirm::Pick {
+                    conversation: key,
+                    pick,
+                    label: format!("Send this {kind} to {title}?"),
+                });
+                self.notice = None;
+                true
+            }
+        }
+    }
+
+    fn insert_picked_text(
+        &mut self,
+        key: &Key,
+        text: &str,
+        token: Option<(String, String)>,
+        now: Instant,
+    ) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.composer.focused = true;
+        let inserted = {
+            let Some(entry) = self.composer.entries.get_mut(key) else {
+                return false;
+            };
+            let old_text = entry.editor.text().to_owned();
+            let start = entry.editor.cursor();
+            entry.editor.insert(text);
+            let new_text = entry.editor.text().to_owned();
+            if new_text == old_text {
+                return false;
+            }
+            mention::shift(&mut entry.tokens, &old_text, &new_text);
+            if let Some((label, id)) = token {
+                entry.tokens.push(mention::Token {
+                    range: start..start + text.len(),
+                    label,
+                    kind: mention::Kind::Emoji,
+                    id,
+                });
+            }
+            if entry.edit.is_none() {
+                entry.draft_due = Some(now + DRAFT_QUIET);
+            }
+            entry.completion = None;
+            entry.dismissed_emoji = None;
+            entry.dismissed_mention = None;
+            true
+        };
+        if inserted {
+            self.recompute_completion(key);
+            self.send_typing_if_due(key, now);
+        }
+        inserted
+    }
+
     pub(crate) fn on_confirm_key(&mut self, key: KeyEvent) -> bool {
         if key.kind != KeyEventKind::Press {
             return false;
@@ -663,6 +801,42 @@ impl App {
                     Request::Discard {
                         conversation,
                         client_id,
+                    },
+                );
+            }
+            Confirm::Pick {
+                conversation,
+                pick,
+                ..
+            } => {
+                if self
+                    .open
+                    .as_ref()
+                    .is_none_or(|open| open.key != conversation)
+                {
+                    return true;
+                }
+                let reply_to = self
+                    .composer
+                    .entries
+                    .get(&conversation)
+                    .and_then(|entry| entry.reply.as_ref().map(|reply| reply.id.clone()));
+                let client_id = next_client_id();
+                self.ask(
+                    Tag::Send {
+                        conversation: conversation.clone(),
+                        client_id: client_id.clone(),
+                    },
+                    Request::Send {
+                        conversation,
+                        client_id,
+                        text: String::new(),
+                        reply_to: reply_to.clone(),
+                        with: Outgoing {
+                            pick: Some(pick),
+                            ping: reply_to.is_none(),
+                            ..Outgoing::default()
+                        },
                     },
                 );
             }
@@ -916,9 +1090,6 @@ impl App {
                 }
                 ComposerAction::DeleteLineStart => {
                     dirty = entry.editor.delete(Motion::LineStart, &rows);
-                }
-                ComposerAction::DeleteLineEnd => {
-                    dirty = entry.editor.delete_to_line_end();
                 }
                 ComposerAction::Undo => {
                     dirty = entry.editor.undo();
@@ -1226,10 +1397,38 @@ impl App {
             };
         let emoji_found = emoji_trigger(&text, caret);
         let mention_found = mention::trigger(&text, caret, &tokens);
+        let account = key.account();
+        if emoji_found.is_some()
+            && !self.composer.customs.contains_key(&account)
+            && self.composer.customs_asked.insert(account.clone())
+        {
+            self.composer.customs.insert(account.clone(), Vec::new());
+            if self.capabilities_for(key).custom_emoji != EmojiScope::None {
+                self.ask(
+                    Tag::ComposerEmoji {
+                        account: account.clone(),
+                    },
+                    Request::Catalog {
+                        account: account.clone(),
+                        kind: CatalogKind::Emoji,
+                        space: None,
+                        query: String::new(),
+                        cursor: None,
+                        refresh: false,
+                    },
+                );
+            }
+        }
+        let customs = self
+            .composer
+            .customs
+            .get(&account)
+            .cloned()
+            .unwrap_or_default();
         let mut completion = None;
         if let Some(trigger) = emoji_found.clone() {
             if dismissed_emoji != Some(trigger.start) {
-                let cells = emoji::search(&trigger.query, &[], &[], COMPLETION_ROWS);
+                let cells = emoji::search(&trigger.query, &[], &customs, COMPLETION_ROWS);
                 if !cells.is_empty() {
                     completion = Some(Completion::Emoji {
                         trigger,
@@ -1273,6 +1472,12 @@ impl App {
             Some(entry) => entry.editor.cursor(),
             None => return false,
         };
+        let customs = self
+            .composer
+            .customs
+            .get(&key.account())
+            .cloned()
+            .unwrap_or_default();
         let applied = {
             let Some(entry) = self.composer.entries.get_mut(key) else {
                 return false;
@@ -1289,11 +1494,28 @@ impl App {
                     let Some(cell) = cells.get(selected) else {
                         return false;
                     };
-                    let glyph = emoji::text_of(cell, 0, &[]);
+                    let glyph = emoji::text_of(cell, 0, &customs);
                     let end = caret.min(old_text.len()).max(trigger.start);
                     entry.editor.replace(trigger.start..end, &glyph);
                     let new_text = entry.editor.text().to_owned();
                     mention::shift(&mut entry.tokens, &old_text, &new_text);
+                    if let emoji::Cell::Custom(ix) = cell {
+                        if let Some(custom) = customs.get(*ix as usize) {
+                            if !custom.id.is_empty() {
+                                let id = if custom.animated {
+                                    format!("a:{}", custom.id)
+                                } else {
+                                    custom.id.clone()
+                                };
+                                entry.tokens.push(mention::Token {
+                                    range: trigger.start..trigger.start + glyph.len(),
+                                    label: glyph.clone(),
+                                    kind: mention::Kind::Emoji,
+                                    id,
+                                });
+                            }
+                        }
+                    }
                     true
                 }
                 Completion::Mention {
@@ -1596,7 +1818,7 @@ fn restore_edit(entry: &mut Entry, now: Instant) {
 }
 
 pub fn status_hint() -> &'static str {
-    "Enter send  Shift/Option+Enter newline  Esc done  Ctrl+C quit"
+    "Enter send  Shift+Enter newline  Esc done  Ctrl+O emoji  Ctrl+K palette  Ctrl+C quit"
 }
 
 fn draw_block(app: &App, area: Rect) -> (Block<'static>, Option<Key>) {
@@ -1664,7 +1886,13 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         draw_unfocused(frame, app, open, entry, inner);
         return;
     }
-    draw_focused(frame, open, entry, key, inner, area);
+    let customs = app
+        .composer
+        .customs
+        .get(&key.account())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    draw_focused(frame, open, entry, key, customs, inner, area);
 }
 
 fn draw_confirm(frame: &mut Frame, confirm: &Confirm, inner: Rect) {
@@ -1675,6 +1903,10 @@ fn draw_confirm(frame: &mut Frame, confirm: &Confirm, inner: Rect) {
         }
         Confirm::Discard { label, .. } => (
             "Discard this unsent message?",
+            label.as_str(),
+        ),
+        Confirm::Pick { label, .. } => (
+            "Send this? It is not sent until you confirm.",
             label.as_str(),
         ),
     };
@@ -1776,7 +2008,8 @@ fn draw_focused(
     frame: &mut Frame,
     open: &OpenConversation,
     entry: &Entry,
-    key: Key,
+    _key: Key,
+    customs: &[emoji::Custom],
     inner: Rect,
     area: Rect,
 ) {
@@ -1872,11 +2105,16 @@ fn draw_focused(
         ));
     }
     if let Some(completion) = &entry.completion {
-        draw_completion(frame, completion, key, area);
+        draw_completion(frame, completion, customs, area);
     }
 }
 
-fn draw_completion(frame: &mut Frame, completion: &Completion, _key: Key, area: Rect) {
+fn draw_completion(
+    frame: &mut Frame,
+    completion: &Completion,
+    customs: &[emoji::Custom],
+    area: Rect,
+) {
     let entries: Vec<(String, bool)> = match completion {
         Completion::Emoji {
             cells, selected, ..
@@ -1887,8 +2125,8 @@ fn draw_completion(frame: &mut Frame, completion: &Completion, _key: Key, area: 
                 (
                     format!(
                         "{}  {}",
-                        emoji::text_of(cell, 0, &[]),
-                        emoji::name_of(cell, &[])
+                        emoji::text_of(cell, 0, customs),
+                        emoji::name_of(cell, customs)
                     ),
                     ix == *selected,
                 )
@@ -1949,7 +2187,9 @@ mod tests {
     use super::*;
     use crate::app::{Connection, FocusState, Msg};
     use crossterm::event::KeyModifiers;
-    use protocol::{AccountKey, AccountStatus, Conversation, ConversationKind, Message, Network};
+    use protocol::{
+        AccountKey, AccountStatus, Conversation, ConversationKind, Message, Network, Response,
+    };
     use std::time::Instant;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -2295,4 +2535,173 @@ mod tests {
         assert!(screen.contains("General"), "{screen}");
         assert!(screen.contains("Discord · Work"), "{screen}");
     }
+
+    #[test]
+    fn ctrl_o_picker_inserts_emoji_without_sending_and_confirms_gifs() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        app.accounts[0].can.gifs = true;
+        app.accounts[0].can.stickers = true;
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, now);
+        assert!(app.picker.is_open());
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Send { .. } | Request::React { .. })));
+        for c in "thumbsup".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE, now);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        assert!(!app.picker.is_open());
+        assert_eq!(app.composer_draft(&key).as_deref(), Some("👍"));
+        assert!(app.composer.focused);
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Send { .. } | Request::React { .. })));
+
+        // A GIF pick opens a visible confirmation and nothing is sent until y or Enter.
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, now);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        let ask = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Catalog { kind: CatalogKind::Gifs, .. }))
+            .expect("GIF catalog asked");
+        app.update(
+            Msg::Answer {
+                tag: ask.tag.clone(),
+                result: Ok(Box::new(Response::Catalog {
+                    items: vec![CatalogItem {
+                        id: "gif-9".into(),
+                        name: "Dancing Cat".into(),
+                        file: None,
+                        pack: String::new(),
+                        animated: true,
+                        set: String::new(),
+                        locked: false,
+                    }],
+                    cursor: None,
+                })),
+            },
+            now,
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        assert!(!app.picker.is_open());
+        assert!(app.composer.has_confirm(), "picking a GIF shows a confirmation");
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Send { .. })));
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE, now);
+        assert!(!app.composer.has_confirm());
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Send { .. })));
+
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, now);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        let ask = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Catalog { kind: CatalogKind::Gifs, .. }))
+            .expect("GIF catalog asked again");
+        app.update(
+            Msg::Answer {
+                tag: ask.tag.clone(),
+                result: Ok(Box::new(Response::Catalog {
+                    items: vec![CatalogItem {
+                        id: "gif-9".into(),
+                        name: "Dancing Cat".into(),
+                        file: None,
+                        pack: String::new(),
+                        animated: true,
+                        set: String::new(),
+                        locked: false,
+                    }],
+                    cursor: None,
+                })),
+            },
+            now,
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        let sent = asks
+            .iter()
+            .find_map(|ask| match &ask.request {
+                Request::Send {
+                    text,
+                    with,
+                    conversation,
+                    ..
+                } => Some((conversation.clone(), text.clone(), with.pick.clone())),
+                _ => None,
+            })
+            .expect("confirming sends the GIF");
+        let pick = protocol::Pick {
+            kind: CatalogKind::Gifs,
+            id: "gif-9".into(),
+        };
+        assert_eq!(sent, (key.clone(), String::new(), Some(pick)));
+        assert_eq!(app.composer_draft(&key).as_deref(), Some("👍"), "typed text stays");
+    }
+
+    #[test]
+    fn composer_custom_emoji_completion_comes_from_catalog() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        app.accounts[0].can.custom_emoji = protocol::EmojiScope::All;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        app.update(Msg::Paste(":party".into()), now);
+        let asks = app.drain_requests();
+        let ask = asks
+            .iter()
+            .find(|ask| matches!(
+                (&ask.tag, &ask.request),
+                (Tag::ComposerEmoji { .. }, Request::Catalog { kind: CatalogKind::Emoji, .. })
+            ))
+            .expect("custom emoji catalog asked for :name: completion");
+        app.update(
+            Msg::Answer {
+                tag: ask.tag.clone(),
+                result: Ok(Box::new(Response::Catalog {
+                    items: vec![CatalogItem {
+                        id: "file-1".into(),
+                        name: ":party_parrot:".into(),
+                        file: None,
+                        pack: "Moss & Lichen".into(),
+                        animated: false,
+                        set: String::new(),
+                        locked: false,
+                    }],
+                    cursor: None,
+                })),
+            },
+            now,
+        );
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert!(matches!(entry.completion, Some(Completion::Emoji { .. })));
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE, now);
+        assert_eq!(
+            app.composer.entries.get(&key).unwrap().editor.text(),
+            ":party_parrot:"
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        let sent = asks
+            .iter()
+            .find_map(|ask| match &ask.request {
+                Request::Send { text, with, .. } => Some((text.clone(), with.spans.clone())),
+                _ => None,
+            })
+            .expect("send");
+        assert_eq!(sent.0, ":party_parrot:");
+        assert!(sent.1.iter().any(|span| matches!(
+            &span.style,
+            protocol::Style::Emoji { file } if file.id == "file-1"
+        )), "the custom emoji goes out as an emoji span: {:?}", sent.1);
+    }
+
 }

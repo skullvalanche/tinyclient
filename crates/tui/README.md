@@ -1,82 +1,221 @@
 # tinyclient-tui
 
-The terminal client (`tinyclient-tui`) talks to `chatd` through `crates/protocol` only. Phase 1
-is the skeleton and read-only view: the Inbox, one conversation, scrolling and paging back,
-live updates, typing expiry and reconnect. It sends no message, reaction, edit or other action,
-and sends `MarkRead` only when the terminal has said it is focused, a conversation is open and a
-sent message is on screen; when focus is unknown it sends none.
+The terminal client (`tinyclient-tui`) talks to `chatd` through `crates/protocol` only. It is
+now Phase 2: every network's structure is browsable (Home, Folders, Spaces, Tree, Threads,
+Topics), a conversation can be read with rich text, custom emoji and images, messages can be
+sent, replied to, edited, deleted and retried, reactions can be added and removed, an
+emoji/sticker/GIF picker inserts emoji into the draft or sends a sticker/GIF after a visible
+confirmation, and a command palette (`Ctrl+K`) searches conversations, people, commands and
+messages.
+
+## Safety rules
+
+- `MarkRead` is sent only when the terminal has said it is focused, a conversation is open,
+  a sent message is on screen, and the message pane is actually visible: never while the
+  palette or the picker covers it. When focus is unknown no `MarkRead` is sent. `Watching`
+  carries the same focus truth and only the visible rows and conversation.
+- Nothing is sent, reacted to, edited or deleted without an explicit key press. Picking an
+  emoji in the picker inserts it into the composer draft; picking a sticker or GIF closes the
+  picker and opens a visible confirmation in the composer (`Send this? It is not sent until
+  you confirm.`) and only `y`, `Y` or `Enter` sends it. Any other key cancels the confirmation
+  without sending. `Delete` and `Discard` use a confirmation prompt too.
+- The palette's `StartDirect` is a separate, visible confirmation: the first `Enter` on a new
+  person asks, a second `Enter` starts the conversation, and `Esc` cancels.
+- Composer drafts are kept per conversation key. Opening another conversation (palette jump,
+  network filter, sidebar navigation) parks the half-typed message with its original
+  conversation; it is never sent to or shown as the draft of the new conversation. Stored
+  drafts and the draft timer only touch their key's entry.
+- Typing in the composer, the picker or the palette is text: printable characters, digits,
+  the characters iTerm2 composes with Option on a US layout (`¡ ™ £ ¢ ∞ § ¶ • ª º`) and
+  Option+digits are inserted into the text/query and never trigger a command or a network
+  filter. Buttons are keys with Ctrl/Enter/Esc only as listed below. `Ctrl+C` quits everywhere,
+  `Ctrl+K` opens the palette from anywhere (while the palette is open it closes it), and
+  `Ctrl+O` opens the emoji/sticker/GIF picker.
 
 ## Files and boundaries
 
 | File | Owns |
 |---|---|
-| `src/main.rs` | Terminal setup and restore (also on panic), panicked/driven test hook, input and client threads, the channel loop, synchronized output (mode 2026) around every draw. |
+| `src/main.rs` | Terminal setup and restore (also on panic), panicked/driven test hook, input and client threads, the channel loop, synchronized output (mode 2026) around every draw, media worker. |
 | `src/client.rs` | Socket calls, chatd launch and restart budget, the `Status` / `Wait` thread, one thread per request, error classes. Nothing here draws. |
-| `src/app.rs` | `App` state, `Msg`, `Tag` (what an answer belongs to), `update`, timers, watching, `MarkRead` gate, request outbox. |
-| `src/keys.rs` | `KeyContext`, `KeyAction`, `map`. |
-| `src/text.rs` | `wrap`, `display_width`, `truncate`, `message_lines` (Phase 1 plain text; `:name:` custom emoji fallback). |
+| `src/app.rs` | `App` state, `Msg`, `Tag` (what an answer belongs to), `update`, timers, watching, `MarkRead` gate, request outbox, palette/picker/composer/nav wiring. |
+| `src/keys.rs` | `KeyContext`, `KeyAction`, `ComposerAction`, `map`. |
+| `src/text.rs` | Wrapping, widths, `message_lines`/`rich_lines` for `Message.spans`, spoilers, custom emoji slots and file rows. |
+| `src/media.rs` | `Fetch`, decode worker, ratatui-image protocol, bounded cache, attachment rows, custom emoji image constants. |
 | `src/time.rs` | Local clock and day labels copied from `gui/time.rs` and `conversation/when.rs`. |
-| `src/ui/mod.rs` | `panes(width, height)`, `draw`, status line, shared layout helpers. |
-| `src/ui/sidebar.rs` | Networks rail and Inbox list. |
-| `src/ui/messages.rs` | Conversation header/list, message layout, `visible_newest`, paging display. |
-| `src/ui/composer.rs` | Composer placeholder (read-only). |
-| `src/ui/{picker,search,signin,settings}.rs` | Reserved overlays/panes for later phases. |
-| `src/media.rs` | Reserved for Phase 2 media. |
+| `src/ui/mod.rs` | `panes(width, height)`, `draw`, status line and hints, shared layout helpers. |
+| `src/ui/sidebar.rs` | Networks rail, Inbox list, Home, Folders, Spaces, Tree, Threads and Topics views, unread badges, watching rows. |
+| `src/ui/messages.rs` | Conversation header/list, rich message layout, reactions, media boxes, selection highlight, `visible_newest`, paging display. |
+| `src/ui/composer.rs` + `composer/{edit,format,mention}.rs` | Multiline composer, sending, reply, edit, delete/discard confirmations, mention and `:name:` completion, drafts, typing notices, failed send retry, picker choices. The emoji table is shared from `ui/picker/emoji.rs` (one copy). |
+| `src/ui/picker.rs` + `picker/{emoji,table}.rs` | Emoji, sticker and GIF picker; message selection; reactions; custom emoji drawing from media; the single emoji table and search. |
+| `src/ui/search.rs` | Command palette and message search (`Ctrl+K`), `Find`, `People`, `SearchMessages`, `SearchNetwork`, `StartDirect` confirmation. |
+| `src/ui/{signin,settings}.rs` | Reserved for Phase 3. |
 
-All input (keys, focus, resize, chatd answers) arrives as `Msg` on one `mpsc` channel and goes
-through `App::update`. `update` and `on_timer` never touch a socket: they push `Ask { tag,
-request }` into an outbox; `main.rs` drains it into `client::request`, which runs the blocking
-call on its own thread and returns `Msg::Answer { tag, result }`. Panes read `App` and draw.
+All input (keys, focus, resize, pasted text, chatd answers, media events) arrives as `Msg` on
+one `mpsc` channel and goes through `App::update`. `update` and `on_timer` never touch a
+socket: they push `Ask { tag, request }` into an outbox; `main.rs` drains it into
+`client::request`, which runs the blocking call on its own thread and returns
+`Msg::Answer { tag, result }`. Panes read `App` and draw. No socket call, file read or image
+decode happens on the drawing thread.
 
 Watch requests are debounced in `App` (`WATCH_QUIET` 200 ms, at most `WATCH_LATEST` 1 s) so the
 event loop has no polling timer. `App::next_deadline` only reports deadlines that are genuinely
-pending: typing expiry, the 5-minute `active` idle drop, and the pending watch send.
+pending: typing expiry, the 5-minute `active` idle drop, the pending watch send, composer
+drafts/typing and the picker/palette search debounce.
+
+## Complete key table
+
+A key is listed under the pane that has focus. The same letter can mean different things in
+different panes (for example `t` is Threads in the Inbox/navigation list and Retry failed in
+a conversation); within one pane every key has one meaning.
+
+### Global (any pane or overlay)
+
+| Key | Action |
+|---|---|
+| `Ctrl+C` | Quit (while a confirmation prompt is showing, it still quits). |
+| `Ctrl+K` | Open the command palette; while the palette is open, close it. While the picker is open, close the picker and open the palette. |
+| `Ctrl+O` | Open the emoji/sticker/GIF picker for the open conversation (not in the palette). |
+
+### Inbox and navigation list (Networks pane focus is the left rail; the list has focus)
+
+| Key | Action |
+|---|---|
+| `j` / `Down`, `k` / `Up` | Move selection down / up. |
+| `PgDn`, `PgUp` | Move selection one page down / up. |
+| `g` / `Home`, `G` / `End` | First / last selectable row. |
+| `Enter`, `l`, `Right` | Open the selected conversation, folder, Space, group, Threads or Topics view. |
+| `Space` | Collapse/expand the selected group. |
+| `n` | Browse the network Home. |
+| `f` | Browse Folders. |
+| `s` | Browse Spaces. |
+| `t` | Browse Threads. |
+| `i` | Back to Inbox view. |
+| `Esc`, `h`, `Left`, `Backspace` | Back one navigation view, or close the open conversation when in the Inbox. |
+| `1`–`9`, `Option+1`–`Option+9` | Filter the Inbox to that numbered network (`Option` is optional; the iTerm2-composed `¡ ™ £ ¢ ∞ § ¶ • ª` count as the same digits). |
+| `0`, `Option+0`, `º` | Clear the network filter and show all networks. |
+| `r` | Retry the connection when chatd is down. |
+| `q` | Quit. |
+
+### Conversation (message pane, composer not focused)
+
+| Key | Action |
+|---|---|
+| `j` / `Down`, `k` / `Up` | Scroll messages down / up one line. |
+| `d`, `u` | Scroll half a page down / up. |
+| `PgDn`, `f`, `Space` | Scroll one page down. |
+| `PgUp`, `b` | Scroll one page up. |
+| `g` / `Home`, `G` / `End` | Scroll to the top / bottom. |
+| `[`, `]` | Select the previous / next message (the first `[` or `]` selects the newest). |
+| `R` | Reply to the selected message (the newest when none is selected) and focus the composer. |
+| `e` | Edit the selected own sent message and focus the composer. |
+| `x` | Delete the selected own message (or discard a failed own send) after a confirmation. |
+| `t` | Retry the selected failed send (or the newest failed send). |
+| `+` or `=` | Open the reaction picker for the selected message (the newest when none is selected). |
+| `s` | Toggle showing spoilers. |
+| `Enter`, `i` | Focus the composer. |
+| `Esc`, `h`, `Left`, `Backspace` | Leave the conversation back to the list. |
+| `1`–`9`, `Option+1`–`Option+9`, `0`, `Option+0` | Network filter, as in the Inbox. |
+| `r` | Retry the connection when chatd is down. |
+| `q` | Quit. |
+
+### Composer (focused, typing a message)
+
+| Key | Action |
+|---|---|
+| Printable characters, digits, `¡ ™ £ ¢ ∞ § ¶ • ª º`, `Option+<char>` / `Option+<digit>` | Insert as text; never a command or a network filter. |
+| `Enter` | Send (or accept the open completion, or save the edit when editing). |
+| `Shift+Enter`, `Option+Enter`, `Ctrl+Enter` | New line. |
+| `Esc` | Dismiss a completion, cancel an edit, or leave the composer back to the conversation. |
+| `Tab` / `Shift+Tab` (`BackTab`) | Accept the selected completion / step to the previous completion. |
+| `Up`, `Down` (and `Shift+Up/Down`) | Move through the completion list when it is open; otherwise move the cursor / select lines. |
+| `Left`, `Right` (and `Shift+Left/Right`) | Move / select by character. |
+| `Option+Left`, `Option+Right` (and `Shift` variants) | Move / select by word. |
+| `Home`, `End` (and `Shift` variants) | Start / end of line (select with Shift). |
+| `Ctrl+Home`, `Ctrl+End` (and `Ctrl+Shift` variants) | Start / end of the message (select with Shift). |
+| `Backspace`, `Delete` | Delete left / right. |
+| `Ctrl+W`, `Option+Backspace`, `Ctrl+Backspace` | Delete the word to the left. |
+| `Option+Delete` | Delete the word to the right. |
+| `Ctrl+U` | Delete to the start of the line. |
+| `Ctrl+A`, `Ctrl+E` | Start / end of line. |
+| `Ctrl+Shift+A` | Select all. |
+| `Ctrl+B`, `Ctrl+F` | Move left / right. |
+| `Ctrl+H` | Backspace. |
+| `Ctrl+D`, `Ctrl+Delete` | Delete right. |
+| `Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Y` | Undo / redo / redo. |
+| `Ctrl+O` | Open the emoji/sticker/GIF picker (choice is inserted, or asks to confirm a sticker/GIF). |
+| `Ctrl+K` | Open the command palette (the draft is parked with this conversation). |
+| `Ctrl+C` | Quit. |
+
+`:name:` completion offers the shared emoji table plus custom emoji from the account's
+Catalog (asked lazily when a `:name:` trigger appears); `@name` completion offers people and
+channels in the conversation.
+
+### Confirmation prompt (delete, discard, sticker/GIF send)
+
+| Key | Action |
+|---|---|
+| `y`, `Y`, `Enter` | Confirm (sends the `Delete`, `Discard` or `Send` with the chosen sticker/GIF). |
+| Any other key (`n`, `Esc`, ...) | Cancel; nothing is sent. |
+
+### Picker (emoji, sticker and GIF picker — reaction or composer)
+
+| Key | Action |
+|---|---|
+| Printable characters, digits, composed `¡ ™ £ ¢ ∞ § ¶ • ª º`, `Option+<digit>`/`Option+<char>` | Type into the picker search; never a command or network filter. |
+| `Backspace` | Delete the last search character. |
+| `Left`, `Right` | Move across the Emoji grid. |
+| `Up`, `Down` | Move through the grid/list. |
+| `PgUp`, `PgDn` | Previous/next emoji section or a page of the list. |
+| `Home`, `End` | First / last entry. |
+| `Tab`, `Shift+Tab` (`BackTab`) | Next / previous tab (Emoji, GIFs, Stickers where the account supports them). |
+| `Ctrl+T` | Cycle skin tone on the Emoji tab. |
+| `Enter` | Pick: in the reaction picker it sends `React` for the message; in the composer picker a Unicode/custom emoji is inserted into the draft (nothing sends), and a sticker or GIF opens the visible send confirmation. |
+| `Esc` | Close without picking anything. |
+| `Ctrl+K` | Close the picker and open the command palette. |
+| `Ctrl+C` | Quit. |
+
+### Command palette (`Ctrl+K`)
+
+| Key | Action |
+|---|---|
+| Printable characters, digits, composed characters, `Option+<char>`/`Option+<digit>` | Type the filter/search query as text; never runs a command. |
+| `Backspace` | Delete the last query character. |
+| `Ctrl+U` | Clear the query. |
+| `Up` / `Ctrl+P`, `Down` / `Ctrl+N` | Move selection up / down. |
+| `PgUp`, `PgDn` | Move selection up / down by 8. |
+| `Enter` | Run the selected command, open the selected conversation/person, or confirm a new direct chat; in Messages mode with no selection, search networks. |
+| `Esc` | Cancel a confirmation if one is showing, otherwise close the palette. |
+| `Ctrl+K` | Close the palette. |
+| `Ctrl+C` | Quit. |
+
+Commands include `Show all networks`, one `Show <network>` per signed-in network (same
+`App::set_inbox_filter` as `Option`+number), `Jump to next unread`, `Search messages` and
+`Quit`. Conversations and channels from `Find` open through `App::open_key`, the same path
+navigation uses, so Space conversations and threads behave the same from both.
 
 ## Networks and inbox filtering
 
 Each signed-in network gets a number in the Networks pane, in pane order from 1, and each Inbox
 row carries the matching number in front. Option+1 through Option+9 filter the Inbox to that
-network; Option+0 clears the filter and shows all networks. Filtering sends `Request::Inbox` with
-its `network` field rather than hiding rows locally, clears the cursor and scroll, reloads the
-first page, refreshes `Watching.rows`, and leaves an open conversation open. The Networks pane
-title and the Inbox title show the active filter, and the filtered network is marked in the
-Networks pane.
+network; Option+0 clears the filter and shows all networks. Filtering sends `Request::Inbox`
+with its `network` field rather than hiding rows locally, clears the cursor and scroll, reloads
+the first page, refreshes `Watching.rows`, and leaves an open conversation open. The Networks
+pane title and the Inbox title show the active filter, and the filtered network is marked in
+the Networks pane.
 
 Real Alt+digit events work in both panes. iTerm2's default Option setting composes characters
 instead of sending Alt: on a US layout Option+1..9 and Option+0 produce `¡ ™ £ ¢ ∞ § ¶ • ª º`,
 which are accepted as the filter keys only while no text input has focus. Plain digits 0-9 are
-also accepted for the same filter while no text input has focus.
-
-## Where Phase 2 plugs in
-
-- **A. Rich text and media:** replace the plain body of `text::message_lines` with styled runs
-  for `Message.spans` and the block rules from `tinyclient/src/gui/conversation/rich.rs`; extend
-  `ui/messages.rs` for attachments/file rows; implement `media.rs` (`Fetch`, decode,
-  ratatui-image, cache), adding `ratatui-image` to `Cargo.toml`, a `Tag::Fetch`/`Tag::Media`
-  pair and handling `Change::Media` in `App::apply_change`. Custom emoji images replace the
-  `:name:` fallback only after the image is ready.
-- **B. Composer:** replace `ui/composer.rs`'s placeholder with the editor copied from
-  `gui/composer/{edit,format}.rs`; add draft/edit state to `App`, new `KeyAction` variants in
-  `keys.rs`, and `Tag`/request handling for `Send`, `Retry`, `Discard`, `Typing`, `SetDraft`,
-  `Edit`, `Delete`. Generate `client_id` as unique digits, at most 25.
-- **C. Reactions and pickers:** add overlay state to `App`, draw in `ui/picker.rs`, add
-  `Tag`/handling for `React`, `Reactions`, `Catalog`; copy `gui/picker/{emoji,table}.rs`.
-- **D. Navigation:** grow `ui/sidebar.rs` (Home, Folders, Spaces, `Tree`, Threads, Topics) and
-  the matching state/`Change` arms in `app.rs`. `wanted_watching` is where `Watching.space`,
-  `members`, `people` and more `rows` sources are gathered; keep the MarkRead rule in
-  `maybe_mark_read` as the single gate (active/focused terminal, open conversation, message
-  actually on screen).
-- **E. Search and switcher:** add overlay in `ui/search.rs`, `Tag`/handling for `Find`,
-  `SearchMessages`, `SearchNetwork`, `People`, `StartDirect`.
-
-Phase 3 adds sign-in (`ui/signin.rs`) and settings/presence (`ui/settings.rs`). `client.rs`
-needs no change for any of these: every request already goes through `Tag` and
-`App::on_answer`.
+also accepted for the same filter while no text input has focus. Inside the composer, the
+picker and the palette those keys are text (see the key table).
 
 ## Test hooks
 
 - `TINYCLIENT_TUI_PANIC=1` panics after the first frame, to check that the terminal is restored.
-- `cargo test -p tinyclient-tui` covers wrapping, key decoding and release/repeat handling,
-  inbox filtering and watching, app update/MarkRead/paging and layout with ratatui's
+- `cargo test -p tinyclient-tui` covers wrapping, rich text and media layout, key decoding and
+  text-input typing, inbox filtering and watching, navigation, composer send/reply/edit/delete/
+  draft/retry, picker/reactions, palette routing and search, `MarkRead` gating under overlays,
+  composer draft isolation across jumps/filters/navigation, and layout with ratatui's
   `TestBackend`. The demo chatd test in `client.rs` runs when `chatd` has been built beside the
   test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.

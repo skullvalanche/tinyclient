@@ -192,7 +192,7 @@ fn right_words(app: &App) -> (String, Style) {
             "j/k move  Enter open  Ctrl+K  n home  f folders  s spaces  Option+1-9 filter  Option+0 all  r retry  q quit"
         }
         KeyContext::Conversation => {
-            "j/k scroll  [ ] select  Ctrl+K  Option+1-9 filter  Option+0 all  i write  Esc back  q quit"
+            "j/k scroll  Ctrl+K  Ctrl+O emoji  Option+1-9 filter  Option+0 all  i write  Esc back  q quit"
         }
         KeyContext::Composer => composer::status_hint(),
         KeyContext::Picker => app.picker.hint(),

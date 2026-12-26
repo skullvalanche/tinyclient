@@ -520,11 +520,11 @@ pub fn handle_key(app: &mut App, key: KeyEvent, now: Instant) -> bool {
             _ => return false,
         }
     }
-    if key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
         return false;
     }
     match key.code {
-        KeyCode::Char(c) => {
+        KeyCode::Char(c) if !c.is_control() => {
             app.search.query.push(c);
             edit_query(app, now)
         }
@@ -634,13 +634,13 @@ fn pick(app: &mut App, now: Instant) -> bool {
         },
         Entry::Conversation(row) => {
             close(app);
-            app.open_conversation(row, now);
+            app.open_key(row.key.clone(), now);
             true
         }
         Entry::Person { person, existing } => {
             if let Some(row) = existing {
                 close(app);
-                app.open_conversation(row, now);
+                app.open_key(row.key.clone(), now);
                 true
             } else {
                 app.search.confirm = Some(person);
@@ -680,7 +680,7 @@ fn next_unread(app: &mut App, now: Instant) -> bool {
         if app.inbox.rows[index].badge() != Badge::None {
             let row = app.inbox.rows[index].clone();
             app.select_inbox_to(index, now);
-            app.open_conversation(row, now);
+            app.open_key(row.key, now);
             return true;
         }
     }
@@ -702,39 +702,8 @@ fn open_hit(app: &mut App, hit: MessageHit, now: Instant) -> bool {
             }
         }
     }
-    let mut row = Conversation::new(
-        key.clone(),
-        ConversationKind::Direct,
-        if hit.title.is_empty() {
-            key.id.clone()
-        } else {
-            hit.title.clone()
-        },
-    );
-    row.space_title = hit.space_title.clone();
     if !same_open {
-        app.open = Some(OpenConversation {
-            key: key.clone(),
-            row,
-            messages: Vec::new(),
-            last_read: None,
-            older: false,
-            newer: false,
-            loaded: false,
-            loading_newest: true,
-            refresh_newest: false,
-            loading_older: false,
-            offset_from_bottom: 0,
-            typists: Vec::new(),
-        });
-        app.notice = None;
-        app.mark_watch_dirty(now);
-        app.ask(
-            Tag::Row { key: key.clone() },
-            Request::Conversation {
-                conversation: key.clone(),
-            },
-        );
+        app.open_key(key.clone(), now);
     } else if let Some(open) = &mut app.open {
         open.loading_newest = true;
         open.refresh_newest = false;
@@ -854,7 +823,7 @@ pub fn on_search(
 
 pub fn on_started(app: &mut App, conversation: Conversation, now: Instant) -> bool {
     close(app);
-    app.open_conversation(conversation, now);
+    app.open_key(conversation.key.clone(), now);
     true
 }
 
@@ -1223,8 +1192,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
         "Enter confirm  Esc cancel".to_owned()
     } else {
         match app.search.mode {
-            Mode::All => "↑↓ move  Enter run  Esc close".to_owned(),
-            Mode::Messages => "↑↓ move  Enter search networks  Esc close".to_owned(),
+            Mode::All => "↑↓ move  Enter run  Ctrl+K/Esc close".to_owned(),
+            Mode::Messages => {
+                "↑↓ move  Enter search networks  Ctrl+K/Esc close".to_owned()
+            }
         }
     };
     frame.render_widget(
@@ -2208,4 +2179,73 @@ mod tests {
         );
         assert!(app.search.confirm.is_none());
     }
+
+    #[test]
+    fn palette_typing_types_option_digits_composed_chars_and_command_keys_as_text() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.accounts = vec![account(Network::Discord)];
+        app.inbox.rows = vec![conversation_on(Network::Discord, "c1", "Ada")];
+        app.inbox.loaded = true;
+        let _ = app.drain_requests();
+        open_palette(&mut app, now);
+        let _ = app.drain_requests();
+        app.update(
+            Msg::Key(key(KeyCode::Char('1'), KeyModifiers::ALT)),
+            now,
+        );
+        type_text(&mut app, "¡qjkxtsinfr ", now);
+        assert_eq!(app.search.query, "1¡qjkxtsinfr ");
+        assert!(!app.quit);
+        assert_eq!(app.inbox.network, None);
+        assert!(app.search.open);
+        let asks = app.drain_requests();
+        assert!(asks.iter().all(|ask| !matches!(
+            ask.request,
+            Request::Inbox { .. } | Request::MarkRead { .. } | Request::Send { .. }
+        )));
+    }
+
+    #[test]
+    fn palette_opens_a_space_or_thread_conversation_through_open_key() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.accounts = vec![account(Network::Discord)];
+        let space = conversation_on(Network::Discord, "t99", "Thread in Driftwood");
+        assert!(space.key.id == "t99");
+        let _ = app.drain_requests();
+        open_palette(&mut app, now);
+        let asks = app.drain_requests();
+        let find_tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::Find { .. }))
+            .map(|ask| ask.tag.clone())
+            .unwrap();
+        answer(
+            &mut app,
+            find_tag,
+            Response::Conversations {
+                conversations: vec![space.clone()],
+                total: 1,
+                counts: InboxCounts::default(),
+            },
+            now,
+        );
+        select_label(&mut app, "Thread in Driftwood");
+        app.update(Msg::Key(key(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert_eq!(app.open.as_ref().map(|open| open.key.clone()), Some(space.key.clone()));
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Messages { conversation, page: Page::Newest, .. } if *conversation == space.key
+        )));
+        assert!(
+            asks.iter().any(|ask| matches!(
+                &ask.request,
+                Request::Conversation { conversation } if *conversation == space.key
+            )),
+            "an unknown space or thread row is refreshed through the open_key path"
+        );
+    }
+
 }
