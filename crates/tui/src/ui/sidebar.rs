@@ -38,23 +38,43 @@ fn network_style(app: &App, network: Network, color: Color) -> Style {
     style
 }
 
+pub fn networks_title(app: &App) -> String {
+    match app.inbox.network {
+        Some(network) => {
+            let number = app
+                .network_number(network)
+                .map(|number| number.to_string())
+                .unwrap_or_else(|| "?".to_owned());
+            format!(" Networks [{number}] ")
+        }
+        None => " Networks ".to_owned(),
+    }
+}
+
+pub fn inbox_title(app: &App) -> String {
+    match app.inbox.network {
+        Some(network) => match app.network_number(network) {
+            Some(number) => format!(" Inbox · {number} {} ", network.label()),
+            None => format!(" Inbox · {} ", network.label()),
+        },
+        None => " Inbox ".to_owned(),
+    }
+}
+
 pub fn draw_networks(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(" Networks ");
+    let block = Block::bordered().title(networks_title(app));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for network in Network::ALL {
+    for (network, number) in app.numbered_networks() {
         let accounts: Vec<&AccountStatus> = app
             .accounts
             .iter()
             .filter(|account| account.key.network == network)
             .collect();
-        if accounts.is_empty() {
-            continue;
-        }
         let link = app
             .networks
             .iter()
@@ -67,7 +87,12 @@ pub fn draw_networks(frame: &mut Frame, app: &App, area: Rect) {
             Link::SignedOut => ("·", Color::DarkGray),
         };
         let attention: u32 = accounts.iter().map(|account| account.attention).sum();
-        let mut words = format!("{symbol} {}", network.label());
+        let mark = if app.inbox.network == Some(network) {
+            "*"
+        } else {
+            " "
+        };
+        let mut words = format!("{number}{mark} {symbol} {}", network.label());
         if attention > 0 {
             words.push_str(&format!(" {attention}"));
         }
@@ -92,7 +117,7 @@ pub fn draw_networks(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 pub fn draw_inbox(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(" Inbox ");
+    let block = Block::bordered().title(inbox_title(app));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -123,7 +148,8 @@ pub fn draw_inbox(frame: &mut Frame, app: &App, area: Rect) {
         let Some(conversation) = app.inbox.rows.get(index) else {
             break;
         };
-        let line = inbox_line(conversation, usize::from(inner.width));
+        let number = app.network_number(conversation.key.network);
+        let line = inbox_line(conversation, number, usize::from(inner.width));
         let style = row_style(app, conversation, index == selected);
         let y = inner.y + row as u16;
         frame.render_widget(
@@ -154,7 +180,7 @@ fn row_style(app: &App, conversation: &Conversation, selected: bool) -> Style {
     }
 }
 
-fn inbox_line(conversation: &Conversation, width: usize) -> Line<'static> {
+fn inbox_line(conversation: &Conversation, number: Option<usize>, width: usize) -> Line<'static> {
     let badge = match conversation.badge() {
         Badge::None => String::new(),
         Badge::Dot => "• ".to_owned(),
@@ -165,7 +191,8 @@ fn inbox_line(conversation: &Conversation, width: usize) -> Line<'static> {
     } else {
         conversation.title.as_str()
     };
-    let mut words = format!("{badge}{title}");
+    let number = number.map_or_else(String::new, |number| format!("{number} "));
+    let mut words = format!("{number}{badge}{title}");
     if !conversation.preview.is_empty() {
         words.push_str(" — ");
         words.push_str(&conversation.preview);
@@ -193,12 +220,58 @@ mod tests {
         conversation
     }
 
+    fn account(network: Network) -> AccountStatus {
+        AccountStatus {
+            key: AccountKey {
+                network,
+                account: "1".into(),
+            },
+            name: String::new(),
+            link: Link::Connected,
+            detail: String::new(),
+            me: String::new(),
+            attention: 0,
+            unread: false,
+            reconnecting: false,
+            required: String::new(),
+            ended_soon_after_sign_in: false,
+            avatar: None,
+            presence: protocol::Presence::Unknown,
+            status: String::new(),
+            status_emoji: String::new(),
+            status_until: None,
+            can: Default::default(),
+            send_as: Vec::new(),
+        }
+    }
+
     #[test]
-    fn inbox_line_shows_badge_title_and_preview() {
+    fn inbox_line_shows_number_badge_title_and_preview() {
         let conversation = row("Yusuf Demirci", 3, "hello there");
-        let line = inbox_line(&conversation, 80);
-        assert_eq!(line.to_string(), "3 Yusuf Demirci — hello there");
-        assert_eq!(inbox_line(&conversation, 10).to_string(), "3 Yusuf D…");
+        let line = inbox_line(&conversation, Some(1), 80);
+        assert_eq!(line.to_string(), "1 3 Yusuf Demirci — hello there");
+        assert_eq!(inbox_line(&conversation, Some(1), 10).to_string(), "1 3 Yusuf…");
+        assert_eq!(inbox_line(&conversation, None, 80).to_string(), "3 Yusuf Demirci — hello there");
+    }
+
+    #[test]
+    fn network_numbers_follow_pane_order_and_titles_show_the_filter() {
+        let mut app = App::new(80, 24);
+        app.accounts = vec![account(Network::Slack), account(Network::Discord)];
+        assert_eq!(
+            app.numbered_networks(),
+            vec![(Network::Discord, 1), (Network::Slack, 2)]
+        );
+        assert_eq!(app.network_number(Network::Discord), Some(1));
+        assert_eq!(app.network_number(Network::Slack), Some(2));
+        assert_eq!(app.network_for_number(1), Some(Network::Discord));
+        assert_eq!(app.network_for_number(2), Some(Network::Slack));
+        assert_eq!(app.network_for_number(0), None);
+        assert_eq!(networks_title(&app), " Networks ");
+        assert_eq!(inbox_title(&app), " Inbox ");
+        app.inbox.network = Some(Network::Slack);
+        assert_eq!(networks_title(&app), " Networks [2] ");
+        assert_eq!(inbox_title(&app), " Inbox · 2 Slack ");
     }
 
     #[test]

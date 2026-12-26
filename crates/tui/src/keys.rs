@@ -1,5 +1,6 @@
-//! The key map. Phase 1 only navigates the inbox and reads one conversation; Phase 2 tasks add
-//! their keys here and handle the new `KeyAction` variants in `app.rs`.
+//! The key map. Phase 1 navigates the inbox and reads one conversation, with Option+number
+//! filtering the inbox by network; Phase 2 tasks add their keys here and handle the new
+//! `KeyAction` variants in `app.rs`.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -8,6 +9,15 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 pub enum KeyContext {
     Inbox,
     Conversation,
+}
+
+impl KeyContext {
+    /// Whether a text field owns the keyboard. Phase 1 has no editable text input yet.
+    pub fn text_input_focused(self) -> bool {
+        match self {
+            KeyContext::Inbox | KeyContext::Conversation => false,
+        }
+    }
 }
 
 /// How far one scroll or selection step moves.
@@ -31,19 +41,68 @@ pub enum KeyAction {
     SelectFirst,
     SelectLast,
     OpenSelected,
+    FilterNetwork(Option<u8>),
     ScrollUp(ScrollStep),
     ScrollDown(ScrollStep),
     ScrollTop,
     ScrollBottom,
 }
 
-/// Turns one key event into an action. Release events and unknown keys do nothing.
+fn digit_number(digit: u8) -> KeyAction {
+    KeyAction::FilterNetwork((digit != 0).then_some(digit))
+}
+
+fn plain_digit(c: char) -> Option<u8> {
+    match c {
+        '0'..='9' => Some(c as u8 - b'0'),
+        _ => None,
+    }
+}
+
+/// The characters macOS iTerm2 inserts with the default US layout when Option is held.
+fn composed_digit(c: char) -> Option<u8> {
+    match c {
+        'º' => Some(0),
+        '¡' => Some(1),
+        '™' => Some(2),
+        '£' => Some(3),
+        '¢' => Some(4),
+        '∞' => Some(5),
+        '§' => Some(6),
+        '¶' => Some(7),
+        '•' => Some(8),
+        'ª' => Some(9),
+        _ => None,
+    }
+}
+
+/// Turns one key event into an action. Release, repeat and unknown keys do nothing.
 pub fn map(key: KeyEvent, context: KeyContext) -> KeyAction {
-    if key.kind == KeyEventKind::Release {
+    map_with_text_input(key, context, context.text_input_focused())
+}
+
+fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> KeyAction {
+    if key.kind != KeyEventKind::Press {
         return KeyAction::None;
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return KeyAction::Quit;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        if let KeyCode::Char(c) = key.code {
+            if let Some(digit) = plain_digit(c) {
+                return digit_number(digit);
+            }
+        }
+    }
+    if !text_input && !key.modifiers.contains(KeyModifiers::CONTROL) {
+        if let KeyCode::Char(c) = key.code {
+            if let Some(digit) = plain_digit(c).or_else(|| composed_digit(c)) {
+                return digit_number(digit);
+            }
+        }
     }
     match context {
         KeyContext::Inbox => match key.code {
@@ -115,15 +174,116 @@ mod tests {
             KeyAction::Back
         );
         assert_eq!(
+            map(key(KeyCode::Esc, KeyModifiers::NONE), KeyContext::Inbox),
+            KeyAction::Back
+        );
+        assert_eq!(
             map(key(KeyCode::PageUp, KeyModifiers::NONE), KeyContext::Conversation),
             KeyAction::ScrollUp(ScrollStep::Page)
         );
     }
 
     #[test]
-    fn release_events_do_nothing() {
-        let mut event = key(KeyCode::Char('q'), KeyModifiers::NONE);
-        event.kind = KeyEventKind::Release;
-        assert_eq!(map(event, KeyContext::Inbox), KeyAction::None);
+    fn real_option_digits_filter_anywhere() {
+        for context in [KeyContext::Inbox, KeyContext::Conversation] {
+            for digit in 1..=9u8 {
+                let mut event = key(
+                    KeyCode::Char(char::from(b'0' + digit)),
+                    KeyModifiers::ALT,
+                );
+                event.kind = KeyEventKind::Press;
+                assert_eq!(map(event, context), KeyAction::FilterNetwork(Some(digit)));
+            }
+            assert_eq!(
+                map(key(KeyCode::Char('0'), KeyModifiers::ALT), context),
+                KeyAction::FilterNetwork(None)
+            );
+        }
+    }
+
+    #[test]
+    fn composed_option_characters_filter_without_text_input() {
+        let pairs = [
+            ('¡', Some(1)),
+            ('™', Some(2)),
+            ('£', Some(3)),
+            ('¢', Some(4)),
+            ('∞', Some(5)),
+            ('§', Some(6)),
+            ('¶', Some(7)),
+            ('•', Some(8)),
+            ('ª', Some(9)),
+            ('º', None),
+        ];
+        for context in [KeyContext::Inbox, KeyContext::Conversation] {
+            for (c, expected) in pairs {
+                assert_eq!(
+                    map(key(KeyCode::Char(c), KeyModifiers::NONE), context),
+                    KeyAction::FilterNetwork(expected),
+                    "{c} in {context:?}"
+                );
+            }
+            assert_eq!(
+                map_with_text_input(
+                    key(KeyCode::Char('¡'), KeyModifiers::NONE),
+                    context,
+                    true
+                ),
+                KeyAction::None
+            );
+            assert_eq!(
+                map_with_text_input(
+                    key(KeyCode::Char('1'), KeyModifiers::ALT),
+                    context,
+                    true
+                ),
+                KeyAction::FilterNetwork(Some(1))
+            );
+        }
+    }
+
+    #[test]
+    fn plain_digits_filter_only_without_text_input() {
+        for context in [KeyContext::Inbox, KeyContext::Conversation] {
+            for (c, expected) in [('0', None), ('1', Some(1)), ('9', Some(9))] {
+                assert_eq!(
+                    map(key(KeyCode::Char(c), KeyModifiers::NONE), context),
+                    KeyAction::FilterNetwork(expected)
+                );
+                assert_eq!(
+                    map_with_text_input(key(KeyCode::Char(c), KeyModifiers::NONE), context, true),
+                    KeyAction::None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn control_digits_do_not_filter() {
+        for context in [KeyContext::Inbox, KeyContext::Conversation] {
+            assert_eq!(
+                map(key(KeyCode::Char('1'), KeyModifiers::CONTROL), context),
+                KeyAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn release_and_repeat_events_do_nothing() {
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            for (code, modifiers) in [
+                (KeyCode::Char('q'), KeyModifiers::NONE),
+                (KeyCode::Char('1'), KeyModifiers::ALT),
+                (KeyCode::Char('¡'), KeyModifiers::NONE),
+                (KeyCode::Esc, KeyModifiers::NONE),
+                (KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ] {
+                let mut event = key(code, modifiers);
+                event.kind = kind;
+                for context in [KeyContext::Inbox, KeyContext::Conversation] {
+                    assert_eq!(map(event, context), KeyAction::None, "{kind:?} {code:?}");
+                }
+            }
+        }
     }
 }

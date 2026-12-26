@@ -392,6 +392,7 @@ mod tests {
             Tag::Inbox {
                 offset: 0,
                 append: false,
+                epoch: 0,
             },
             Request::Inbox {
                 network: None,

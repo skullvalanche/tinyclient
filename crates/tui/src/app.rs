@@ -12,8 +12,9 @@ use crate::ui;
 use crate::ui::messages;
 use crossterm::event::{KeyEvent, KeyEventKind};
 use protocol::{
-    Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key, Keychain, Message, NetworkStatus,
-    Page, Request, Response, SendState, Typist, Watching, AccountStatus, PAGE_LIMIT, ROWS_WATCHED,
+    Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key, Keychain, Message, Network,
+    NetworkStatus, Page, Request, Response, SendState, Typist, Watching, AccountStatus, PAGE_LIMIT,
+    ROWS_WATCHED,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -78,7 +79,11 @@ pub struct StatusData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tag {
     Status,
-    Inbox { offset: u32, append: bool },
+    Inbox {
+        offset: u32,
+        append: bool,
+        epoch: u64,
+    },
     Row { key: Key },
     MessagesNewest { key: Key },
     MessagesOlder { key: Key },
@@ -122,6 +127,10 @@ pub struct InboxState {
     pub loaded: bool,
     pub loading: bool,
     pub loading_more: bool,
+    /// The network filter sent to chatd, or `None` for all networks.
+    pub network: Option<Network>,
+    /// Bumped for each first-page request so a late answer from a replaced filter is ignored.
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -230,6 +239,54 @@ impl App {
 
     pub fn take_restart_client(&mut self) -> bool {
         std::mem::take(&mut self.restart_client)
+    }
+
+    /// Networks shown in the Networks pane, in pane order, numbered from 1.
+    pub fn numbered_networks(&self) -> Vec<(Network, usize)> {
+        Network::ALL
+            .into_iter()
+            .filter(|network| {
+                self.accounts
+                    .iter()
+                    .any(|account| account.key.network == *network)
+            })
+            .enumerate()
+            .map(|(index, network)| (network, index + 1))
+            .collect()
+    }
+
+    pub fn network_number(&self, network: Network) -> Option<usize> {
+        self.numbered_networks()
+            .into_iter()
+            .find_map(|(known, number)| (known == network).then_some(number))
+    }
+
+    pub fn network_for_number(&self, number: u8) -> Option<Network> {
+        let number = usize::from(number);
+        if number == 0 {
+            return None;
+        }
+        self.numbered_networks()
+            .into_iter()
+            .find_map(|(network, index)| (index == number).then_some(network))
+    }
+
+    fn set_inbox_filter(&mut self, network: Option<Network>, now: Instant) -> bool {
+        if self.inbox.network == network {
+            return false;
+        }
+        self.inbox.network = network;
+        self.inbox.rows.clear();
+        self.inbox.total = 0;
+        self.inbox.counts = InboxCounts::default();
+        self.inbox.selected = 0;
+        self.inbox.scroll = 0;
+        self.inbox.loaded = false;
+        self.inbox.loading = false;
+        self.inbox.loading_more = false;
+        self.load_inbox_first();
+        self.mark_watch_dirty(now);
+        true
     }
 
     fn ask(&mut self, tag: Tag, request: Request) {
@@ -395,7 +452,7 @@ impl App {
 
     fn on_key(&mut self, key: KeyEvent, now: Instant) -> bool {
         let mut dirty = false;
-        if key.kind != KeyEventKind::Release {
+        if key.kind == KeyEventKind::Press {
             if self.notice.take().is_some() {
                 dirty = true;
             }
@@ -432,6 +489,16 @@ impl App {
                 } else {
                     dirty
                 }
+            }
+            KeyAction::FilterNetwork(number) => {
+                let next = match number {
+                    None => None,
+                    Some(number) => match self.network_for_number(number) {
+                        Some(network) => Some(network),
+                        None => return dirty,
+                    },
+                };
+                self.set_inbox_filter(next, now) || dirty
             }
             KeyAction::SelectPrev => self.select_inbox_step(-1, now) || dirty,
             KeyAction::SelectNext => self.select_inbox_step(1, now) || dirty,
@@ -544,6 +611,10 @@ impl App {
                 false
             }
             Change::Conversation { conversation } => {
+                let in_filter = self
+                    .inbox
+                    .network
+                    .is_none_or(|network| network == conversation.network);
                 let known = self.inbox.rows.iter().any(|row| row.key == conversation)
                     || self
                         .open
@@ -557,7 +628,7 @@ impl App {
                         Request::Conversation { conversation },
                     );
                     false
-                } else if self.inbox.loaded {
+                } else if self.inbox.loaded && in_filter {
                     self.load_inbox_first();
                     true
                 } else {
@@ -639,14 +710,18 @@ impl App {
     }
 
     fn load_inbox_first(&mut self) {
+        self.inbox.epoch = self.inbox.epoch.wrapping_add(1);
         self.inbox.loading = true;
+        self.inbox.loading_more = false;
+        let epoch = self.inbox.epoch;
         self.ask(
             Tag::Inbox {
                 offset: 0,
                 append: false,
+                epoch,
             },
             Request::Inbox {
-                network: None,
+                network: self.inbox.network,
                 filter: InboxFilter::All,
                 offset: 0,
                 limit: PAGE_LIMIT,
@@ -666,13 +741,15 @@ impl App {
         }
         self.inbox.loading_more = true;
         let offset = self.inbox.rows.len() as u32;
+        let epoch = self.inbox.epoch;
         self.ask(
             Tag::Inbox {
                 offset,
                 append: true,
+                epoch,
             },
             Request::Inbox {
-                network: None,
+                network: self.inbox.network,
                 filter: InboxFilter::All,
                 offset,
                 limit: PAGE_LIMIT,
@@ -912,6 +989,11 @@ impl App {
         result: Result<Response, ClientError>,
         now: Instant,
     ) -> bool {
+        if let Tag::Inbox { epoch, .. } = &tag {
+            if *epoch != self.inbox.epoch {
+                return false;
+            }
+        }
         match (tag, result) {
             (
                 Tag::Status,
@@ -1100,6 +1182,10 @@ impl App {
 
     fn apply_row(&mut self, key: Key, conversation: Conversation, now: Instant) -> bool {
         let mut changed = false;
+        let in_filter = self
+            .inbox
+            .network
+            .is_none_or(|network| network == key.network);
         if let Some(row) = self
             .inbox
             .rows
@@ -1108,7 +1194,7 @@ impl App {
         {
             *row = conversation.clone();
             changed = true;
-        } else if self.inbox.loaded {
+        } else if self.inbox.loaded && in_filter {
             self.load_inbox_first();
             changed = true;
         }
@@ -1293,8 +1379,12 @@ mod tests {
     }
 
     fn conversation(title: &str) -> Conversation {
+        conversation_on(Network::Discord, title)
+    }
+
+    fn conversation_on(network: Network, title: &str) -> Conversation {
         let account = protocol::AccountKey {
-            network: Network::Discord,
+            network,
             account: "1".into(),
         };
         Conversation::new(
@@ -1302,6 +1392,271 @@ mod tests {
             ConversationKind::Direct,
             title,
         )
+    }
+
+    fn account(network: Network) -> AccountStatus {
+        AccountStatus {
+            key: protocol::AccountKey {
+                network,
+                account: "1".into(),
+            },
+            name: String::new(),
+            link: protocol::Link::Connected,
+            detail: String::new(),
+            me: String::new(),
+            attention: 0,
+            unread: false,
+            reconnecting: false,
+            required: String::new(),
+            ended_soon_after_sign_in: false,
+            avatar: None,
+            presence: protocol::Presence::Unknown,
+            status: String::new(),
+            status_emoji: String::new(),
+            status_until: None,
+            can: Default::default(),
+            send_as: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn option_filter_requests_the_network_and_keeps_the_open_conversation() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.accounts = vec![account(Network::Slack), account(Network::Discord)];
+        let discord = conversation_on(Network::Discord, "General");
+        let slack = conversation_on(Network::Slack, "Random");
+        let slack_key = slack.key.clone();
+        app.inbox.rows = vec![discord.clone(), slack.clone()];
+        app.inbox.total = 2;
+        app.inbox.loaded = true;
+        app.inbox.selected = 1;
+        app.inbox.scroll = 1;
+        app.open_conversation(slack.clone(), now);
+        let _ = app.drain_requests();
+        let old_epoch = app.inbox.epoch;
+
+        app.update(
+            Msg::Key(key_event(KeyCode::Char('1'), KeyModifiers::ALT)),
+            now,
+        );
+        assert_eq!(app.inbox.network, Some(Network::Discord));
+        assert!(app.inbox.rows.is_empty());
+        assert_eq!(app.inbox.selected, 0);
+        assert_eq!(app.inbox.scroll, 0);
+        assert!(!app.inbox.loaded);
+        assert!(app.inbox.loading);
+        assert_eq!(app.open.as_ref().map(|pane| pane.key.clone()), Some(slack_key.clone()));
+        let requests = app.drain_requests();
+        let ask = requests
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Inbox { .. }))
+            .expect("filtered inbox request");
+        assert!(matches!(
+            ask.request,
+            Request::Inbox {
+                network: Some(Network::Discord),
+                filter: InboxFilter::All,
+                offset: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &ask.tag,
+            Tag::Inbox { epoch, append: false, .. } if *epoch > old_epoch
+        ));
+
+        // A late answer from the replaced filter is ignored.
+        app.on_answer(
+            Tag::Inbox {
+                offset: 0,
+                append: false,
+                epoch: old_epoch,
+            },
+            Ok(Response::Conversations {
+                conversations: vec![slack.clone()],
+                total: 1,
+                counts: InboxCounts::default(),
+            }),
+            now,
+        );
+        assert!(app.inbox.rows.is_empty());
+        assert!(!app.inbox.loaded);
+
+        let current_tag = ask.tag.clone();
+        app.on_answer(
+            current_tag,
+            Ok(Response::Conversations {
+                conversations: vec![discord.clone()],
+                total: 1,
+                counts: InboxCounts::default(),
+            }),
+            now,
+        );
+        assert_eq!(app.inbox.rows.len(), 1);
+        assert_eq!(app.inbox.rows[0].key, discord.key);
+        assert!(app.inbox.loaded);
+        let _ = app.drain_requests();
+
+        app.on_timer(now + WATCH_LATEST + Duration::from_secs(1));
+        let asks = app.drain_requests();
+        let watch = asks
+            .iter()
+            .find_map(|ask| match &ask.request {
+                Request::Watch(watching) => Some(watching.clone()),
+                _ => None,
+            })
+            .expect("watch update after filter change");
+        assert_eq!(watch.rows, vec![discord.key.clone()]);
+        assert_eq!(watch.conversation, Some(slack_key));
+    }
+
+    #[test]
+    fn composed_option_digits_plain_digits_and_clear_filter() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.accounts = vec![account(Network::Discord), account(Network::Slack)];
+        app.inbox.rows = vec![
+            conversation_on(Network::Discord, "General"),
+            conversation_on(Network::Slack, "Random"),
+        ];
+        app.inbox.loaded = true;
+
+        // US Option+2 arrives as the composed character ™.
+        app.update(Msg::Key(key_event(KeyCode::Char('™'), KeyModifiers::NONE)), now);
+        assert_eq!(app.inbox.network, Some(Network::Slack));
+        let asks = app.drain_requests();
+        let ask = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Inbox { .. }))
+            .expect("slack filter request");
+        assert!(matches!(
+            ask.request,
+            Request::Inbox {
+                network: Some(Network::Slack),
+                ..
+            }
+        ));
+        let tag = ask.tag.clone();
+
+        // Same filter again does nothing; a number with no network does nothing either.
+        app.update(Msg::Key(key_event(KeyCode::Char('2'), KeyModifiers::NONE)), now);
+        app.update(Msg::Key(key_event(KeyCode::Char('9'), KeyModifiers::ALT)), now);
+        assert_eq!(app.inbox.network, Some(Network::Slack));
+        assert!(app.drain_requests().is_empty());
+
+        // The filtered answer pages with the same network filter.
+        app.on_answer(
+            tag,
+            Ok(Response::Conversations {
+                conversations: vec![conversation_on(Network::Slack, "Random")],
+                total: 5,
+                counts: InboxCounts::default(),
+            }),
+            now,
+        );
+        let asks = app.drain_requests();
+        let more = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Inbox { offset: 1, .. }))
+            .expect("filtered next page");
+        assert!(matches!(
+            more.request,
+            Request::Inbox {
+                network: Some(Network::Slack),
+                offset: 1,
+                ..
+            }
+        ));
+        assert!(matches!(&more.tag, Tag::Inbox { append: true, .. }));
+
+        // Plain 0 is the fallback for Option+0 and clears the filter.
+        app.update(Msg::Key(key_event(KeyCode::Char('0'), KeyModifiers::NONE)), now);
+        assert_eq!(app.inbox.network, None);
+        assert!(app.inbox.rows.is_empty());
+        let asks = app.drain_requests();
+        let clear = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Inbox { .. }))
+            .expect("clear filter request");
+        assert!(matches!(
+            clear.request,
+            Request::Inbox {
+                network: None,
+                offset: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn live_updates_respect_the_inbox_filter() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.accounts = vec![account(Network::Discord), account(Network::Slack)];
+        let discord = conversation_on(Network::Discord, "General");
+        let slack = conversation_on(Network::Slack, "Random");
+        app.update(
+            Msg::Key(key_event(KeyCode::Char('1'), KeyModifiers::ALT)),
+            now,
+        );
+        let asks = app.drain_requests();
+        let tag = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Inbox { .. }))
+            .unwrap()
+            .tag
+            .clone();
+        app.on_answer(
+            tag,
+            Ok(Response::Conversations {
+                conversations: vec![discord.clone()],
+                total: 1,
+                counts: InboxCounts::default(),
+            }),
+            now,
+        );
+        let _ = app.drain_requests();
+        let epoch = app.inbox.epoch;
+
+        // A conversation on another network is outside the filter and costs no request.
+        app.update(
+            Msg::Changes {
+                reset: false,
+                changes: vec![Change::Conversation {
+                    conversation: slack.key.clone(),
+                }],
+            },
+            now,
+        );
+        assert!(app.drain_requests().is_empty());
+        assert_eq!(app.inbox.epoch, epoch);
+
+        // A new conversation inside the filter reloads the filtered first page.
+        let new_discord = conversation_on(Network::Discord, "New channel");
+        app.update(
+            Msg::Changes {
+                reset: false,
+                changes: vec![Change::Conversation {
+                    conversation: new_discord.key.clone(),
+                }],
+            },
+            now,
+        );
+        let asks = app.drain_requests();
+        let ask = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Inbox { .. }))
+            .expect("filtered reload");
+        assert!(matches!(
+            ask.request,
+            Request::Inbox {
+                network: Some(Network::Discord),
+                offset: 0,
+                ..
+            }
+        ));
     }
 
     #[test]

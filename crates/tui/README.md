@@ -15,6 +15,7 @@ sent message is on screen; when focus is unknown it sends none.
 | `src/app.rs` | `App` state, `Msg`, `Tag` (what an answer belongs to), `update`, timers, watching, `MarkRead` gate, request outbox. |
 | `src/keys.rs` | `KeyContext`, `KeyAction`, `map`. |
 | `src/text.rs` | `wrap`, `display_width`, `truncate`, `message_lines` (Phase 1 plain text; `:name:` custom emoji fallback). |
+| `src/time.rs` | Local clock and day labels copied from `gui/time.rs` and `conversation/when.rs`. |
 | `src/ui/mod.rs` | `panes(width, height)`, `draw`, status line, shared layout helpers. |
 | `src/ui/sidebar.rs` | Networks rail and Inbox list. |
 | `src/ui/messages.rs` | Conversation header/list, message layout, `visible_newest`, paging display. |
@@ -30,6 +31,21 @@ call on its own thread and returns `Msg::Answer { tag, result }`. Panes read `Ap
 Watch requests are debounced in `App` (`WATCH_QUIET` 200 ms, at most `WATCH_LATEST` 1 s) so the
 event loop has no polling timer. `App::next_deadline` only reports deadlines that are genuinely
 pending: typing expiry, the 5-minute `active` idle drop, and the pending watch send.
+
+## Networks and inbox filtering
+
+Each signed-in network gets a number in the Networks pane, in pane order from 1, and each Inbox
+row carries the matching number in front. Option+1 through Option+9 filter the Inbox to that
+network; Option+0 clears the filter and shows all networks. Filtering sends `Request::Inbox` with
+its `network` field rather than hiding rows locally, clears the cursor and scroll, reloads the
+first page, refreshes `Watching.rows`, and leaves an open conversation open. The Networks pane
+title and the Inbox title show the active filter, and the filtered network is marked in the
+Networks pane.
+
+Real Alt+digit events work in both panes. iTerm2's default Option setting composes characters
+instead of sending Alt: on a US layout Option+1..9 and Option+0 produce `¡ ™ £ ¢ ∞ § ¶ • ª º`,
+which are accepted as the filter keys only while no text input has focus. Plain digits 0-9 are
+also accepted for the same filter while no text input has focus.
 
 ## Where Phase 2 plugs in
 
@@ -60,7 +76,7 @@ needs no change for any of these: every request already goes through `Tag` and
 ## Test hooks
 
 - `TINYCLIENT_TUI_PANIC=1` panics after the first frame, to check that the terminal is restored.
-- `cargo test -p tinyclient-tui` covers wrapping, the key map, app update/MarkRead/paging and
-  layout with ratatui's `TestBackend`. The demo chatd test in `client.rs` runs when `chatd` has
-  been built beside the test executable (`cargo build -p chatd --no-default-features`), and is
-  skipped otherwise.
+- `cargo test -p tinyclient-tui` covers wrapping, key decoding and release/repeat handling,
+  inbox filtering and watching, app update/MarkRead/paging and layout with ratatui's
+  `TestBackend`. The demo chatd test in `client.rs` runs when `chatd` has been built beside the
+  test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.

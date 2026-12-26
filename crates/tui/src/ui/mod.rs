@@ -180,8 +180,12 @@ fn right_words(app: &App) -> (String, Style) {
         return (line, Style::default().fg(Color::Cyan));
     }
     let hint = match app.key_context() {
-        KeyContext::Inbox => "j/k move  Enter open  r retry  q quit",
-        KeyContext::Conversation => "j/k scroll  PgUp/PgDn page  Esc back  q quit",
+        KeyContext::Inbox => {
+            "j/k move  Enter open  Option+1-9 filter  Option+0 all  r retry  q quit"
+        }
+        KeyContext::Conversation => {
+            "j/k scroll  PgUp/PgDn  Option+1-9 filter  Option+0 all  Esc back  q quit"
+        }
     };
     (hint.to_owned(), Style::default().fg(Color::DarkGray))
 }
@@ -309,6 +313,8 @@ mod tests {
         assert!(screen.contains("Composer"), "{screen}");
         assert!(screen.contains("Read-only in Phase 1"), "{screen}");
         assert!(screen.contains("Connected"), "{screen}");
+        assert!(screen.contains("Option+1-9 filter"), "{screen}");
+        assert!(screen.contains("Option+0 all"), "{screen}");
     }
 
     #[test]
