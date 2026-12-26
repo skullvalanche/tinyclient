@@ -111,6 +111,7 @@ pub enum KeyAction {
     OpenThread,
     SwitchPane,
     OpenLinkOrFile,
+    Help,
 }
 
 fn digit_number(digit: u8) -> KeyAction {
@@ -200,6 +201,7 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::Char('s') => KeyAction::BrowseSpaces,
             KeyCode::Char('t') => KeyAction::BrowseThreads,
             KeyCode::Char('b') => KeyAction::BrowseChannels,
+            KeyCode::Char('?') => KeyAction::Help,
             KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => KeyAction::Back,
             _ => KeyAction::None,
         },
@@ -229,6 +231,7 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::Char('T') => KeyAction::OpenThread,
             KeyCode::Char('J') => KeyAction::JoinChannel,
             KeyCode::Char('o') => KeyAction::OpenLinkOrFile,
+            KeyCode::Char('?') => KeyAction::Help,
             _ => KeyAction::None,
         },
         KeyContext::Composer => map_composer(key),
@@ -260,6 +263,10 @@ fn map_composer(key: KeyEvent) -> KeyAction {
             KeyCode::Char('z') => KeyAction::Composer(ComposerAction::Undo),
             KeyCode::Char('y') => KeyAction::Composer(ComposerAction::Redo),
             KeyCode::Enter => KeyAction::Composer(ComposerAction::Newline),
+            KeyCode::Home if shift => KeyAction::Composer(ComposerAction::SelectDocStart),
+            KeyCode::Home => KeyAction::Composer(ComposerAction::DocStart),
+            KeyCode::End if shift => KeyAction::Composer(ComposerAction::SelectDocEnd),
+            KeyCode::End => KeyAction::Composer(ComposerAction::DocEnd),
             _ => KeyAction::None,
         };
     }

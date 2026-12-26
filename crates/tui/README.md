@@ -7,8 +7,9 @@ sent, replied to, edited, deleted and retried, reactions can be added and remove
 emoji/sticker/GIF picker inserts emoji into the draft or sends a sticker/GIF after a visible
 confirmation, a command palette (`Ctrl+K`) searches conversations, people, commands and
 messages, a message's thread opens in its own resizable pane at the far right with its own
-composer, and a Space's public channels can be browsed, previewed read-only and joined after an
-explicit confirmation.
+composer, a Space's public channels can be browsed, previewed read-only and joined after an
+explicit confirmation, and `?` opens a scrollable help screen generated from a table tested
+against the real key map.
 
 ## Safety rules
 
@@ -76,6 +77,7 @@ explicit confirmation.
 | `src/ui/composer.rs` + `composer/{edit,format,mention}.rs` | Multiline composer (conversation and thread), sending, reply, edit, delete/discard confirmations, mention and `:name:` completion, typing notices, failed send retry, picker choices. The emoji table is shared from `ui/picker/emoji.rs` (one copy). |
 | `src/ui/picker.rs` + `picker/{emoji,table}.rs` | Emoji, sticker and GIF picker; message selection; reactions; custom emoji drawing from media; the single emoji table and search. |
 | `src/ui/search.rs` | Command palette and message search (`Ctrl+K`), `Find`, `People`, `SearchMessages`, `SearchNetwork`, `StartDirect` confirmation. |
+| `src/ui/help.rs` | `?` help screen: the table of every key binding and mouse action, scrolling, drawing; a test checks the table against `keys::map`. |
 | `src/ui/{signin,settings}.rs` | Reserved for Phase 3. |
 
 All input (keys, focus, resize, pasted text, chatd answers, media events) arrives as `Msg` on
@@ -135,7 +137,9 @@ building this.
   list row to choose it (reaction picker reacts; composer picker inserts emoji, or opens the
   send confirmation for a sticker/GIF). In the channel browser, click a channel row to open it
   (or preview it) as `Enter` does; clicking outside closes the browser.
-- In the channel browser, the mouse wheel moves the selection one row per notch.
+- In the channel browser, the mouse wheel moves the selection one row per notch. Over the help
+  screen it scrolls the help three lines per notch; clicks do nothing while the help covers the
+  panes.
 - The mouse wheel scrolls the pane under the pointer. Over either message pane (conversation or
   thread) it scrolls three lines per notch through the same scroll path as the keys, including
   loading older pages when near the top and MarkRead gating. Over the Inbox or a navigation list
@@ -190,6 +194,7 @@ a conversation); within one pane every key has one meaning.
 | `Ctrl+C` | Quit (while a confirmation prompt is showing, it still quits). |
 | `Ctrl+K` | Open the command palette; while the palette is open, close it. While the picker is open, close the picker and open the palette. |
 | `Ctrl+O` | Open the emoji/sticker/GIF picker for the open conversation (not in the palette). |
+| `?` | Open the help screen where keys are not text (Inbox, conversation or thread pane). In a composer, the palette, a channel-browser filter or a search box it is just text. |
 
 ### Inbox and navigation list (the network bar has no keyboard focus; the list has focus)
 
@@ -289,6 +294,19 @@ the thread pane. `Ctrl+T` switches focus back to the conversation composer.
 `:name:` completion offers the shared emoji table plus custom emoji from the account's
 Catalog (asked lazily when a `:name:` trigger appears); `@name` completion offers people and
 channels in the conversation.
+
+### Help screen (`?`)
+
+| Key | Action |
+|---|---|
+| `Up` / `k`, `Down` / `j` | Scroll up / down one line. |
+| `PgUp`, `PgDn` | Scroll up / down one page. |
+| `Home` / `g`, `End` / `G` | Jump to the top / bottom. |
+| `Esc`, `?` | Close the help. |
+| `Ctrl+C` | Quit. |
+
+The help lists every key binding and mouse action grouped by context and scrolls with the mouse
+wheel too. Its table is tested against `keys::map`, and the status hints name `? help`.
 
 ### Link/file chooser (`o` with more than one target, or a masked/risky link)
 
@@ -432,6 +450,7 @@ key cancels.
   query filter, cursor paging, joined vs unjoined opening), read-only preview safety and Join
   confirmation, palette view/filter/channel commands and status hints, opening links and files
   with their scheme/file-type/masked-link/option-like guards,
-  the chooser, fetch-then-open and failures, and layout with ratatui's `TestBackend`
+  the chooser, fetch-then-open and failures, the `?` help screen and its table checked against
+  the real key map, and layout with ratatui's `TestBackend`
   (including the network bar's content, clicks and narrow-width shortening). The demo chatd test in `client.rs` runs when `chatd` has been built beside the
   test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.

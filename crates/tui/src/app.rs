@@ -353,6 +353,7 @@ pub struct App {
     pub nerd_icons: bool,
     pub open_chooser: Option<open::Chooser>,
     pub browse: ui::browse::Browser,
+    pub help: ui::help::HelpState,
     launcher: Box<dyn open::Launcher>,
     open_dir: std::path::PathBuf,
     pending_open: HashMap<(AccountKey, String), PendingOpen>,
@@ -394,6 +395,7 @@ impl App {
             nerd_icons: false,
             open_chooser: None,
             browse: ui::browse::Browser::default(),
+            help: ui::help::HelpState::default(),
             launcher: default_launcher(),
             open_dir: protocol::support_dir().join("tui-open"),
             pending_open: HashMap::new(),
@@ -697,7 +699,8 @@ impl App {
         let readable = !self.picker.is_open()
             && !self.search.open
             && self.open_chooser.is_none()
-            && !self.browse.open;
+            && !self.browse.open
+            && !self.help.open;
         let focused = self.focus == FocusState::Focused && readable;
         Watching {
             conversation: self.active_key(),
@@ -793,7 +796,8 @@ impl App {
         let covered_before = self.picker.is_open()
             || self.search.open
             || self.open_chooser.is_some()
-            || self.browse.open;
+            || self.browse.open
+            || self.help.open;
         let dirty = match msg {
             Msg::Key(key) => self.on_key(key, now),
             Msg::Focus(focused) => self.on_focus(focused, now),
@@ -822,7 +826,8 @@ impl App {
             != (self.picker.is_open()
                 || self.search.open
                 || self.open_chooser.is_some()
-                || self.browse.open)
+                || self.browse.open
+                || self.help.open)
             && self.open.is_some()
         {
             self.mark_watch_dirty(now);
@@ -847,6 +852,9 @@ impl App {
             if self.composer.has_confirm() && self.on_confirm_key(key) {
                 return true;
             }
+        }
+        if self.help.open {
+            return ui::help::handle_key(self, key, now) || dirty;
         }
         if self.browse.open {
             return ui::browse::handle_key(self, key, now) || dirty;
@@ -1037,6 +1045,11 @@ impl App {
             KeyAction::OpenLinkOrFile => self.open_selected_message_target(now) || dirty,
             KeyAction::BrowseChannels => ui::browse::open(self, now) || dirty,
             KeyAction::JoinChannel => self.ask_join_channel(now) || dirty,
+            KeyAction::Help => {
+                ui::help::open(self);
+                self.mark_watch_dirty(now);
+                true
+            }
             KeyAction::SwitchPane => {
                 if self.thread.is_some() {
                     let next = match self.effective_focus_pane() {
@@ -1158,6 +1171,9 @@ impl App {
     fn on_mouse_click(&mut self, col: u16, row: u16, now: Instant) -> bool {
         let mut dirty = self.notice.take().is_some() || self.status_note.take().is_some();
         self.touch_input(now);
+        if self.help.open {
+            return dirty;
+        }
         if self.browse.open {
             return ui::browse::mouse_click(self, col, row, now) || dirty;
         }
@@ -1359,6 +1375,9 @@ impl App {
         const WHEEL_ROWS: isize = 3;
         let mut dirty = self.notice.take().is_some() || self.status_note.take().is_some();
         self.touch_input(now);
+        if self.help.open {
+            return ui::help::scroll(self, delta * 3) || dirty;
+        }
         if self.browse.open {
             return ui::browse::mouse_wheel(self, col, row, delta) || dirty;
         }
@@ -2301,6 +2320,7 @@ impl App {
             || self.search.open
             || self.open_chooser.is_some()
             || self.browse.open
+            || self.help.open
         {
             return;
         }

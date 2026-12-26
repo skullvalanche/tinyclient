@@ -6,6 +6,7 @@
 
 pub mod browse;
 pub mod composer;
+pub mod help;
 pub mod messages;
 pub mod open;
 pub mod picker;
@@ -209,6 +210,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     search::draw(frame, app);
     open::draw(frame, app, area);
     browse::draw(frame, app);
+    help::draw(frame, app);
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
@@ -292,23 +294,23 @@ pub(crate) fn right_words(app: &App) -> (String, Style) {
     }
     let hint = match app.key_context() {
         KeyContext::Inbox if !app.nav.is_inbox() => {
-            "j/k move  Enter open  Esc back  i Inbox  n home  f folders  s spaces  b channels  t threads  q quit"
+            "j/k move  Enter open  Esc back  i Inbox  n home  f folders  s spaces  b channels  t threads  ? help  q quit"
         }
         KeyContext::Inbox => {
-            "j/k move  Enter open  n home  f folders  s spaces  b channels  u unread  Ctrl+K  Option+1-9 filter  Option+0 all  r retry  q quit"
+            "j/k move  Enter open  n home  f folders  s spaces  b channels  u unread  Ctrl+K  Option+1-9 filter  Option+0 all  r retry  ? help  q quit"
         }
         KeyContext::Conversation if app.effective_focus_pane() == crate::app::FocusPane::Thread => {
-            "j/k scroll  Ctrl+T conversation  Ctrl+K  Ctrl+O emoji  i write  Esc close thread  q quit"
+            "j/k scroll  Ctrl+T conversation  Ctrl+K  Ctrl+O emoji  i write  Esc close thread  ? help  q quit"
         }
         KeyContext::Conversation
             if app
                 .active_pane()
                 .is_some_and(|pane| !pane.row.joined) =>
         {
-            "preview (read-only)  J join  Ctrl+K palette  Esc back  q quit"
+            "preview (read-only)  J join  Ctrl+K palette  Esc back  ? help  q quit"
         }
         KeyContext::Conversation => {
-            "j/k scroll  Ctrl+K  Ctrl+O emoji  Option+1-9 filter  Option+0 all  i write  Esc back  T thread  Ctrl+T switch  q quit"
+            "j/k scroll  Ctrl+K  Ctrl+O emoji  Option+1-9 filter  Option+0 all  i write  Esc back  T thread  Ctrl+T switch  ? help  q quit"
         }
         KeyContext::Composer => composer::status_hint(),
         KeyContext::Picker => app.picker.hint(),
