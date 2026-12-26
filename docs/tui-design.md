@@ -126,6 +126,15 @@ Pass, judged by the user in iTerm2 (an agent cannot see the terminal):
 If 1 fails, stop and report. The fallback is `:name:` in the list with images in a preview
 overlay, or another terminal; the user chooses. Animation failing is not a blocker.
 
+**Result, 2026-12-25 (iTerm2 3.7.10).** Alignment, custom emoji and native GIF animation work.
+Images turn into solid blocks while scrolling. Decided: stay with iTerm2 and images in the list;
+while scrolling continuously, draw a dim placeholder and send no image data, then draw the images
+when scrolling stops. A single step draws at once. `media.rs` and `ui/messages.rs` follow this.
+
+- Send a GIF once as the file itself and let iTerm2 animate it. A partly visible one is a still.
+- Wrap every draw in synchronized output (mode 2026).
+- The spike is `spikes/tui-render/` on branch `skull/tui-spike`.
+
 ### Phase 1: skeleton and read-only
 
 Crate, `client.rs`, `app.rs`, event loop, inbox, one conversation, paging back, live updates,
