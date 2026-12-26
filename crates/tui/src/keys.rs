@@ -105,6 +105,8 @@ pub enum KeyAction {
     ToggleSpoilers,
     OpenPalette,
     OpenComposerPicker,
+    OpenThread,
+    SwitchPane,
 }
 
 fn digit_number(digit: u8) -> KeyAction {
@@ -152,6 +154,9 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
         return KeyAction::OpenComposerPicker;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t') {
+        return KeyAction::SwitchPane;
     }
     if context == KeyContext::Composer {
         return map_composer(key);
@@ -215,6 +220,7 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::Char('t') => KeyAction::RetryFailed,
             KeyCode::Char('+') | KeyCode::Char('=') => KeyAction::OpenReactions,
             KeyCode::Char('s') => KeyAction::ToggleSpoilers,
+            KeyCode::Char('T') => KeyAction::OpenThread,
             _ => KeyAction::None,
         },
         KeyContext::Composer => map_composer(key),
@@ -528,6 +534,25 @@ mod tests {
             map(key(KeyCode::Enter, KeyModifiers::NONE), KeyContext::Picker),
             KeyAction::None
         );
+    }
+
+    #[test]
+    fn thread_keys_open_and_switch_pane() {
+        assert_eq!(
+            map(key(KeyCode::Char('T'), KeyModifiers::SHIFT), KeyContext::Conversation),
+            KeyAction::OpenThread
+        );
+        for context in [
+            KeyContext::Inbox,
+            KeyContext::Conversation,
+            KeyContext::Composer,
+        ] {
+            assert_eq!(
+                map(key(KeyCode::Char('t'), KeyModifiers::CONTROL), context),
+                KeyAction::SwitchPane,
+                "{context:?}"
+            );
+        }
     }
 
     #[test]

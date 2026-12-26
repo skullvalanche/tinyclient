@@ -1,6 +1,7 @@
-//! Saved column widths: the Networks rail and the middle conversation list. The widths are a
-//! user preference, clamped for the current terminal width when drawing so shrinking the
-//! window never overwrites what was chosen. The file is tiny and lives in `protocol::support_dir`.
+//! Saved column widths: the Networks rail, the middle conversation list and the thread pane. The
+//! widths are a user preference, clamped for the current terminal width when drawing so
+//! shrinking the window never overwrites what was chosen. The file is tiny and lives in
+//! `protocol::support_dir`.
 
 use std::path::{Path, PathBuf};
 
@@ -8,8 +9,10 @@ use std::path::{Path, PathBuf};
 pub const NETWORKS_MIN: u16 = 8;
 pub const CONVERSATIONS_MIN: u16 = 12;
 pub const MESSAGES_MIN: u16 = 20;
+pub const THREAD_MIN: u16 = 20;
 pub const NETWORKS_DEFAULT: u16 = 14;
 pub const CONVERSATIONS_DEFAULT: u16 = 32;
+pub const THREAD_DEFAULT: u16 = 44;
 /// Anything larger than this in the file is treated as a bad file, not a layout.
 const FILE_MAX: u16 = 400;
 const FILE_NAME: &str = "tui-layout";
@@ -18,6 +21,7 @@ const FILE_NAME: &str = "tui-layout";
 pub struct Columns {
     pub networks: u16,
     pub conversations: u16,
+    pub thread: u16,
 }
 
 impl Default for Columns {
@@ -25,6 +29,7 @@ impl Default for Columns {
         Columns {
             networks: NETWORKS_DEFAULT,
             conversations: CONVERSATIONS_DEFAULT,
+            thread: THREAD_DEFAULT,
         }
     }
 }
@@ -35,6 +40,16 @@ impl Columns {
         Columns {
             networks,
             conversations,
+            thread: THREAD_DEFAULT,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_thread(networks: u16, conversations: u16, thread: u16) -> Columns {
+        Columns {
+            networks,
+            conversations,
+            thread,
         }
     }
 }
@@ -58,9 +73,22 @@ pub fn widths(terminal_width: u16, columns: Columns) -> (u16, u16, u16) {
     (networks, conversations, messages)
 }
 
+/// Splits the right-hand area between the conversation and the thread pane. When there is not
+/// room for both at their minimum widths the thread takes the conversation pane's place.
+pub fn thread_split(right_width: u16, columns: Columns) -> (u16, u16, bool) {
+    if right_width < MESSAGES_MIN.saturating_mul(2) {
+        return (0, right_width, true);
+    }
+    let max_thread = right_width - MESSAGES_MIN;
+    let thread = columns.thread.clamp(THREAD_MIN, max_thread);
+    let conversation = right_width - thread;
+    (conversation, thread, false)
+}
+
 pub fn parse(text: &str) -> Option<Columns> {
     let mut networks = None;
     let mut conversations = None;
+    let mut thread = None;
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let key = parts.next()?;
@@ -82,12 +110,19 @@ pub fn parse(text: &str) -> Option<Columns> {
                 }
                 conversations = Some(number);
             }
+            "thread" if thread.is_none() => {
+                if !(THREAD_MIN..=FILE_MAX).contains(&number) {
+                    return None;
+                }
+                thread = Some(number);
+            }
             _ => return None,
         }
     }
     Some(Columns {
         networks: networks?,
         conversations: conversations?,
+        thread: thread.unwrap_or(THREAD_DEFAULT),
     })
 }
 
@@ -107,7 +142,13 @@ pub fn save_to(path: &Path, columns: Columns) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let temp = path.with_extension("tmp");
-    std::fs::write(&temp, format!("networks {}\nconversations {}\n", columns.networks, columns.conversations))?;
+    std::fs::write(
+        &temp,
+        format!(
+            "networks {}\nconversations {}\nthread {}\n",
+            columns.networks, columns.conversations, columns.thread
+        ),
+    )?;
     std::fs::rename(&temp, path)
 }
 
@@ -177,13 +218,25 @@ mod tests {
     #[test]
     fn widths_round_trip_through_a_small_file_in_the_given_directory() {
         let path = temp_file("roundtrip");
-        let wanted = Columns::new(19, 27);
+        let wanted = Columns::with_thread(19, 27, 38);
         save_to(&path, wanted).unwrap();
         assert_eq!(load_from(&path), wanted);
         let dir = path.parent().unwrap();
         assert_eq!(file_path_in(dir), path);
         assert!(std::fs::metadata(&path).unwrap().len() < 64);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_layout_files_get_the_default_thread_width_and_thread_splits_clamp() {
+        assert_eq!(
+            parse("networks 19\nconversations 27\n").unwrap(),
+            Columns::with_thread(19, 27, THREAD_DEFAULT)
+        );
+        assert_eq!(thread_split(100, Columns::with_thread(14, 32, 44)), (56, 44, false));
+        assert_eq!(thread_split(100, Columns::with_thread(14, 32, 500)), (20, 80, false));
+        assert_eq!(thread_split(100, Columns::with_thread(14, 32, 2)), (80, 20, false));
+        assert_eq!(thread_split(39, Columns::with_thread(14, 32, 44)), (0, 39, true));
     }
 
     #[test]

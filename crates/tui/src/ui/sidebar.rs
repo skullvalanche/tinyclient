@@ -2015,6 +2015,7 @@ mod tests {
         app.open = Some(OpenConversation {
             key: discord.key.clone(),
             row: discord,
+            root: None,
             messages: Vec::new(),
             last_read: None,
             older: false,

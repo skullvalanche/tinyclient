@@ -11,7 +11,7 @@ mod format;
 #[allow(dead_code)]
 mod mention;
 
-use crate::app::{App, OpenConversation, Tag};
+use crate::app::{App, FocusPane, OpenConversation, Tag};
 use crate::keys::ComposerAction;
 use crate::text;
 use crate::ui;
@@ -204,6 +204,10 @@ impl Composer {
 
     pub(crate) fn is_focused_for(&self, key: &Key) -> bool {
         self.focused && self.active.as_ref() == Some(key)
+    }
+
+    pub(crate) fn active_key(&self) -> Option<&Key> {
+        self.active.as_ref()
     }
 
     pub(crate) fn has_confirm(&self) -> bool {
@@ -443,7 +447,7 @@ fn wire_and_spans(
 
 impl App {
     fn ensure_composer_key(&mut self) -> Option<Key> {
-        let key = self.open.as_ref()?.key.clone();
+        let key = self.active_key()?;
         if self.composer.active.as_ref() != Some(&key) {
             self.composer.open(key.clone());
         }
@@ -452,7 +456,11 @@ impl App {
 
     fn composer_width(&self) -> usize {
         let panes = ui::panes_for(self);
-        let inner = ui::inner(panes.composer);
+        let rect = match self.effective_focus_pane() {
+            FocusPane::Conversation => panes.composer,
+            FocusPane::Thread => panes.thread_composer,
+        };
+        let inner = ui::inner(rect);
         usize::from(inner.width).max(1)
     }
 
@@ -504,13 +512,12 @@ impl App {
             .map(crate::ui::picker::custom_from_item)
             .collect();
         self.composer.customs.insert(account.clone(), customs);
-        let Some(open) = &self.open else {
+        let Some(key) = self.active_key() else {
             return false;
         };
-        if open.key.account() != *account || !self.composer.is_focused_for(&open.key) {
+        if key.account() != *account || !self.composer.is_focused_for(&key) {
             return false;
         }
-        let key = open.key.clone();
         self.recompute_completion(&key);
         true
     }
@@ -524,16 +531,7 @@ impl App {
     }
 
     pub(crate) fn selected_message(&self) -> Option<&Message> {
-        let open = self.open.as_ref()?;
-        if open.messages.is_empty() {
-            return None;
-        }
-        if let Some(id) = self.picker.selected_message_id(&open.key) {
-            if let Some(message) = open.messages.iter().find(|message| message.id == id) {
-                return Some(message);
-            }
-        }
-        open.messages.last()
+        selected_message_in_pane(self, self.active_pane()?)
     }
 
     pub(crate) fn focus_composer(&mut self, _now: Instant) -> bool {
@@ -602,8 +600,7 @@ impl App {
             }
             crate::ui::picker::Picked::Pick(pick) => {
                 let title = self
-                    .open
-                    .as_ref()
+                    .active_pane()
                     .map(|open| {
                         if open.row.title.trim().is_empty() {
                             "(untitled)".to_owned()
@@ -730,10 +727,9 @@ impl App {
                 pick,
                 ..
             } => {
-                if self
-                    .open
-                    .as_ref()
-                    .is_none_or(|open| open.key != conversation)
+                if !self
+                    .active_key()
+                    .is_some_and(|key| key == conversation)
                 {
                     return true;
                 }
@@ -821,9 +817,7 @@ impl App {
             return false;
         }
         let Some(message) = self
-            .open
-            .as_ref()
-            .filter(|open| open.key == *key)
+            .pane_for_key(key)
             .and_then(|open| open.messages.iter().rev().find(|message| editable(message)))
             .cloned()
         else {
@@ -917,7 +911,7 @@ impl App {
             .filter(|message| matches!(message.state, SendState::Failed { .. }))
             .cloned()
             .or_else(|| {
-                self.open.as_ref().and_then(|open| {
+                self.pane_for_key(&key).and_then(|open| {
                     open.messages
                         .iter()
                         .rev()
@@ -1212,8 +1206,8 @@ impl App {
         }
     }
 
-    fn mention_rows(&self, trigger: &mention::Trigger) -> Vec<MentionRow> {
-        let Some(open) = &self.open else {
+    fn mention_rows(&self, trigger: &mention::Trigger, key: &Key) -> Vec<MentionRow> {
+        let Some(open) = self.pane_for_key(key) else {
             return Vec::new();
         };
         let mut rows: Vec<MentionRow> = Vec::new();
@@ -1375,7 +1369,7 @@ impl App {
         if completion.is_none() {
             if let Some(trigger) = mention_found.clone() {
                 if dismissed_mention != Some(trigger.start) {
-                    let rows = self.mention_rows(&trigger);
+                    let rows = self.mention_rows(&trigger, key);
                     if !rows.is_empty() {
                         completion = Some(Completion::Mention {
                             trigger,
@@ -1709,10 +1703,11 @@ impl App {
     }
 
     pub(crate) fn composer_delete_succeeded(&mut self, conversation: &Key, message_id: &str) {
-        if self
-            .open
-            .as_ref()
-            .is_some_and(|open| open.key == *conversation)
+        if self.open.as_ref().is_some_and(|open| open.key == *conversation)
+            || self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.pane.key == *conversation)
         {
             self.picker.clear_selection_of(message_id);
         }
@@ -1734,38 +1729,59 @@ pub fn status_hint() -> &'static str {
     "Enter send  Shift+Enter newline  Esc done  Ctrl+O emoji  Ctrl+K palette  Ctrl+C quit"
 }
 
-fn draw_block(app: &App, area: Rect) -> (Block<'static>, Option<Key>) {
-    let Some(open) = app.open.as_ref() else {
-        return (Block::bordered().title(" Composer "), None);
+fn draw_block(app: &App, area: Rect, key: Option<&Key>, thread: bool) -> Block<'static> {
+    let Some(key) = key else {
+        let name = if thread { "Thread composer" } else { "Composer" };
+        return Block::bordered().title(format!(" {name} "));
     };
-    let conversation = if open.row.title.trim().is_empty() {
+    let pane = app.pane_for_key(key);
+    let conversation = pane.map_or("", |pane| pane.row.title.as_str());
+    let conversation = if conversation.trim().is_empty() {
         "(untitled)"
     } else {
-        open.row.title.as_str()
+        conversation
     };
-    let title = text::truncate(
-        &format!(" Composer · {conversation} "),
-        usize::from(area.width).saturating_sub(2).max(1),
+    let name = if thread { "Thread composer" } else { "Composer" };
+    let focused = app.composer.is_focused_for(key);
+    let title = format!(
+        " {}{name} · {conversation} ",
+        if focused { "[focused] " } else { "" }
     );
+    let title = text::truncate(&title, usize::from(area.width).saturating_sub(2).max(1));
     let account = text::truncate(
-        &format!(" Sending as {} ", account_label(app, &open.key)),
+        &format!(" Sending as {} ", account_label(app, key)),
         usize::from(area.width).saturating_sub(2).max(1),
     );
-    (
-        Block::bordered().title(title).title_bottom(account),
-        Some(open.key.clone()),
-    )
+    Block::bordered().title(title).title_bottom(account)
 }
 
 pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
-    let (block, key) = draw_block(app, area);
+    let key = app.open.as_ref().map(|open| open.key.clone());
+    draw_for(frame, app, area, key, false);
+}
+
+pub fn draw_thread(frame: &mut Frame, app: &App, area: Rect) {
+    let key = app.thread.as_ref().map(|thread| thread.pane.key.clone());
+    draw_for(frame, app, area, key, true);
+}
+
+fn confirm_conversation(confirm: &Confirm) -> &Key {
+    match confirm {
+        Confirm::Delete { conversation, .. }
+        | Confirm::Discard { conversation, .. }
+        | Confirm::Pick { conversation, .. } => conversation,
+    }
+}
+
+fn draw_for(frame: &mut Frame, app: &App, area: Rect, key: Option<Key>, thread: bool) {
+    let block = draw_block(app, area, key.as_ref(), thread);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
     let width = usize::from(inner.width);
-    let Some(open) = app.open.as_ref() else {
+    let Some(key) = key else {
         frame.render_widget(
             Paragraph::new(text::truncate(
                 "Choose a conversation, then read it.",
@@ -1776,11 +1792,15 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         );
         return;
     };
-    let Some(key) = key else {
+    let Some(pane) = app.pane_for_key(&key) else {
         return;
     };
-    if let Some(confirm) = &app.composer.confirm {
-        draw_confirm(frame, confirm, inner);
+    if app.composer.confirm.as_ref().is_some_and(|confirm| {
+        confirm_conversation(confirm) == &key
+    }) {
+        if let Some(confirm) = &app.composer.confirm {
+            draw_confirm(frame, confirm, inner);
+        }
         return;
     }
     let Some(entry) = app.composer.entries.get(&key) else {
@@ -1796,7 +1816,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     };
     let focused = app.composer.is_focused_for(&key);
     if !focused {
-        draw_unfocused(frame, app, open, entry, inner);
+        draw_unfocused(frame, app, pane, entry, inner);
         return;
     }
     let customs = app
@@ -1805,7 +1825,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         .get(&key.account())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    draw_focused(frame, open, entry, key, customs, inner, area);
+    draw_focused(frame, pane, entry, key, customs, inner, area);
 }
 
 fn draw_confirm(frame: &mut Frame, confirm: &Confirm, inner: Rect) {
@@ -1842,17 +1862,30 @@ fn draw_confirm(frame: &mut Frame, confirm: &Confirm, inner: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn selected_message_in_pane<'a>(app: &App, pane: &'a OpenConversation) -> Option<&'a Message> {
+    let display = crate::ui::messages::display_messages(pane);
+    if display.is_empty() {
+        return None;
+    }
+    if let Some(id) = app.picker.selected_message_id(&pane.key) {
+        if let Some(message) = display.iter().find(|message| message.id == id) {
+            return Some(*message);
+        }
+    }
+    display.last().copied()
+}
+
 fn draw_unfocused(
     frame: &mut Frame,
     app: &App,
-    _open: &OpenConversation,
+    open: &OpenConversation,
     entry: &Entry,
     inner: Rect,
 ) {
     let width = usize::from(inner.width);
     let height = usize::from(inner.height);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Some(message) = app.selected_message() {
+    if let Some(message) = selected_message_in_pane(app, open) {
         let state = match &message.state {
             SendState::Sent if message.edited => " (edited)".to_owned(),
             SendState::Sent => String::new(),
@@ -1985,6 +2018,8 @@ fn draw_focused(
     if empty {
         let placeholder = if entry.reply.is_some() {
             "Write a reply…".to_owned()
+        } else if open.root.is_some() {
+            "Reply in thread…".to_owned()
         } else if start == 0 {
             format!("Message {}", open.row.title)
         } else {

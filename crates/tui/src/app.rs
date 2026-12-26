@@ -17,9 +17,9 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use protocol::{
-    AccountKey, CatalogKind, Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key,
-    Keychain, Message, Network, NetworkStatus, Page, Request, Response, SendState, Typist,
-    Watching, AccountStatus, PAGE_LIMIT,
+    AccountKey, CatalogKind, Capabilities, Change, Conversation, ConversationKind, ErrorCode,
+    InboxCounts, InboxFilter, Key, Keychain, Message, Network, NetworkStatus, Page, Request,
+    Response, SendState, ThreadSummary, Typist, Watching, AccountStatus, PAGE_LIMIT,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -146,6 +146,7 @@ pub enum Tag {
     Search { seq: u64, network: bool },
     StartDirect { person: Key },
     MessagesAround { key: Key, message_id: String },
+    StartThread { parent: Key, root_id: String },
 }
 
 /// Every kind of input reaches `App::update` as one of these.
@@ -203,6 +204,8 @@ pub struct ActiveTypist {
 pub struct OpenConversation {
     pub key: Key,
     pub row: Conversation,
+    /// The root message shown above a thread's replies, and never one of `messages`.
+    pub root: Option<Message>,
     pub messages: Vec<Message>,
     pub last_read: Option<String>,
     /// The answer said chatd holds messages older than the oldest one here.
@@ -216,6 +219,21 @@ pub struct OpenConversation {
     /// The scroll offset from the bottom, in wrapped lines. 0 follows the newest message.
     pub offset_from_bottom: usize,
     pub typists: Vec<ActiveTypist>,
+}
+
+/// Which of the two reading panes has focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPane {
+    Conversation,
+    Thread,
+}
+
+#[derive(Debug)]
+pub struct ThreadPane {
+    /// The conversation the root message belongs to.
+    pub parent: Key,
+    /// The thread's own conversation, with `root` set and `messages` holding its replies.
+    pub pane: OpenConversation,
 }
 
 #[derive(Debug, Default)]
@@ -248,6 +266,7 @@ struct ColumnDrag {
     start_col: u16,
     start_networks: u16,
     start_conversations: u16,
+    start_thread: u16,
     moved: bool,
 }
 
@@ -268,6 +287,8 @@ pub struct App {
     pub inbox: InboxState,
     pub nav: crate::ui::sidebar::NavState,
     pub open: Option<OpenConversation>,
+    pub thread: Option<ThreadPane>,
+    pub focus_pane: FocusPane,
     pub composer: Composer,
     pub search: search::Palette,
     /// A one-line message from a refusal or a failed request, cleared on the next keypress.
@@ -302,6 +323,8 @@ impl App {
             inbox: InboxState::default(),
             nav: crate::ui::sidebar::NavState::default(),
             open: None,
+            thread: None,
+            focus_pane: FocusPane::Conversation,
             composer: Composer::new(),
             search: search::Palette::default(),
             notice: None,
@@ -334,11 +357,83 @@ impl App {
         }
     }
 
+    /// The pane whose keys, selection and composer are active. A thread that replaces the
+    /// conversation in a narrow terminal keeps the focus even if the conversation had it.
+    pub fn effective_focus_pane(&self) -> FocusPane {
+        if self.thread.is_some() && ui::panes_for(self).thread_replaces {
+            FocusPane::Thread
+        } else {
+            self.focus_pane
+        }
+    }
+
+    pub fn active_pane(&self) -> Option<&OpenConversation> {
+        match self.effective_focus_pane() {
+            FocusPane::Thread => self.thread.as_ref().map(|thread| &thread.pane),
+            FocusPane::Conversation => self.open.as_ref(),
+        }
+        .or_else(|| self.open.as_ref())
+    }
+
+    pub fn active_key(&self) -> Option<Key> {
+        self.active_pane().map(|pane| pane.key.clone())
+    }
+
+    pub(crate) fn pane_for_key(&self, key: &Key) -> Option<&OpenConversation> {
+        if self.open.as_ref().is_some_and(|pane| pane.key == *key) {
+            return self.open.as_ref();
+        }
+        self.thread
+            .as_ref()
+            .filter(|thread| thread.pane.key == *key)
+            .map(|thread| &thread.pane)
+    }
+
+    pub(crate) fn pane_for_key_mut(&mut self, key: &Key) -> Option<&mut OpenConversation> {
+        if self.open.as_ref().is_some_and(|pane| pane.key == *key) {
+            return self.open.as_mut();
+        }
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.pane.key == *key)
+        {
+            return self.thread.as_mut().map(|thread| &mut thread.pane);
+        }
+        None
+    }
+
+    /// Switches which pane owns the keyboard and parks the composer with that pane.
+    fn set_focus_pane(&mut self, pane: FocusPane, now: Instant) -> bool {
+        if pane == FocusPane::Thread && self.thread.is_none() {
+            return false;
+        }
+        let pane = if pane == FocusPane::Conversation
+            && self.thread.is_some()
+            && ui::panes_for(self).thread_replaces
+        {
+            FocusPane::Thread
+        } else {
+            pane
+        };
+        if self.focus_pane == pane {
+            return false;
+        }
+        self.focus_pane = pane;
+        if let Some(key) = self.active_key() {
+            if self.composer.active_key() != Some(&key) {
+                self.composer.open(key);
+            }
+        }
+        self.mark_watch_dirty(now);
+        true
+    }
+
     pub fn key_context(&self) -> KeyContext {
         if self.picker.is_open() {
             KeyContext::Picker
-        } else if let Some(open) = &self.open {
-            if self.composer.is_focused_for(&open.key) {
+        } else if let Some(pane) = self.active_pane() {
+            if self.composer.is_focused_for(&pane.key) {
                 KeyContext::Composer
             } else {
                 KeyContext::Conversation
@@ -431,14 +526,51 @@ impl App {
         }
     }
 
-    fn message_dims(&self) -> Option<(usize, usize)> {
+    fn message_dims_for_pane(&self, pane: FocusPane) -> Option<(usize, usize)> {
         let panes = ui::panes_for(self);
         if panes.too_small {
             return None;
         }
-        let inner = ui::inner(panes.messages);
+        let rect = match pane {
+            FocusPane::Conversation => {
+                if self.thread.is_some() && panes.thread_replaces {
+                    return None;
+                }
+                panes.messages
+            }
+            FocusPane::Thread => {
+                if self.thread.is_none() {
+                    return None;
+                }
+                panes.thread_messages
+            }
+        };
+        let inner = ui::inner(rect);
         (inner.width > 0 && inner.height > 0)
             .then_some((usize::from(inner.width), usize::from(inner.height)))
+    }
+
+    fn message_dims(&self) -> Option<(usize, usize)> {
+        self.message_dims_for_pane(FocusPane::Conversation)
+    }
+
+    fn active_message_dims(&self) -> Option<(usize, usize)> {
+        self.message_dims_for_pane(self.effective_focus_pane())
+            .or_else(|| self.message_dims())
+    }
+
+    fn pane_target_by_key(&self, key: &Key) -> Option<FocusPane> {
+        if self.open.as_ref().is_some_and(|pane| pane.key == *key) {
+            Some(FocusPane::Conversation)
+        } else if self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.pane.key == *key)
+        {
+            Some(FocusPane::Thread)
+        } else {
+            None
+        }
     }
 
     fn is_active(&self, now: Instant) -> bool {
@@ -472,7 +604,7 @@ impl App {
         let readable = !self.picker.is_open() && !self.search.open;
         let focused = self.focus == FocusState::Focused && readable;
         Watching {
-            conversation: self.open.as_ref().map(|pane| pane.key.clone()),
+            conversation: self.active_key(),
             people: Vec::new(),
             members: None,
             space: crate::ui::sidebar::watched_space(self),
@@ -669,7 +801,10 @@ impl App {
                 }
             }
             KeyAction::Back => {
-                if self.open.take().is_some() {
+                if self.thread.is_some() {
+                    self.close_thread(now) || dirty
+                } else if self.open.take().is_some() {
+                    self.focus_pane = FocusPane::Conversation;
                     self.composer.leave();
                     let _ = self.read.in_flight.take();
                     self.mark_watch_dirty(now);
@@ -756,11 +891,11 @@ impl App {
             KeyAction::BrowseSpaces => self.nav_browse_spaces(now) || dirty,
             KeyAction::BrowseThreads => self.nav_browse_threads(now) || dirty,
             KeyAction::ScrollUp(step) => {
-                let lines = ui::step_lines(step, self.message_dims().map_or(1, |(_, h)| h));
+                let lines = ui::step_lines(step, self.active_message_dims().map_or(1, |(_, h)| h));
                 self.scroll_messages_up(lines, now) || dirty
             }
             KeyAction::ScrollDown(step) => {
-                let lines = ui::step_lines(step, self.message_dims().map_or(1, |(_, h)| h));
+                let lines = ui::step_lines(step, self.active_message_dims().map_or(1, |(_, h)| h));
                 self.scroll_messages_down(lines, now) || dirty
             }
             KeyAction::ScrollTop => self.scroll_messages_top(now) || dirty,
@@ -780,6 +915,22 @@ impl App {
             KeyAction::OpenReactions => ui::picker::open_for_reactions(self) || dirty,
             KeyAction::OpenPalette => search::open(self) || dirty,
             KeyAction::OpenComposerPicker => self.open_composer_picker() || self.notice.is_some() || dirty,
+            KeyAction::OpenThread => self.open_thread_for_selected(now) || dirty,
+            KeyAction::SwitchPane => {
+                if self.thread.is_some() {
+                    let next = match self.effective_focus_pane() {
+                        FocusPane::Conversation => FocusPane::Thread,
+                        FocusPane::Thread => FocusPane::Conversation,
+                    };
+                    let switched = self.set_focus_pane(next, now);
+                    if switched {
+                        self.focus_composer(now);
+                    }
+                    switched || dirty
+                } else {
+                    dirty
+                }
+            }
             KeyAction::None => dirty,
         }
     }
@@ -814,7 +965,9 @@ impl App {
             let after = ui::panes_for(self);
             return before.networks.width != after.networks.width
                 || before.conversations.width != after.conversations.width
-                || before.messages.width != after.messages.width;
+                || before.messages.width != after.messages.width
+                || before.thread.width != after.thread.width
+                || before.thread_replaces != after.thread_replaces;
         }
         self.last_border_click = Some((divider, now));
         let panes = ui::panes_for(self);
@@ -823,6 +976,7 @@ impl App {
             start_col: col,
             start_networks: panes.networks.width,
             start_conversations: panes.conversations.width,
+            start_thread: panes.thread.width,
             moved: false,
         });
         false
@@ -837,23 +991,34 @@ impl App {
         let start = match drag.divider {
             ui::Divider::Networks => drag.start_networks,
             ui::Divider::Conversations => drag.start_conversations,
+            ui::Divider::Thread => drag.start_thread,
         };
-        let target = (i32::from(start) + delta).clamp(0, i32::from(u16::MAX)) as u16;
+        let target = match drag.divider {
+            ui::Divider::Thread => (i32::from(start) - delta).clamp(0, i32::from(u16::MAX)) as u16,
+            _ => (i32::from(start) + delta).clamp(0, i32::from(u16::MAX)) as u16,
+        };
         let mut next = self.columns;
         match drag.divider {
             ui::Divider::Networks => next.networks = target,
             ui::Divider::Conversations => next.conversations = target,
+            ui::Divider::Thread => next.thread = target,
         }
         let widths = crate::columns::widths(self.width, next);
         match drag.divider {
             ui::Divider::Networks => next.networks = widths.0,
             ui::Divider::Conversations => next.conversations = widths.1,
+            ui::Divider::Thread => {
+                let (_, thread_w, _) = crate::columns::thread_split(widths.2, next);
+                next.thread = thread_w;
+            }
         }
         let before = ui::panes_for(self);
-        let after = ui::panes_with(self.width, self.height, next);
+        let after = ui::panes_with_thread(self.width, self.height, next, self.thread.is_some());
         let changed = before.networks.width != after.networks.width
             || before.conversations.width != after.conversations.width
-            || before.messages.width != after.messages.width;
+            || before.messages.width != after.messages.width
+            || before.thread.width != after.thread.width
+            || before.thread_replaces != after.thread_replaces;
         if !changed {
             return false;
         }
@@ -943,7 +1108,8 @@ impl App {
             }
             return dirty;
         }
-        if point_in(panes.messages, col, row) {
+        if !panes.thread_replaces && point_in(panes.messages, col, row) {
+            self.set_focus_pane(FocusPane::Conversation, now);
             match ui::messages::click_target(self, panes.messages, col, row) {
                 Some(ui::messages::MessageClick::Spoiler) => {
                     if !self.show_spoilers {
@@ -969,11 +1135,58 @@ impl App {
                     }
                     return dirty;
                 }
+                Some(ui::messages::MessageClick::Thread(message_id)) => {
+                    let root = self.open.as_ref().and_then(|open| {
+                        open.messages
+                            .iter()
+                            .find(|message| message.id == message_id)
+                            .cloned()
+                    });
+                    return self.open_thread_for_message(root, now) || dirty;
+                }
                 None => return dirty,
             }
         }
-        if point_in(panes.composer, col, row) {
+        if point_in(panes.thread_messages, col, row) && self.thread.is_some() {
+            self.set_focus_pane(FocusPane::Thread, now);
+            let Some(thread) = &self.thread else {
+                return dirty;
+            };
+            let key = thread.pane.key.clone();
+            match ui::messages::click_target_pane(self, &thread.pane, panes.thread_messages, col, row) {
+                Some(ui::messages::MessageClick::Spoiler) => {
+                    if !self.show_spoilers {
+                        self.show_spoilers = true;
+                        return true;
+                    }
+                    return dirty;
+                }
+                Some(ui::messages::MessageClick::Reaction {
+                    message_id,
+                    reaction,
+                }) => {
+                    let picked = picked_for_reaction(&reaction);
+                    let changed =
+                        ui::picker::apply_reaction_choice(self, &message_id, picked);
+                    return changed || dirty;
+                }
+                Some(ui::messages::MessageClick::Select(message_id)) => {
+                    let changed = self.picker.select_message(&key, message_id);
+                    return changed || dirty;
+                }
+                Some(ui::messages::MessageClick::Thread(_)) | None => return dirty,
+            }
+        }
+        if !panes.thread_replaces && point_in(panes.composer, col, row) {
             if self.open.is_some() && !self.composer.has_confirm() {
+                self.set_focus_pane(FocusPane::Conversation, now);
+                return self.focus_composer(now) || dirty;
+            }
+            return dirty;
+        }
+        if self.thread.is_some() && point_in(panes.thread_composer, col, row) {
+            if !self.composer.has_confirm() {
+                self.set_focus_pane(FocusPane::Thread, now);
                 return self.focus_composer(now) || dirty;
             }
             return dirty;
@@ -1021,11 +1234,19 @@ impl App {
             };
             return changed || dirty;
         }
-        if point_in(panes.messages, col, row) {
+        if point_in(panes.thread_messages, col, row) && self.thread.is_some() {
             let changed = if delta < 0 {
-                self.scroll_messages_up(WHEEL_LINES, now)
+                self.scroll_pane_up(FocusPane::Thread, WHEEL_LINES, now)
             } else {
-                self.scroll_messages_down(WHEEL_LINES, now)
+                self.scroll_pane_down(FocusPane::Thread, WHEEL_LINES, now)
+            };
+            return changed || dirty;
+        }
+        if !panes.thread_replaces && point_in(panes.messages, col, row) {
+            let changed = if delta < 0 {
+                self.scroll_pane_up(FocusPane::Conversation, WHEEL_LINES, now)
+            } else {
+                self.scroll_pane_down(FocusPane::Conversation, WHEEL_LINES, now)
             };
             return changed || dirty;
         }
@@ -1059,6 +1280,14 @@ impl App {
         self.height = height;
         self.picker.on_resize(width, height);
         self.clamp_inbox_scroll();
+        if self.thread.is_some() && ui::panes_for(self).thread_replaces {
+            self.focus_pane = FocusPane::Thread;
+            if let Some(key) = self.active_key() {
+                if self.composer.active_key() != Some(&key) {
+                    self.composer.open(key);
+                }
+            }
+        }
         self.clamp_open_scroll();
         self.nav_resize(now);
         self.mark_watch_dirty(now);
@@ -1118,6 +1347,10 @@ impl App {
                         .open
                         .as_ref()
                         .is_some_and(|pane| pane.key == conversation)
+                    || self
+                        .thread
+                        .as_ref()
+                        .is_some_and(|thread| thread.pane.key == conversation)
                     || self.nav_has_conversation(&conversation);
                 if known {
                     self.ask(
@@ -1137,14 +1370,16 @@ impl App {
             Change::Messages { conversation } => {
                 let mut request = false;
                 let mut changed = false;
-                if let Some(open) = &mut self.open {
-                    if open.key == conversation {
-                        changed = true;
-                        if open.loading_newest {
-                            open.refresh_newest = true;
-                        } else {
-                            open.loading_newest = true;
-                            request = true;
+                for target in [FocusPane::Conversation, FocusPane::Thread] {
+                    if let Some(pane) = self.pane_for_target_mut(target) {
+                        if pane.key == conversation {
+                            changed = true;
+                            if pane.loading_newest {
+                                pane.refresh_newest = true;
+                            } else {
+                                pane.loading_newest = true;
+                                request = true;
+                            }
                         }
                     }
                 }
@@ -1166,16 +1401,19 @@ impl App {
                 conversation,
                 typists,
             } => {
-                if let Some(open) = &mut self.open {
-                    if open.key == conversation {
-                        let active = active_typists(typists, now);
-                        if open.typists != active {
-                            open.typists = active;
-                            return true;
+                let mut changed = false;
+                for target in [FocusPane::Conversation, FocusPane::Thread] {
+                    if let Some(pane) = self.pane_for_target_mut(target) {
+                        if pane.key == conversation {
+                            let active = active_typists(typists.clone(), now);
+                            if pane.typists != active {
+                                pane.typists = active;
+                                changed = true;
+                            }
                         }
                     }
                 }
-                false
+                changed
             }
             Change::Spaces { account } => self.nav_changes_spaces(&account, now),
             Change::Folders { account } => self.nav_changes_folders(&account, now),
@@ -1195,14 +1433,16 @@ impl App {
                 self.read.last_sent.remove(&key);
             }
         }
-        let mut request_key = None;
-        if let Some(open) = &mut self.open {
-            open.loading_older = false;
-            open.loading_newest = true;
-            open.refresh_newest = false;
-            request_key = Some(open.key.clone());
+        let mut request_keys = Vec::new();
+        for target in [FocusPane::Conversation, FocusPane::Thread] {
+            if let Some(pane) = self.pane_for_target_mut(target) {
+                pane.loading_older = false;
+                pane.loading_newest = true;
+                pane.refresh_newest = false;
+                request_keys.push(pane.key.clone());
+            }
         }
-        if let Some(key) = request_key {
+        for key in request_keys {
             self.ask(
                 Tag::MessagesNewest { key: key.clone() },
                 Request::Messages {
@@ -1318,11 +1558,14 @@ impl App {
 
     pub(crate) fn open_conversation(&mut self, row: Conversation, now: Instant) {
         let key = row.key.clone();
+        self.thread = None;
+        self.focus_pane = FocusPane::Conversation;
         self.composer.open(key.clone());
         self.picker.clear_selection();
         self.open = Some(OpenConversation {
             key: key.clone(),
             row,
+            root: None,
             messages: Vec::new(),
             last_read: None,
             older: false,
@@ -1391,155 +1634,369 @@ impl App {
         }
     }
 
-    fn message_line_count(&self) -> usize {
-        let width = self.message_dims().map_or(1, |(w, _)| w);
-        self.open.as_ref().map_or(0, |pane| {
-            let opts = messages::LayoutOptions {
-                show_spoilers: self.show_spoilers,
-                media: Some(&self.media),
-                account: Some(pane.key.account()),
-            };
-            messages::line_count_with(pane, width, unix_now(), &opts)
-        })
+    fn close_thread(&mut self, now: Instant) -> bool {
+        if self.thread.take().is_some() {
+            self.focus_pane = FocusPane::Conversation;
+            let _ = self.read.in_flight.take();
+            if let Some(open) = &self.open {
+                self.composer.open(open.key.clone());
+            }
+            self.notice = None;
+            self.mark_watch_dirty(now);
+            true
+        } else {
+            false
+        }
     }
 
-    fn max_message_offset(&self) -> usize {
-        let Some((_, height)) = self.message_dims() else {
+    fn account_capabilities(&self, key: &Key) -> Capabilities {
+        self.accounts
+            .iter()
+            .find(|account| account.key == key.account())
+            .map(|account| account.can)
+            .unwrap_or_default()
+    }
+
+    /// Opens the thread of the selected message when there is one, or starts one where the
+    /// desktop client allows it.
+    fn open_thread_for_selected(&mut self, now: Instant) -> bool {
+        if self.effective_focus_pane() == FocusPane::Thread && self.thread.is_some() {
+            self.notice = Some("A thread does not open inside a thread.".to_owned());
+            return true;
+        }
+        let message = self.selected_message().cloned();
+        self.open_thread_for_message(message, now)
+    }
+
+    fn open_thread_for_message(&mut self, message: Option<Message>, now: Instant) -> bool {
+        let Some(open) = &self.open else {
+            return false;
+        };
+        let parent_key = open.key.clone();
+        let parent_kind = open.row.kind;
+        let Some(message) = message else {
+            self.notice = Some("Select a message to open its thread.".to_owned());
+            return true;
+        };
+        if message.state == SendState::Sent {
+            if let Some(thread) = message.thread.as_ref() {
+                let id = thread.id.clone();
+                self.open_thread_pane(message, id, now);
+                return true;
+            }
+        }
+        let caps = self.account_capabilities(&parent_key);
+        if starts_thread(&message, &caps, parent_kind) {
+            if parent_key.network == Network::Discord {
+                let root_id = message.id.clone();
+                self.notice = None;
+                self.ask(
+                    Tag::StartThread {
+                        parent: parent_key.clone(),
+                        root_id: root_id.clone(),
+                    },
+                    Request::StartThread {
+                        conversation: parent_key,
+                        message: Some(root_id),
+                        name: String::new(),
+                        private: false,
+                        auto_archive_minutes: None,
+                        first_message: String::new(),
+                    },
+                );
+                return true;
+            }
+            if let Some(key) = derived_thread_key(&parent_key, parent_kind, &message) {
+                self.open_thread_pane(message, key.id, now);
+                return true;
+            }
+        }
+        self.notice = Some("This message can't start a thread.".to_owned());
+        true
+    }
+
+    fn open_thread_pane(&mut self, mut root: Message, thread_id: String, now: Instant) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let parent_key = open.key.clone();
+        let mut row = open.row.clone();
+        let thread_key = Key {
+            id: thread_id,
+            ..parent_key.clone()
+        };
+        if root.thread.is_none() {
+            let summary = ThreadSummary {
+                id: thread_key.id.clone(),
+                replies: 0,
+                last: 0,
+                participants: Vec::new(),
+                unread: 0,
+            };
+            root.thread = Some(summary.clone());
+            if let Some(open) = &mut self.open {
+                if let Some(message) = open
+                    .messages
+                    .iter_mut()
+                    .find(|message| message.id == root.id && message.thread.is_none())
+                {
+                    message.thread = Some(summary);
+                }
+            }
+        }
+        row.key = thread_key.clone();
+        row.kind = ConversationKind::Thread;
+        let pane = OpenConversation {
+            key: thread_key.clone(),
+            row,
+            root: Some(root),
+            messages: Vec::new(),
+            last_read: None,
+            older: false,
+            newer: false,
+            loaded: false,
+            loading_newest: true,
+            refresh_newest: false,
+            loading_older: false,
+            offset_from_bottom: 0,
+            typists: Vec::new(),
+        };
+        self.thread = Some(ThreadPane {
+            parent: parent_key,
+            pane,
+        });
+        self.focus_pane = FocusPane::Thread;
+        self.composer.open(thread_key.clone());
+        self.notice = None;
+        self.mark_watch_dirty(now);
+        self.ask(
+            Tag::MessagesNewest {
+                key: thread_key.clone(),
+            },
+            Request::Messages {
+                conversation: thread_key.clone(),
+                page: Page::Newest,
+                limit: PAGE_LIMIT,
+            },
+        );
+        self.ask(
+            Tag::Reactions {
+                conversation: thread_key.clone(),
+            },
+            Request::Reactions {
+                conversation: thread_key,
+            },
+        );
+    }
+
+    fn pane_line_count(&self, pane: &OpenConversation, width: usize) -> usize {
+        let opts = messages::LayoutOptions {
+            show_spoilers: self.show_spoilers,
+            media: Some(&self.media),
+            account: Some(pane.key.account()),
+        };
+        messages::line_count_with(pane, width, unix_now(), &opts)
+    }
+
+    fn pane_for_target(&self, target: FocusPane) -> Option<&OpenConversation> {
+        match target {
+            FocusPane::Conversation => self.open.as_ref(),
+            FocusPane::Thread => self.thread.as_ref().map(|thread| &thread.pane),
+        }
+    }
+
+    fn pane_for_target_mut(&mut self, target: FocusPane) -> Option<&mut OpenConversation> {
+        match target {
+            FocusPane::Conversation => self.open.as_mut(),
+            FocusPane::Thread => self.thread.as_mut().map(|thread| &mut thread.pane),
+        }
+    }
+
+    fn max_offset_for(&self, target: FocusPane) -> usize {
+        let Some((width, height)) = self.message_dims_for_pane(target) else {
             return 0;
         };
-        self.message_line_count().saturating_sub(height)
+        self.pane_for_target(target)
+            .map_or(0, |pane| self.pane_line_count(pane, width))
+            .saturating_sub(height)
     }
 
     fn clamp_open_scroll(&mut self) {
-        let max_offset = self.max_message_offset();
-        if let Some(open) = &mut self.open {
-            open.offset_from_bottom = open.offset_from_bottom.min(max_offset);
+        for target in [FocusPane::Conversation, FocusPane::Thread] {
+            let max_offset = self.max_offset_for(target);
+            if let Some(pane) = self.pane_for_target_mut(target) {
+                pane.offset_from_bottom = pane.offset_from_bottom.min(max_offset);
+            }
         }
     }
 
-    fn scroll_messages_up(&mut self, lines: usize, now: Instant) -> bool {
-        let max_offset = self.max_message_offset();
-        let Some(open) = &mut self.open else {
+    fn scroll_pane_up(&mut self, target: FocusPane, lines: usize, now: Instant) -> bool {
+        let max_offset = self.max_offset_for(target);
+        let Some(pane) = self.pane_for_target_mut(target) else {
             return false;
         };
-        let before = open.offset_from_bottom;
-        open.offset_from_bottom = open
+        let before = pane.offset_from_bottom;
+        pane.offset_from_bottom = pane
             .offset_from_bottom
             .saturating_add(lines)
             .min(max_offset);
-        let changed = open.offset_from_bottom != before;
-        self.maybe_load_older();
+        let key = pane.key.clone();
+        let changed = pane.offset_from_bottom != before;
+        self.maybe_load_older_for_key(&key);
         self.maybe_mark_read(now);
         changed
+    }
+
+    fn scroll_pane_down(&mut self, target: FocusPane, lines: usize, now: Instant) -> bool {
+        let Some(pane) = self.pane_for_target_mut(target) else {
+            return false;
+        };
+        let before = pane.offset_from_bottom;
+        pane.offset_from_bottom = pane.offset_from_bottom.saturating_sub(lines);
+        let changed = pane.offset_from_bottom != before;
+        self.maybe_mark_read(now);
+        changed
+    }
+
+    fn scroll_pane_top(&mut self, target: FocusPane, now: Instant) -> bool {
+        let max_offset = self.max_offset_for(target);
+        let Some(pane) = self.pane_for_target_mut(target) else {
+            return false;
+        };
+        let changed = pane.offset_from_bottom != max_offset;
+        pane.offset_from_bottom = max_offset;
+        let key = pane.key.clone();
+        self.maybe_load_older_for_key(&key);
+        self.maybe_mark_read(now);
+        changed
+    }
+
+    fn scroll_pane_bottom(&mut self, target: FocusPane, now: Instant) -> bool {
+        let Some(pane) = self.pane_for_target_mut(target) else {
+            return false;
+        };
+        let changed = pane.offset_from_bottom != 0;
+        pane.offset_from_bottom = 0;
+        self.maybe_mark_read(now);
+        changed
+    }
+
+    fn scroll_messages_up(&mut self, lines: usize, now: Instant) -> bool {
+        self.scroll_pane_up(self.effective_focus_pane(), lines, now)
     }
 
     fn scroll_messages_down(&mut self, lines: usize, now: Instant) -> bool {
-        let Some(open) = &mut self.open else {
-            return false;
-        };
-        let before = open.offset_from_bottom;
-        open.offset_from_bottom = open.offset_from_bottom.saturating_sub(lines);
-        let changed = open.offset_from_bottom != before;
-        self.maybe_mark_read(now);
-        changed
+        self.scroll_pane_down(self.effective_focus_pane(), lines, now)
     }
 
     fn scroll_messages_top(&mut self, now: Instant) -> bool {
-        let max_offset = self.max_message_offset();
-        let Some(open) = &mut self.open else {
-            return false;
-        };
-        let changed = open.offset_from_bottom != max_offset;
-        open.offset_from_bottom = max_offset;
-        self.maybe_load_older();
-        self.maybe_mark_read(now);
-        changed
+        self.scroll_pane_top(self.effective_focus_pane(), now)
     }
 
     fn scroll_messages_bottom(&mut self, now: Instant) -> bool {
-        let Some(open) = &mut self.open else {
-            return false;
-        };
-        let changed = open.offset_from_bottom != 0;
-        open.offset_from_bottom = 0;
-        self.maybe_mark_read(now);
-        changed
+        self.scroll_pane_bottom(self.effective_focus_pane(), now)
     }
 
     fn maybe_load_older(&mut self) {
-        let Some((width, height)) = self.message_dims() else {
+        if let Some(key) = self.active_key() {
+            self.maybe_load_older_for_key(&key);
+        }
+    }
+
+    fn maybe_load_older_for_key(&mut self, key: &Key) {
+        let Some(target) = self.pane_target_by_key(key) else {
             return;
         };
-        let mut oldest = None;
-        if let Some(open) = &mut self.open {
-            if !open.loaded || !open.older || open.loading_older || open.messages.is_empty() {
-                return;
-            }
-            let opts = messages::LayoutOptions {
-                show_spoilers: self.show_spoilers,
-                media: Some(&self.media),
-                account: Some(open.key.account()),
-            };
-            let total = messages::line_count_with(open, width, unix_now(), &opts);
-            let max_offset = total.saturating_sub(height);
-            if open.offset_from_bottom < max_offset.saturating_sub(2) {
-                return;
-            }
-            open.loading_older = true;
-            oldest = Some((open.key.clone(), open.messages[0].id.clone()));
+        let Some((width, height)) = self.message_dims_for_pane(target) else {
+            return;
+        };
+        let show_spoilers = self.show_spoilers;
+        let media = &self.media;
+        let pane = match target {
+            FocusPane::Conversation => self.open.as_mut(),
+            FocusPane::Thread => self.thread.as_mut().map(|thread| &mut thread.pane),
+        };
+        let Some(pane) = pane else {
+            return;
+        };
+        if !pane.loaded || !pane.older || pane.loading_older || pane.messages.is_empty() {
+            return;
         }
-        if let Some((key, id)) = oldest {
-            self.ask(
-                Tag::MessagesOlder {
-                    key: key.clone(),
-                    anchor: id.clone(),
-                },
-                Request::Messages {
-                    conversation: key,
-                    page: Page::Before { id },
-                    limit: PAGE_LIMIT,
-                },
-            );
+        let opts = messages::LayoutOptions {
+            show_spoilers,
+            media: Some(media),
+            account: Some(pane.key.account()),
+        };
+        let total = messages::line_count_with(pane, width, unix_now(), &opts);
+        let max_offset = total.saturating_sub(height);
+        if pane.offset_from_bottom < max_offset.saturating_sub(2) {
+            return;
         }
+        let root_id = pane.root.as_ref().map(|root| root.id.as_str());
+        let Some(first) = pane
+            .messages
+            .iter()
+            .find(|message| Some(message.id.as_str()) != root_id)
+        else {
+            return;
+        };
+        pane.loading_older = true;
+        let key = pane.key.clone();
+        let id = first.id.clone();
+        self.ask(
+            Tag::MessagesOlder {
+                key: key.clone(),
+                anchor: id.clone(),
+            },
+            Request::Messages {
+                conversation: key,
+                page: Page::Before { id },
+                limit: PAGE_LIMIT,
+            },
+        );
     }
 
     fn maybe_mark_read(&mut self, _now: Instant) {
         if self.focus != FocusState::Focused || self.read.in_flight.is_some() {
             return;
         }
-        // The palette and the picker cover the message pane, so what is "on screen" is not
+        // The palette and the picker cover the message panes, so what is "on screen" is not
         // readable and must not be marked read.
         if self.picker.is_open() || self.search.open {
             return;
         }
-        let Some((width, height)) = self.message_dims() else {
+        let target = self.effective_focus_pane();
+        let Some((width, height)) = self.message_dims_for_pane(target) else {
             return;
         };
-        let Some(open) = &self.open else {
+        let Some(pane) = self.pane_for_target(target) else {
             return;
         };
-        if !open.loaded {
+        if !pane.loaded {
             return;
         }
         let opts = messages::LayoutOptions {
             show_spoilers: self.show_spoilers,
             media: Some(&self.media),
-            account: Some(open.key.account()),
+            account: Some(pane.key.account()),
         };
-        let Some(newest) = messages::visible_newest_with(
-            &open.messages,
+        let Some(newest) = messages::visible_newest_pane_with(
+            pane,
             width,
             height,
-            open.offset_from_bottom,
+            pane.offset_from_bottom,
             unix_now(),
             &opts,
         ) else {
             return;
         };
-        if newest.state != SendState::Sent {
+        if newest.state != SendState::Sent || newest.deleted {
             return;
         }
-        let key = open.key.clone();
+        if pane.root.as_ref().is_some_and(|root| root.id == newest.id) {
+            return;
+        }
+        let key = pane.key.clone();
         let message_id = newest.id.clone();
         if self.read.last_sent.get(&key) == Some(&message_id) {
             return;
@@ -1572,35 +2029,43 @@ impl App {
         if !self.media.has_worker() {
             return;
         }
-        let Some((account, wants)) = (|| {
-            let open = self.open.as_ref()?;
-            if !open.loaded {
-                return None;
+        let Some(account) = self.open.as_ref().map(|pane| pane.key.account()) else {
+            return;
+        };
+        let now = unix_now();
+        let font = self.media.font();
+        let mut wants = Vec::new();
+        for (target, pane) in [
+            (FocusPane::Conversation, self.open.as_ref()),
+            (
+                FocusPane::Thread,
+                self.thread.as_ref().map(|thread| &thread.pane),
+            ),
+        ] {
+            let Some(pane) = pane else {
+                continue;
+            };
+            if !pane.loaded {
+                continue;
             }
-            let (width, height) = self.message_dims()?;
-            let account = open.key.account();
-            let now = unix_now();
+            let Some((width, height)) = self.message_dims_for_pane(target) else {
+                continue;
+            };
             let laid = {
                 let opts = messages::LayoutOptions {
                     show_spoilers: self.show_spoilers,
                     media: Some(&self.media),
-                    account: Some(account.clone()),
+                    account: Some(pane.key.account()),
                 };
-                messages::layout_with(&open.messages, width, now, &opts)
+                messages::layout_pane_with(pane, width, now, &opts)
             };
             let total = laid.lines.len();
-            let offset = open.offset_from_bottom.min(total.saturating_sub(height));
+            let offset = pane.offset_from_bottom.min(total.saturating_sub(height));
             let end = total.saturating_sub(offset);
             let start = end.saturating_sub(height);
-            let font = self.media.font();
-            let wants = messages::visible_wants(&laid, start, end, font);
-            Some((account, wants))
-        })() else {
-            return;
-        };
-        let mut wants = wants;
+            wants.extend(messages::visible_wants(&laid, start, end, font));
+        }
         if self.picker.is_open() {
-            let font = self.media.font();
             for (file, cols, rows, animated_gif) in
                 self.picker.visible_files(self.width, self.height)
             {
@@ -1733,14 +2198,19 @@ impl App {
                 self.apply_older(key, anchor, messages, last_read, older, newer, now)
             }
             (Tag::Watch { conversation }, Ok(Response::Watching { typists, .. })) => {
-                let active = active_typists(typists, now);
-                if let Some(open) = &mut self.open {
-                    if Some(&open.key) == conversation.as_ref() && open.typists != active {
-                        open.typists = active;
-                        return true;
+                let mut changed = false;
+                for target in [FocusPane::Conversation, FocusPane::Thread] {
+                    if let Some(pane) = self.pane_for_target_mut(target) {
+                        if Some(&pane.key) == conversation.as_ref() {
+                            let active = active_typists(typists.clone(), now);
+                            if pane.typists != active {
+                                pane.typists = active;
+                                changed = true;
+                            }
+                        }
                     }
                 }
-                false
+                changed
             }
             (
                 Tag::NavHome {
@@ -1906,6 +2376,10 @@ impl App {
                 search::on_started(self, conversation, now)
             }
             (
+                Tag::StartThread { parent, root_id },
+                Ok(Response::Conversation { conversation }),
+            ) => self.apply_thread_started(parent, root_id, conversation, now),
+            (
                 Tag::MessagesAround { key, message_id },
                 Ok(Response::Messages {
                     conversation,
@@ -1974,18 +2448,14 @@ impl App {
                 }
             }
             Tag::MessagesNewest { key } => {
-                if let Some(open) = &mut self.open {
-                    if open.key == *key {
-                        open.loading_newest = false;
-                        open.refresh_newest = false;
-                    }
+                if let Some(pane) = self.pane_for_key_mut(key) {
+                    pane.loading_newest = false;
+                    pane.refresh_newest = false;
                 }
             }
             Tag::MessagesOlder { key, .. } => {
-                if let Some(open) = &mut self.open {
-                    if open.key == *key {
-                        open.loading_older = false;
-                    }
+                if let Some(pane) = self.pane_for_key_mut(key) {
+                    pane.loading_older = false;
                 }
             }
             Tag::Fetch { account, ids } => self.media.fetch_failed(account, ids),
@@ -2017,6 +2487,7 @@ impl App {
             | Tag::Search { .. }
             | Tag::StartDirect { .. }
             | Tag::MessagesAround { .. } => search::on_failed(self, tag),
+            Tag::StartThread { .. } => {}
             Tag::MarkRead { .. } => {
                 if let Some((key, id)) = self.read.in_flight.take() {
                     if self.read.last_sent.get(&key) == Some(&id) {
@@ -2069,6 +2540,16 @@ impl App {
                 open.row = row.clone();
             }
         }
+        if let Some(thread) = &mut self.thread {
+            if let Some(row) = self
+                .inbox
+                .rows
+                .iter()
+                .find(|row| row.key == thread.pane.key)
+            {
+                thread.pane.row = row.clone();
+            }
+        }
         self.mark_watch_dirty(now);
         self.maybe_load_inbox_more();
         true
@@ -2098,6 +2579,12 @@ impl App {
                 changed = true;
             }
         }
+        if let Some(thread) = &mut self.thread {
+            if thread.pane.key == key {
+                thread.pane.row = conversation.clone();
+                changed = true;
+            }
+        }
         if self.nav_apply_row(&key, &conversation) {
             changed = true;
         }
@@ -2106,6 +2593,45 @@ impl App {
             self.mark_watch_dirty(now);
         }
         changed
+    }
+
+    fn apply_thread_started(
+        &mut self,
+        parent: Key,
+        root_id: String,
+        created: Conversation,
+        now: Instant,
+    ) -> bool {
+        let Some(open) = &self.open else {
+            return false;
+        };
+        if open.key != parent {
+            return false;
+        }
+        let Some(root) = open
+            .messages
+            .iter()
+            .find(|message| message.id == root_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let summary = ThreadSummary {
+            id: created.key.id.clone(),
+            replies: 0,
+            last: 0,
+            participants: Vec::new(),
+            unread: 0,
+        };
+        if let Some(open) = &mut self.open {
+            if let Some(message) = open.messages.iter_mut().find(|message| message.id == root_id) {
+                message.thread = Some(summary.clone());
+            }
+        }
+        let mut root = root;
+        root.thread = Some(summary);
+        self.open_thread_pane(root, created.key.id, now);
+        true
     }
 
     /// Replaces pending/failed rows that a settled message's `client_id` names in the
@@ -2121,37 +2647,65 @@ impl App {
     pub(crate) fn apply_newest(
         &mut self,
         key: Key,
-        page: Vec<Message>,
+        mut page: Vec<Message>,
         last_read: Option<String>,
         older: bool,
         newer: bool,
         now: Instant,
     ) -> bool {
-        let (width, height) = self.message_dims().unwrap_or((1, 1));
+        let Some(target) = self.pane_target_by_key(&key) else {
+            return false;
+        };
+        let (width, height) = self.message_dims_for_pane(target).unwrap_or((1, 1));
         let unix = unix_now();
-        let old_total = self.open.as_ref().filter(|open| open.key == key).map_or(0, |open| {
-            let opts = messages::LayoutOptions {
-                show_spoilers: self.show_spoilers,
-                media: Some(&self.media),
-                account: Some(open.key.account()),
-            };
-            messages::line_count_with(open, width, unix, &opts)
-        });
         let show_spoilers = self.show_spoilers;
-        let account = key.account();
+        let old_total = {
+            let pane = match target {
+                FocusPane::Conversation => self.open.as_ref(),
+                FocusPane::Thread => self.thread.as_ref().map(|thread| &thread.pane),
+            };
+            match pane {
+                Some(pane) => {
+                    let opts = messages::LayoutOptions {
+                        show_spoilers,
+                        media: Some(&self.media),
+                        account: Some(pane.key.account()),
+                    };
+                    messages::layout_pane_with(pane, width, unix, &opts)
+                        .lines
+                        .len()
+                }
+                None => 0,
+            }
+        };
         let outcome = {
-            let Some(open) = &mut self.open else {
+            let media = &self.media;
+            let pane = match target {
+                FocusPane::Conversation => self.open.as_mut(),
+                FocusPane::Thread => self.thread.as_mut().map(|thread| &mut thread.pane),
+            };
+            let Some(pane) = pane else {
                 return false;
             };
-            if open.key != key {
+            if pane.key != key {
                 return false;
             }
-            let was_loaded = open.loaded;
-            let held = std::mem::take(&mut open.messages);
+            if target == FocusPane::Thread {
+                if let Some(root_id) = pane.root.as_ref().map(|root| root.id.clone()) {
+                    page.retain(|message| message.id != root_id);
+                }
+            }
+            let was_loaded = pane.loaded;
+            let mut held = std::mem::take(&mut pane.messages);
+            if target == FocusPane::Thread {
+                if let Some(root_id) = pane.root.as_ref().map(|root| root.id.clone()) {
+                    held.retain(|message| message.id != root_id);
+                }
+            }
             let Some(merged) = crate::message_merge::merge(
                 held,
-                open.older,
-                open.newer,
+                pane.older,
+                pane.newer,
                 &Page::Newest,
                 page,
                 older,
@@ -2161,54 +2715,75 @@ impl App {
             };
             let opts = messages::LayoutOptions {
                 show_spoilers,
-                media: Some(&self.media),
-                account: Some(account.clone()),
+                media: Some(media),
+                account: Some(pane.key.account()),
             };
-            let new_total = messages::layout_with(&merged.messages, width, unix, &opts).lines.len();
-            if was_loaded && open.offset_from_bottom > 0 && new_total != old_total {
+            let new_total =
+                messages::layout_with_root(pane.root.as_ref(), &merged.messages, width, unix, &opts)
+                    .lines
+                    .len();
+            if was_loaded && pane.offset_from_bottom > 0 && new_total != old_total {
                 if new_total > old_total {
-                    open.offset_from_bottom += new_total - old_total;
+                    pane.offset_from_bottom += new_total - old_total;
                 } else {
-                    open.offset_from_bottom = open
+                    pane.offset_from_bottom = pane
                         .offset_from_bottom
                         .saturating_sub(old_total - new_total);
                 }
             }
-            open.messages = merged.messages;
-            open.last_read = last_read;
-            open.loaded = true;
-            open.older = merged.older;
-            open.newer = merged.newer;
-            open.loading_newest = false;
-            let ask_again = open.refresh_newest;
-            open.refresh_newest = false;
+            pane.messages = merged.messages;
+            pane.last_read = last_read;
+            pane.loaded = true;
+            pane.older = merged.older;
+            pane.newer = merged.newer;
+            pane.loading_newest = false;
+            let ask_again = pane.refresh_newest;
+            pane.refresh_newest = false;
             let opts = messages::LayoutOptions {
                 show_spoilers,
-                media: Some(&self.media),
-                account: Some(account),
+                media: Some(media),
+                account: Some(pane.key.account()),
             };
-            let total = messages::line_count_with(open, width, unix, &opts);
-            open.offset_from_bottom = open
+            let total = messages::layout_pane_with(pane, width, unix, &opts)
+                .lines
+                .len();
+            pane.offset_from_bottom = pane
                 .offset_from_bottom
                 .min(total.saturating_sub(height));
             if ask_again {
-                open.loading_newest = true;
+                pane.loading_newest = true;
             }
             (ask_again, merged.replaced)
         };
         let (ask_again, replaced) = outcome;
         self.remap_message_references(&key, &replaced);
+        if target == FocusPane::Conversation {
+            let root_id = self
+                .thread
+                .as_ref()
+                .filter(|thread| thread.parent == key)
+                .and_then(|thread| thread.pane.root.as_ref().map(|root| root.id.clone()));
+            if let Some(root_id) = root_id {
+                let updated = self
+                    .open
+                    .as_ref()
+                    .and_then(|open| open.messages.iter().find(|message| message.id == root_id).cloned());
+                if let (Some(updated), Some(thread)) = (updated, self.thread.as_mut()) {
+                    thread.pane.root = Some(updated);
+                }
+            }
+        }
         if ask_again {
             self.ask(
                 Tag::MessagesNewest { key: key.clone() },
                 Request::Messages {
-                    conversation: key,
+                    conversation: key.clone(),
                     page: Page::Newest,
                     limit: PAGE_LIMIT,
                 },
             );
         }
-        self.maybe_load_older();
+        self.maybe_load_older_for_key(&key);
         self.maybe_mark_read(now);
         true
     }
@@ -2218,81 +2793,175 @@ impl App {
         &mut self,
         key: Key,
         anchor: String,
-        page: Vec<Message>,
+        mut page: Vec<Message>,
         last_read: Option<String>,
         older: bool,
         newer: bool,
         now: Instant,
     ) -> bool {
-        let (width, height) = self.message_dims().unwrap_or((1, 1));
+        let Some(target) = self.pane_target_by_key(&key) else {
+            return false;
+        };
+        let (width, height) = self.message_dims_for_pane(target).unwrap_or((1, 1));
         let unix = unix_now();
-        let old_total = self.open.as_ref().filter(|open| open.key == key).map_or(0, |open| {
-            let opts = messages::LayoutOptions {
-                show_spoilers: self.show_spoilers,
-                media: Some(&self.media),
-                account: Some(open.key.account()),
-            };
-            messages::line_count_with(open, width, unix, &opts)
-        });
         let show_spoilers = self.show_spoilers;
-        let account = key.account();
+        let old_total = {
+            let pane = match target {
+                FocusPane::Conversation => self.open.as_ref(),
+                FocusPane::Thread => self.thread.as_ref().map(|thread| &thread.pane),
+            };
+            match pane {
+                Some(pane) => {
+                    let opts = messages::LayoutOptions {
+                        show_spoilers,
+                        media: Some(&self.media),
+                        account: Some(pane.key.account()),
+                    };
+                    messages::layout_pane_with(pane, width, unix, &opts)
+                        .lines
+                        .len()
+                }
+                None => 0,
+            }
+        };
         let outcome = {
-            let Some(open) = &mut self.open else {
+            let media = &self.media;
+            let pane = match target {
+                FocusPane::Conversation => self.open.as_mut(),
+                FocusPane::Thread => self.thread.as_mut().map(|thread| &mut thread.pane),
+            };
+            let Some(pane) = pane else {
                 return false;
             };
-            if open.key != key {
+            if pane.key != key {
                 return false;
             }
-            let was_loaded = open.loaded;
-            if !open.messages.iter().any(|message| message.id == anchor) {
-                open.loading_older = false;
+            let root_id = pane.root.as_ref().map(|root| root.id.clone());
+            let anchor_is_root = root_id.as_deref() == Some(anchor.as_str());
+            if !pane.messages.iter().any(|message| message.id == anchor) && !anchor_is_root {
+                pane.loading_older = false;
                 return false;
             }
-            let held = std::mem::take(&mut open.messages);
+            if target == FocusPane::Thread {
+                if let Some(root_id) = root_id.clone() {
+                    page.retain(|message| message.id != root_id);
+                }
+            }
+            let was_loaded = pane.loaded;
+            let held = std::mem::take(&mut pane.messages);
             let Some(merged) = crate::message_merge::merge(
                 held,
-                open.older,
-                open.newer,
+                pane.older,
+                pane.newer,
                 &Page::Before { id: anchor },
                 page,
                 older,
                 newer,
             ) else {
-                open.loading_older = false;
+                pane.loading_older = false;
                 return false;
             };
             let opts = messages::LayoutOptions {
                 show_spoilers,
-                media: Some(&self.media),
-                account: Some(account),
+                media: Some(media),
+                account: Some(pane.key.account()),
             };
-            let new_total = messages::layout_with(&merged.messages, width, unix, &opts).lines.len();
-            if was_loaded && open.offset_from_bottom > 0 && new_total != old_total {
+            let new_total =
+                messages::layout_with_root(pane.root.as_ref(), &merged.messages, width, unix, &opts)
+                    .lines
+                    .len();
+            if was_loaded && pane.offset_from_bottom > 0 && new_total != old_total {
                 if new_total > old_total {
-                    open.offset_from_bottom += new_total - old_total;
+                    pane.offset_from_bottom += new_total - old_total;
                 } else {
-                    open.offset_from_bottom = open
+                    pane.offset_from_bottom = pane
                         .offset_from_bottom
                         .saturating_sub(old_total - new_total);
                 }
             }
             let total = new_total;
-            open.offset_from_bottom = open
+            pane.offset_from_bottom = pane
                 .offset_from_bottom
                 .min(total.saturating_sub(height));
-            open.messages = merged.messages;
+            pane.messages = merged.messages;
             if let Some(last_read) = last_read {
-                open.last_read = Some(last_read);
+                pane.last_read = Some(last_read);
             }
-            open.older = merged.older;
-            open.newer = merged.newer;
-            open.loading_older = false;
+            pane.older = merged.older;
+            pane.newer = merged.newer;
+            pane.loading_older = false;
             merged.replaced
         };
         self.remap_message_references(&key, &outcome);
         self.maybe_mark_read(now);
         true
     }
+}
+
+fn thread_root(message: &Message) -> bool {
+    message.state == SendState::Sent
+        && message.reply_to.is_none()
+        && !message.deleted
+        && matches!(
+            message.kind,
+            protocol::MessageKind::Normal | protocol::MessageKind::Unsupported { .. }
+        )
+}
+
+/// Mirrors the desktop client's `starts_thread`: account capabilities and the parent kind
+/// decide whether a message with no thread yet can start one.
+fn starts_thread(message: &Message, caps: &Capabilities, kind: ConversationKind) -> bool {
+    if !caps.threads
+        || !thread_root(message)
+        || matches!(
+            kind,
+            ConversationKind::Thread | ConversationKind::Voice | ConversationKind::Forum
+        )
+    {
+        return false;
+    }
+    caps.direct_threads
+        || matches!(
+            kind,
+            ConversationKind::Channel | ConversationKind::Announcement
+        )
+}
+
+/// The thread conversation key for a root that already names its thread or whose network
+/// identifies a thread by the parent and root ids (Slack, Tiny, Mattermost, Teams).
+fn derived_thread_key(conversation: &Key, kind: ConversationKind, root: &Message) -> Option<Key> {
+    let caps = Capabilities {
+        threads: matches!(
+            conversation.network,
+            Network::Slack | Network::Teams | Network::Discord | Network::Tiny | Network::Mattermost
+        ),
+        direct_threads: matches!(conversation.network, Network::Slack | Network::Mattermost),
+        ..Capabilities::default()
+    };
+    let id = if let Some(thread) = &root.thread {
+        thread.id.clone()
+    } else if starts_thread(root, &caps, kind) {
+        match conversation.network {
+            Network::Slack | Network::Tiny | Network::Mattermost
+                if !conversation.id.contains(':') && !root.id.contains(':') =>
+            {
+                format!("{}:{}", conversation.id, root.id)
+            }
+            Network::Teams
+                if !conversation.id.contains(";messageid=")
+                    && !root.id.contains(";messageid=") =>
+            {
+                format!("{};messageid={}", conversation.id, root.id)
+            }
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Some(Key {
+        id,
+        ..conversation.clone()
+    })
 }
 
 fn unix_now() -> i64 {
@@ -2372,6 +3041,7 @@ fn action_of(tag: &Tag) -> &'static str {
         Tag::Search { .. } => "search messages",
         Tag::StartDirect { .. } => "start that conversation",
         Tag::MessagesAround { .. } => "load messages around that message",
+        Tag::StartThread { .. } => "start that thread",
     }
 }
 
@@ -4033,6 +4703,779 @@ mod tests {
         let new_total = app_layout(&app).lines.len();
         assert!(new_total > old_total);
         assert_eq!(app.open.as_ref().unwrap().offset_from_bottom, before_offset + (new_total - old_total));
+    }
+
+
+    fn thread_summary(id: &str, replies: u32) -> ThreadSummary {
+        ThreadSummary {
+            id: id.into(),
+            replies,
+            last: 0,
+            participants: Vec::new(),
+            unread: 0,
+        }
+    }
+
+    fn thread_app(
+        network: Network,
+        kind: ConversationKind,
+        can: Capabilities,
+    ) -> (App, Instant, Conversation, Key) {
+        let now = Instant::now();
+        let mut app = App::new(120, 34);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = FocusState::Focused;
+        let mut acc = account(network);
+        acc.can = can;
+        let key = Key::new(&acc.key, "C1");
+        app.accounts = vec![acc];
+        let row = Conversation::new(key.clone(), kind, "General");
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row.clone(), now);
+        let _ = app.drain_requests();
+        (app, now, row, key)
+    }
+
+    fn open_thread_with(
+        app: &mut App,
+        root: Message,
+        replies: Vec<Message>,
+        now: Instant,
+    ) -> Key {
+        let parent = app.open.as_ref().unwrap().key.clone();
+        app.apply_newest(parent, vec![root], None, false, false, now);
+        for ask in app.drain_requests() {
+            if matches!(ask.tag, Tag::MarkRead { .. }) {
+                app.on_answer(ask.tag, Ok(Response::Ok), now);
+            }
+        }
+        app.update(Msg::Key(key_event(KeyCode::Char('T'), KeyModifiers::SHIFT)), now);
+        let asks = app.drain_requests();
+        let thread_key = app.thread.as_ref().expect("thread opened").pane.key.clone();
+        let tag = asks
+            .iter()
+            .find(|ask| matches!(&ask.tag, Tag::MessagesNewest { key } if *key == thread_key))
+            .map(|ask| ask.tag.clone())
+            .expect("thread messages asked");
+        let _ = tag;
+        app.on_answer(
+            Tag::MessagesNewest { key: thread_key.clone() },
+            Ok(Response::Messages {
+                conversation: thread_key.clone(),
+                messages: replies,
+                last_read: None,
+                older: false,
+                newer: false,
+            }),
+            now,
+        );
+        thread_key
+    }
+
+    fn screen_of(app: &App, width: u16, height: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let w = usize::from(buffer.area.width);
+        buffer
+            .content()
+            .chunks(w)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn opening_a_thread_pane_shows_root_replies_and_same_rendering() {
+        let (mut app, now, _row, _key) =
+            thread_app(Network::Slack, ConversationKind::Channel, Capabilities::default());
+        let mut root = Message::plain("root", "Ada", "root text", 10, false);
+        root.thread = Some(thread_summary("th-1", 2));
+        let mut reply = Message::plain("r1", "Bob", "first reply", 11, false);
+        reply.reply_to = Some(protocol::ReplyTo {
+            id: "root".into(),
+            sender: "Ada".into(),
+            snippet: "root text".into(),
+            person: None,
+            deleted: false,
+            thumb: None,
+            story: false,
+        });
+        reply.reactions = vec![protocol::Reaction {
+            emoji: "👍".into(),
+            count: 1,
+            mine: false,
+            ..protocol::Reaction::default()
+        }];
+        let reply2 = Message::plain("r2", "Ada", "second reply", 12, false);
+        let thread_key =
+            open_thread_with(&mut app, root, vec![reply, reply2], now);
+        assert_eq!(thread_key.account(), app.open.as_ref().unwrap().key.account());
+        assert_eq!(thread_key.id, "th-1");
+        assert_eq!(app.focus_pane, FocusPane::Thread);
+        assert_eq!(app.key_context(), KeyContext::Conversation);
+        assert!(app.thread.as_ref().unwrap().pane.loaded);
+        let screen = screen_of(&app, 120, 34);
+        assert!(screen.contains("root text"), "{screen}");
+        assert!(screen.contains("first reply"), "{screen}");
+        assert!(screen.contains("second reply"), "{screen}");
+        assert!(screen.contains("↳ Ada: root text"), "{screen}");
+        assert!(screen.contains("👍"), "{screen}");
+        assert!(screen.contains("Thread"), "{screen}");
+        assert!(screen.contains("Thread composer"), "{screen}");
+    }
+
+    #[test]
+    fn clicking_the_replies_in_thread_line_opens_the_thread() {
+        let (mut app, now, _row, _key) =
+            thread_app(Network::Slack, ConversationKind::Channel, Capabilities::default());
+        let mut root = Message::plain("root", "Ada", "root text", 10, false);
+        root.thread = Some(thread_summary("th-1", 2));
+        let parent = app.open.as_ref().unwrap().key.clone();
+        app.apply_newest(parent, vec![root], None, false, false, now);
+        let _ = app.drain_requests();
+        let panes = ui::panes_for(&app);
+        let inner = ui::inner(panes.messages);
+        let pane = app.open.as_ref().unwrap();
+        let laid = messages::layout_pane_with(
+            pane,
+            usize::from(inner.width),
+            unix_now(),
+            &messages::LayoutOptions {
+                show_spoilers: app.show_spoilers,
+                media: Some(&app.media),
+                account: Some(pane.key.account()),
+            },
+        );
+        let line = laid
+            .line_thread
+            .iter()
+            .position(|flag| *flag)
+            .expect("thread line");
+        let start = laid.lines.len().saturating_sub(usize::from(inner.height));
+        assert!(line >= start, "thread line visible");
+        let mut app2 = app;
+        let _ = app2.drain_requests();
+        app2.update(click_msg(inner.x + 2, inner.y + (line - start) as u16), now);
+        assert_eq!(app2.thread.as_ref().map(|t| t.pane.key.id.clone()), Some("th-1".into()));
+        assert!(app2
+            .drain_requests()
+            .iter()
+            .any(|ask| matches!(&ask.request, Request::Messages { conversation, page: Page::Newest, .. } if conversation.id == "th-1")));
+    }
+
+    #[test]
+    fn thread_start_conditions_match_the_desktop_rules() {
+        // Slack channel: derived parent:root key when the account allows threads.
+        let caps = Capabilities { threads: true, direct_threads: true, ..Capabilities::default() };
+        let (mut app, now, _row, key) = thread_app(Network::Slack, ConversationKind::Channel, caps);
+        let root = Message::plain("r1", "Ada", "start here", 10, false);
+        app.apply_newest(key.clone(), vec![root], None, false, false, now);
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key_event(KeyCode::Char('T'), KeyModifiers::SHIFT)), now);
+        assert_eq!(
+            app.thread.as_ref().map(|t| t.pane.key.id.clone()),
+            Some("C1:r1".into())
+        );
+        assert!(app.drain_requests().iter().any(|ask| matches!(
+            &ask.request,
+            Request::Messages { conversation, page: Page::Newest, .. } if conversation.id == "C1:r1"
+        )));
+
+        // Discord channel: StartThread is asked with the root message.
+        let done = {
+            let (mut app, now, _row, key) = thread_app(
+                Network::Discord,
+                ConversationKind::Channel,
+                Capabilities { threads: true, ..Capabilities::default() },
+            );
+            let root = Message::plain("r1", "Ada", "start here", 10, false);
+            app.apply_newest(key.clone(), vec![root], None, false, false, now);
+            let _ = app.drain_requests();
+            app.update(Msg::Key(key_event(KeyCode::Char('T'), KeyModifiers::SHIFT)), now);
+            let asks = app.drain_requests();
+            let ask = asks
+                .iter()
+                .find(|ask| matches!(ask.request, Request::StartThread { .. }))
+                .expect("StartThread asked");
+            let Request::StartThread { conversation, message, .. } = &ask.request else {
+                unreachable!();
+            };
+            assert_eq!(conversation, &key);
+            assert_eq!(message.as_deref(), Some("r1"));
+            assert!(app.thread.is_none());
+            let created = Key::new(&key.account(), "th-discord");
+            app.on_answer(
+                ask.tag.clone(),
+                Ok(Response::Conversation {
+                    conversation: Conversation::new(
+                        created.clone(),
+                        ConversationKind::Thread,
+                        "General",
+                    ),
+                }),
+                now,
+            );
+            assert_eq!(app.thread.as_ref().map(|t| t.pane.key.clone()), Some(created));
+            app.thread.as_ref().unwrap().pane.root.as_ref().unwrap().thread.as_ref().unwrap().id.clone()
+        };
+        assert_eq!(done, "th-discord");
+
+        // Discord direct with no direct threads: cannot start a new thread.
+        let (mut app, now, _row, key) = thread_app(
+            Network::Discord,
+            ConversationKind::Direct,
+            Capabilities { threads: true, ..Capabilities::default() },
+        );
+        let root = Message::plain("r1", "Ada", "start here", 10, false);
+        app.apply_newest(key, vec![root], None, false, false, now);
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key_event(KeyCode::Char('T'), KeyModifiers::SHIFT)), now);
+        assert!(app.thread.is_none());
+        assert!(app.notice.is_some());
+        assert!(app.drain_requests().is_empty());
+
+        // A reply (quote) is not a new thread root; an existing thread still opens.
+        let (mut app, now, _row, key) = thread_app(
+            Network::Slack,
+            ConversationKind::Channel,
+            Capabilities { threads: true, direct_threads: true, ..Capabilities::default() },
+        );
+        let mut reply = Message::plain("r1", "Ada", "reply", 10, false);
+        reply.reply_to = Some(protocol::ReplyTo {
+            id: "x".into(),
+            sender: "Ada".into(),
+            snippet: "parent".into(),
+            person: None,
+            deleted: false,
+            thumb: None,
+            story: false,
+        });
+        app.apply_newest(key, vec![reply], None, false, false, now);
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key_event(KeyCode::Char('T'), KeyModifiers::SHIFT)), now);
+        assert!(app.thread.is_none());
+
+        let (mut app, now, _row, key) = thread_app(
+            Network::Discord,
+            ConversationKind::Direct,
+            Capabilities::default(),
+        );
+        let mut root = Message::plain("r1", "Ada", "existing", 10, false);
+        root.thread = Some(thread_summary("th-existing", 3));
+        app.apply_newest(key, vec![root], None, false, false, now);
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key_event(KeyCode::Char('T'), KeyModifiers::SHIFT)), now);
+        assert_eq!(
+            app.thread.as_ref().map(|t| t.pane.key.id.clone()),
+            Some("th-existing".into())
+        );
+    }
+
+    #[test]
+    fn thread_and_conversation_sends_keep_their_keys_across_focus_and_switching() {
+        let (mut app, now, row, parent_key) =
+            thread_app(Network::Slack, ConversationKind::Channel, Capabilities::default());
+        // Parent draft.
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        app.update(Msg::Paste("parent draft".into()), now);
+        app.update(Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)), now);
+        assert_eq!(app.composer_draft(&parent_key).as_deref(), Some("parent draft"));
+        let mut root = Message::plain("root", "Ada", "root", 10, false);
+        root.thread = Some(thread_summary("th-1", 1));
+        let reply = Message::plain("r1", "Bob", "reply", 11, false);
+        let thread_key = open_thread_with(&mut app, root, vec![reply], now);
+        let _ = app.drain_requests();
+
+        // Focus the thread composer, paste (never sends) and Enter sends to the thread key.
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert_eq!(app.key_context(), KeyContext::Composer);
+        assert!(app.composer.is_focused_for(&thread_key));
+        app.update(Msg::Paste("thread text".into()), now);
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Send { .. })));
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        let mut sent = app
+            .drain_requests()
+            .into_iter()
+            .filter_map(|ask| match ask.request {
+                Request::Send { conversation, text, client_id, .. } => {
+                    Some((conversation, text, client_id))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, thread_key);
+        assert_eq!(sent[0].1, "thread text");
+        app.on_answer(
+            Tag::Send { conversation: thread_key.clone(), client_id: sent[0].2.clone() },
+            Ok(Response::Ok),
+            now,
+        );
+        let _ = app.drain_requests();
+        assert_eq!(app.composer_draft(&thread_key).as_deref(), Some(""));
+        assert_eq!(app.composer_draft(&parent_key).as_deref(), Some("parent draft"));
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::SetDraft { .. })));
+
+        // Ctrl+T switches to the parent composer; Enter sends the parent draft to the parent key.
+        app.update(Msg::Key(key_event(KeyCode::Char('t'), KeyModifiers::CONTROL)), now);
+        assert_eq!(app.key_context(), KeyContext::Composer);
+        assert!(app.composer.is_focused_for(&parent_key));
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        sent = app
+            .drain_requests()
+            .into_iter()
+            .filter_map(|ask| match ask.request {
+                Request::Send { conversation, text, client_id, .. } => {
+                    Some((conversation, text, client_id))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, parent_key);
+        assert_eq!(sent[0].1, "parent draft");
+        app.on_answer(
+            Tag::Send { conversation: parent_key.clone(), client_id: sent[0].2.clone() },
+            Ok(Response::Ok),
+            now,
+        );
+        let _ = app.drain_requests();
+        assert!(app.thread.is_some(), "thread stays open after switching focus");
+
+        // Switching conversations with a thread open closes the thread and sends to the new key.
+        app.update(Msg::Key(key_event(KeyCode::Char('t'), KeyModifiers::CONTROL)), now);
+        assert!(app.composer.is_focused_for(&thread_key));
+        app.update(Msg::Paste("thread only".into()), now);
+        let beta_key = Key::new(&parent_key.account(), "C2");
+        let beta = Conversation::new(beta_key.clone(), row.kind, "Beta");
+        app.open_conversation(beta, now);
+        assert!(app.thread.is_none());
+        assert_eq!(app.focus_pane, FocusPane::Conversation);
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        app.update(Msg::Paste("to beta".into()), now);
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        let sends: Vec<(Key, String)> = app
+            .drain_requests()
+            .into_iter()
+            .filter_map(|ask| match ask.request {
+                Request::Send { conversation, text, .. } => Some((conversation, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].0, beta_key);
+        assert_eq!(sends[0].1, "to beta");
+        assert_eq!(app.composer_draft(&thread_key).as_deref(), Some("thread only"));
+    }
+
+    #[test]
+    fn thread_edit_delete_react_and_up_arrow_act_on_thread_messages() {
+        let (mut app, now, _row, parent_key) =
+            thread_app(Network::Slack, ConversationKind::Channel, Capabilities::default());
+        let mut root = Message::plain("root", "Ada", "root text", 10, false);
+        root.thread = Some(thread_summary("th-1", 2));
+        let mine = Message::plain("r1", "Me", "mine in thread", 11, true);
+        let mine2 = Message::plain("r2", "Me", "newest in thread", 12, true);
+        let thread_key = open_thread_with(&mut app, root, vec![mine, mine2.clone()], now);
+
+        // Up in an empty thread composer edits my last sent thread message.
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        app.update(Msg::Key(key_event(KeyCode::Up, KeyModifiers::NONE)), now);
+        assert_eq!(
+            app.composer_draft(&thread_key).as_deref(),
+            Some("newest in thread")
+        );
+        app.update(Msg::Key(key_event(KeyCode::End, KeyModifiers::CONTROL)), now);
+        app.update(Msg::Key(key_event(KeyCode::Char('!'), KeyModifiers::NONE)), now);
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        let edits: Vec<(Key, String)> = app
+            .drain_requests()
+            .into_iter()
+            .filter_map(|ask| match ask.request {
+                Request::Edit { conversation, message_id, .. } => Some((conversation, message_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edits, vec![(thread_key.clone(), "r2".to_owned())]);
+        app.on_answer(
+            Tag::Edit { conversation: thread_key.clone(), message_id: "r2".into() },
+            Ok(Response::Ok),
+            now,
+        );
+        let _ = app.drain_requests();
+        // Leave the composer focus back to the thread pane.
+        app.update(Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)), now);
+        assert!(app.thread.is_some());
+
+        // Select the own thread message; react, edit and delete all target the thread key.
+        app.update(Msg::Key(key_event(KeyCode::Char('['), KeyModifiers::NONE)), now);
+        app.update(Msg::Key(key_event(KeyCode::Char('['), KeyModifiers::NONE)), now);
+        assert_eq!(app.picker.selected_message_id(&thread_key), Some("r1"));
+        app.update(Msg::Key(key_event(KeyCode::Char('+'), KeyModifiers::SHIFT)), now);
+        assert!(app.picker.is_open());
+        for c in "thumbsup".chars() {
+            app.update(Msg::Key(key_event(KeyCode::Char(c), KeyModifiers::NONE)), now);
+        }
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        let reacts: Vec<Key> = app
+            .drain_requests()
+            .into_iter()
+            .filter_map(|ask| match ask.request {
+                Request::React { conversation, message_id, .. } if message_id == "r1" => {
+                    Some(conversation)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reacts, vec![thread_key.clone()]);
+
+        app.update(Msg::Key(key_event(KeyCode::Char('x'), KeyModifiers::NONE)), now);
+        assert!(app.composer.has_confirm());
+        app.update(Msg::Key(key_event(KeyCode::Char('y'), KeyModifiers::NONE)), now);
+        let deletes: Vec<(Key, String)> = app
+            .drain_requests()
+            .into_iter()
+            .filter_map(|ask| match ask.request {
+                Request::Delete { conversation, message_id, .. } => {
+                    Some((conversation, message_id))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deletes, vec![(thread_key.clone(), "r1".to_owned())]);
+        assert_eq!(app.picker.selected_message_id(&parent_key), None);
+    }
+
+    #[test]
+    fn thread_paging_and_live_updates_use_the_thread_key_and_keep_the_root() {
+        let (mut app, now, _row, parent_key) =
+            thread_app(Network::Slack, ConversationKind::Channel, Capabilities::default());
+        let mut root = Message::plain("root", "Ada", "root text", 1, false);
+        root.thread = Some(thread_summary("th-1", 40));
+        app.apply_newest(parent_key.clone(), vec![root.clone()], None, false, false, now);
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key_event(KeyCode::Char('T'), KeyModifiers::SHIFT)), now);
+        let thread_key = app.thread.as_ref().unwrap().pane.key.clone();
+        let _ = app.drain_requests();
+        let replies: Vec<Message> = (0..40)
+            .map(|n| Message::plain(format!("r{n}"), "Ada", format!("line {n}"), 100 + n, false))
+            .collect();
+        app.on_answer(
+            Tag::MessagesNewest { key: thread_key.clone() },
+            Ok(Response::Messages {
+                conversation: thread_key.clone(),
+                messages: replies,
+                last_read: None,
+                older: true,
+                newer: false,
+            }),
+            now,
+        );
+        let _ = app.drain_requests();
+        // Ignore any immediate older prefetch from being at the top; scroll to top forces one.
+        app.thread.as_mut().unwrap().pane.loading_older = false;
+        app.thread.as_mut().unwrap().pane.older = true;
+        app.scroll_pane_top(FocusPane::Thread, now);
+        let asks = app.drain_requests();
+        assert!(
+            asks.iter().any(|ask| matches!(
+                &ask.request,
+                Request::Messages { conversation, page: Page::Before { id }, .. }
+                    if conversation == &thread_key && id == "r0"
+            )),
+            "thread pages older replies with the thread key"
+        );
+        app.thread.as_mut().unwrap().pane.loading_older = false;
+
+        // A live change for the thread requests the thread newest page, not the parent's.
+        let _ = app.drain_requests();
+        app.update(
+            Msg::Changes {
+                reset: false,
+                changes: vec![Change::Messages { conversation: thread_key.clone() }],
+            },
+            now,
+        );
+        let asks = app.drain_requests();
+        let ask = asks
+            .iter()
+            .find(|ask| matches!(&ask.tag, Tag::MessagesNewest { key } if *key == thread_key))
+            .expect("thread live refresh");
+        let mut newer = app.thread.as_ref().unwrap().pane.messages.clone();
+        newer.push(Message::plain("r40", "Ada", "live reply", 200, false));
+        app.on_answer(
+            ask.tag.clone(),
+            Ok(Response::Messages {
+                conversation: thread_key.clone(),
+                messages: newer,
+                last_read: None,
+                older: true,
+                newer: false,
+            }),
+            now,
+        );
+        assert_eq!(
+            app.thread.as_ref().unwrap().pane.messages.last().map(|m| m.id.as_str()),
+            Some("r40")
+        );
+        assert!(app.thread.as_ref().unwrap().pane.root.is_some());
+        assert!(app
+            .thread
+            .as_ref()
+            .unwrap()
+            .pane
+            .messages
+            .iter()
+            .all(|message| message.id != "root"));
+
+        // A parent refresh updates the thread's root snapshot.
+        let _ = app.drain_requests();
+        app.update(
+            Msg::Changes {
+                reset: false,
+                changes: vec![Change::Messages { conversation: parent_key.clone() }],
+            },
+            now,
+        );
+        let asks = app.drain_requests();
+        let parent_ask = asks
+            .iter()
+            .find(|ask| matches!(&ask.tag, Tag::MessagesNewest { key } if *key == parent_key))
+            .expect("parent live refresh");
+        let mut edited_root = root;
+        edited_root.text = "root edited".into();
+        app.on_answer(
+            parent_ask.tag.clone(),
+            Ok(Response::Messages {
+                conversation: parent_key,
+                messages: vec![edited_root],
+                last_read: None,
+                older: false,
+                newer: false,
+            }),
+            now,
+        );
+        assert_eq!(
+            app.thread.as_ref().unwrap().pane.root.as_ref().unwrap().text,
+            "root edited"
+        );
+    }
+
+    #[test]
+    fn thread_mark_read_only_for_the_focused_visible_pane() {
+        let (mut app, now, _row, parent_key) =
+            thread_app(Network::Slack, ConversationKind::Channel, Capabilities::default());
+        let mut root = Message::plain("root", "Ada", "root text", 10, false);
+        root.thread = Some(thread_summary("th-1", 1));
+        let reply = Message::plain("r1", "Bob", "reply", 11, false);
+        let thread_key = open_thread_with(&mut app, root, vec![reply], now);
+        let asks = app.drain_requests();
+        assert!(
+            asks.iter().any(|ask| matches!(
+                &ask.tag,
+                Tag::MarkRead { key, message_id } if *key == thread_key && message_id == "r1"
+            )),
+            "thread focused marks its visible reply read"
+        );
+        assert!(
+            asks.iter().all(|ask| !matches!(
+                &ask.tag,
+                Tag::MarkRead { key, .. } if *key == parent_key
+            )),
+            "parent is not marked read while the thread has focus"
+        );
+        app.on_answer(
+            Tag::MarkRead { key: thread_key.clone(), message_id: "r1".into() },
+            Ok(Response::Ok),
+            now,
+        );
+        let _ = app.drain_requests();
+        app.read.last_sent.clear();
+
+        // Switching to the parent composer marks the parent's visible message, not the thread.
+        app.update(Msg::Key(key_event(KeyCode::Char('t'), KeyModifiers::CONTROL)), now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.tag,
+            Tag::MarkRead { key, message_id } if *key == parent_key && message_id == "root"
+        )));
+        assert!(asks.iter().all(|ask| !matches!(
+            &ask.tag,
+            Tag::MarkRead { key, .. } if *key == thread_key
+        )));
+        app.on_answer(
+            Tag::MarkRead { key: parent_key.clone(), message_id: "root".into() },
+            Ok(Response::Ok),
+            now,
+        );
+        let _ = app.drain_requests();
+
+        // A new thread reply arriving while the parent has focus is not marked read.
+        app.update(
+            Msg::Changes {
+                reset: false,
+                changes: vec![Change::Messages { conversation: thread_key.clone() }],
+            },
+            now,
+        );
+        let _ = app.drain_requests();
+        app.on_answer(
+            Tag::MessagesNewest { key: thread_key.clone() },
+            Ok(Response::Messages {
+                conversation: thread_key.clone(),
+                messages: vec![
+                    Message::plain("r1", "Bob", "reply", 11, false),
+                    Message::plain("r2", "Bob", "unseen", 12, false),
+                ],
+                last_read: None,
+                older: false,
+                newer: false,
+            }),
+            now,
+        );
+        let asks = app.drain_requests();
+        assert!(asks.iter().all(|ask| !matches!(
+            &ask.tag,
+            Tag::MarkRead { key, .. } if *key == thread_key
+        )));
+        assert!(asks.iter().all(|ask| !matches!(
+            &ask.tag,
+            Tag::MarkRead { message_id, .. } if message_id == "r2"
+        )));
+
+        // With the terminal unfocused, neither pane is marked read.
+        app.update(Msg::Focus(false), now);
+        let _ = app.drain_requests();
+        app.maybe_mark_read(now);
+        assert!(app.drain_requests().is_empty());
+    }
+
+    #[test]
+    fn thread_esc_closes_after_composer_steps_and_mouse_focus_switches() {
+        let (mut app, now, _row, parent_key) =
+            thread_app(Network::Slack, ConversationKind::Channel, Capabilities::default());
+        let mut root = Message::plain("root", "Ada", "root text", 10, false);
+        root.thread = Some(thread_summary("th-1", 1));
+        let reply = Message::plain("r1", "Bob", "reply", 11, false);
+        let thread_key = open_thread_with(&mut app, root, vec![reply], now);
+        let _ = app.drain_requests();
+
+        // Click the thread composer focuses it, paste never sends.
+        let panes = ui::panes_for(&app);
+        let tc = panes.thread_composer;
+        app.update(click_msg(tc.x + 2, tc.y + 2), now);
+        assert_eq!(app.key_context(), KeyContext::Composer);
+        assert!(app.composer.is_focused_for(&thread_key));
+        app.update(Msg::Paste("thread draft".into()), now);
+        assert!(!app.composer.is_focused_for(&parent_key));
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Send { .. })));
+
+        // First Esc leaves the thread composer; the thread stays open with its draft.
+        app.update(Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)), now);
+        assert!(app.thread.is_some());
+        assert_eq!(app.key_context(), KeyContext::Conversation);
+        assert_eq!(app.composer_draft(&thread_key).as_deref(), Some("thread draft"));
+
+        // Clicking the main composer switches focus back to the parent box.
+        let mc = panes.composer;
+        app.update(click_msg(mc.x + 2, mc.y + 2), now);
+        assert_eq!(app.key_context(), KeyContext::Composer);
+        assert!(app.composer.is_focused_for(&parent_key));
+
+        // Second Esc from the thread pane closes the thread; clicking thread again reopens draft.
+        let tm = panes.thread_messages;
+        app.update(click_msg(tm.x + 2, tm.bottom() - 2), now);
+        assert_eq!(app.key_context(), KeyContext::Conversation);
+        assert!(app.thread.is_some());
+        app.update(Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)), now);
+        assert!(app.thread.is_none());
+        assert_eq!(app.focus_pane, FocusPane::Conversation);
+    }
+
+    #[test]
+    fn mouse_wheel_over_thread_scrolls_thread_without_moving_focus_or_draft() {
+        let (mut app, now, _row, parent_key) =
+            thread_app(Network::Slack, ConversationKind::Channel, Capabilities::default());
+        let mut root = Message::plain("root", "Ada", "root text", 1, false);
+        root.thread = Some(thread_summary("th-1", 40));
+        let replies: Vec<Message> = (0..40)
+            .map(|n| Message::plain(format!("r{n}"), "Ada", format!("line {n}"), 10 + n, false))
+            .collect();
+        let _thread_key = open_thread_with(&mut app, root, replies, now);
+        let _ = app.drain_requests();
+        // Focus the main composer with a draft.
+        app.set_focus_pane(FocusPane::Conversation, now);
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert_eq!(app.key_context(), KeyContext::Composer);
+        app.update(Msg::Paste("main draft".into()), now);
+        let panes = ui::panes_for(&app);
+        let col = panes.thread_messages.x + 3;
+        let row = panes.thread_messages.y + 3;
+        let _ = app.drain_requests();
+        app.update(wheel_msg(col, row, false), now);
+        assert!(app.thread.as_ref().unwrap().pane.offset_from_bottom > 0);
+        assert_eq!(app.key_context(), KeyContext::Composer);
+        assert!(app.composer.is_focused_for(&parent_key));
+        assert_eq!(app.composer_draft(&parent_key).as_deref(), Some("main draft"));
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Send { .. })));
+        let before = app.thread.as_ref().unwrap().pane.offset_from_bottom;
+        app.update(wheel_msg(col, row, true), now);
+        assert!(app.thread.as_ref().unwrap().pane.offset_from_bottom < before);
+        assert_eq!(app.key_context(), KeyContext::Composer);
+    }
+
+    #[test]
+    fn thread_pane_resizes_by_drag_saves_its_width_and_replaces_in_a_narrow_terminal() {
+        let (mut app, now, _row, _key) =
+            thread_app(Network::Slack, ConversationKind::Channel, Capabilities::default());
+        let mut root = Message::plain("root", "Ada", "root text", 1, false);
+        root.thread = Some(thread_summary("th-1", 1));
+        let _ = open_thread_with(&mut app, root, vec![Message::plain("r1", "Bob", "reply", 2, false)], now);
+        let _ = app.drain_requests();
+        let panes = ui::panes_for(&app);
+        assert!(!panes.thread_replaces);
+        assert!(panes.messages.width >= crate::columns::MESSAGES_MIN);
+        assert_eq!(panes.thread.width, crate::columns::THREAD_DEFAULT);
+        let border = panes.thread_messages.x;
+        let row = 4;
+        assert!(!app.update(click_msg(border, row), now));
+        assert!(app.update(drag_msg(border - 5, row), now));
+        let resized = ui::panes_for(&app);
+        assert_eq!(resized.thread.width, crate::columns::THREAD_DEFAULT + 5);
+        assert!(resized.messages.width >= crate::columns::MESSAGES_MIN);
+        assert!(!app.update(up_msg(border - 5, row), now));
+        let saved = app.take_save_columns().expect("thread width saved");
+        assert_eq!(saved.thread, crate::columns::THREAD_DEFAULT + 5);
+
+        // Narrow terminal: the thread takes the conversation pane's place.
+        app.update(Msg::Resize(70, 30), now);
+        assert_eq!(app.focus_pane, FocusPane::Thread);
+        let narrow = ui::panes_for(&app);
+        assert!(narrow.thread_replaces, "thread replaces conversation at 70 columns");
+        assert_eq!(narrow.messages.width, 0);
+        assert_eq!(narrow.composer.width, 0);
+        assert_eq!(narrow.thread_messages.width, narrow.thread.width);
+        assert!(narrow.thread_messages.width >= crate::columns::MESSAGES_MIN);
+        let screen = screen_of(&app, 70, 30);
+        assert!(screen.contains("root text"), "{screen}");
+        assert!(screen.contains("reply"), "{screen}");
+        assert!(screen.contains("Thread composer"), "{screen}");
     }
 
 }

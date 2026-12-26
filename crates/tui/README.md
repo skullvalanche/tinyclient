@@ -5,15 +5,18 @@ now Phase 2: every network's structure is browsable (Home, Folders, Spaces, Tree
 Topics), a conversation can be read with rich text, custom emoji and images, messages can be
 sent, replied to, edited, deleted and retried, reactions can be added and removed, an
 emoji/sticker/GIF picker inserts emoji into the draft or sends a sticker/GIF after a visible
-confirmation, and a command palette (`Ctrl+K`) searches conversations, people, commands and
-messages.
+confirmation, a command palette (`Ctrl+K`) searches conversations, people, commands and
+messages, and a message's thread opens in its own resizable pane at the far right with its own
+composer.
 
 ## Safety rules
 
-- `MarkRead` is sent only when the terminal has said it is focused, a conversation is open,
-  a sent message is on screen, and the message pane is actually visible: never while the
-  palette or the picker covers it. When focus is unknown no `MarkRead` is sent. `Watching`
-  carries the same focus truth and only the visible rows and conversation.
+- `MarkRead` is sent only when the terminal has said it is focused, a conversation or thread is
+  open and focused, a sent message is on screen, and that pane is actually visible: never while
+  the palette or the picker covers it, never for a pane replaced in a narrow terminal, and never
+  for a pane that does not have focus. When focus is unknown no `MarkRead` is sent. `Watching`
+  carries the same focus truth and names the focused conversation or thread, and only the
+  visible rows and conversation.
 - Nothing is sent, reacted to, edited or deleted without an explicit key press or click. Picking an
   emoji in the picker inserts it into the composer draft; picking a sticker or GIF closes the
   picker and opens a visible confirmation in the composer (`Send this? It is not sent until
@@ -21,10 +24,13 @@ messages.
   without sending. `Delete` and `Discard` use a confirmation prompt too.
 - The palette's `StartDirect` is a separate, visible confirmation: the first `Enter` on a new
   person asks, a second `Enter` starts the conversation, and `Esc` cancels.
-- Composer drafts are kept per conversation key. Opening another conversation (palette jump,
-  network filter, sidebar navigation) parks the half-typed message with its original
-  conversation; it is never sent to or shown as the draft of the new conversation. Unsent
-  text lasts only while the client runs: drafts are never saved to or loaded from chatd.
+- Composer drafts are kept per conversation key, and a thread is its own conversation key with
+  its own compose box. Text in the thread box is sent only to the thread, never to the parent
+  conversation, and the parent's unsent text stays parked with the parent. Opening another
+  conversation (palette jump, network filter, sidebar navigation) parks the half-typed message
+  with its original conversation, and closes an open thread. Unsent text lasts only while the
+  client runs: drafts are never saved to or loaded from chatd. Sending happens only on an
+  explicit `Enter` in a composer; paste only inserts text.
 - Typing in the composer, the picker or the palette is text: printable characters, digits,
   the characters iTerm2 composes with Option on a US layout (`¡ ™ £ ¢ ∞ § ¶ • ª º`) and
   Option+digits are inserted into the text/query and never trigger a command or a network
@@ -45,8 +51,9 @@ messages.
 | `src/time.rs` | Local clock and day labels copied from `gui/time.rs` and `conversation/when.rs`. |
 | `src/ui/mod.rs` | `panes(width, height)`, `draw`, status line and hints, shared layout helpers. |
 | `src/ui/sidebar.rs` | Networks rail, Inbox list, Home, Folders, Spaces, Tree, Threads and Topics views, unread badges, watching rows. |
-| `src/ui/messages.rs` | Conversation header/list, rich message layout, reactions, media boxes, selection highlight, `visible_newest`, paging display. |
-| `src/ui/composer.rs` + `composer/{edit,format,mention}.rs` | Multiline composer, sending, reply, edit, delete/discard confirmations, mention and `:name:` completion, typing notices, failed send retry, picker choices. The emoji table is shared from `ui/picker/emoji.rs` (one copy). |
+| `src/ui/messages.rs` | Conversation header/list, rich message layout, reactions, media boxes, selection highlight, `visible_newest`, paging display, thread root + reply layout. |
+| `src/ui/thread.rs` | Thread pane drawing, sharing the message and composer drawing with the conversation column. |
+| `src/ui/composer.rs` + `composer/{edit,format,mention}.rs` | Multiline composer (conversation and thread), sending, reply, edit, delete/discard confirmations, mention and `:name:` completion, typing notices, failed send retry, picker choices. The emoji table is shared from `ui/picker/emoji.rs` (one copy). |
 | `src/ui/picker.rs` + `picker/{emoji,table}.rs` | Emoji, sticker and GIF picker; message selection; reactions; custom emoji drawing from media; the single emoji table and search. |
 | `src/ui/search.rs` | Command palette and message search (`Ctrl+K`), `Find`, `People`, `SearchMessages`, `SearchNetwork`, `StartDirect` confirmation. |
 | `src/ui/{signin,settings}.rs` | Reserved for Phase 3. |
@@ -81,19 +88,22 @@ building this.
   again to show all networks (same `App::set_inbox_filter` as `Option`+number).
 - Click an Inbox row or a navigation row (Home, Folders, Spaces, Tree, Threads, Topics) to
   select and open it through the same path as `Enter`. Headers and empty space do nothing.
-- Click inside the composer to focus it. It never sends and never cancels a confirmation.
-- Click a message line to select that message. Click a covered spoiler to reveal spoilers in
-  the conversation (`show_spoilers`, the same state `s` toggles). Click a reaction chip to
-  toggle that reaction on its message.
+- Click inside the conversation composer or the thread composer to focus that box; the focused
+  composer's title says `focused`. It never sends and never cancels a confirmation.
+- Click a message line to select that message and focus that pane (conversation or thread). Click
+  a covered spoiler to reveal spoilers in both panes (`show_spoilers`, the same state `s`
+  toggles). Click a reaction chip to toggle that reaction on its message. Click a
+  `↪ N replies in thread` line in the conversation to open that message's thread in the thread
+  pane.
 - Click a palette entry to run/open it with the same rules as `Enter`. Click a picker cell or
   list row to choose it (reaction picker reacts; composer picker inserts emoji, or opens the
   send confirmation for a sticker/GIF).
-- The mouse wheel scrolls the pane under the pointer. Over the message pane it scrolls three
-  lines per notch through the same scroll path as the keys, including loading older pages when
-  near the top and MarkRead gating. Over the Inbox or a navigation list it moves the selection
-  three rows per notch; over the palette one entry per notch; over the open picker one grid row
-  or list item per notch. It never moves keyboard focus, never opens a conversation, and never
-  touches the composer draft.
+- The mouse wheel scrolls the pane under the pointer. Over either message pane (conversation or
+  thread) it scrolls three lines per notch through the same scroll path as the keys, including
+  loading older pages when near the top and MarkRead gating. Over the Inbox or a navigation list
+  it moves the selection three rows per notch; over the palette one entry per notch; over the
+  open picker one grid row or list item per notch. It never moves keyboard focus, never opens a
+  conversation, and never touches a composer draft.
 - Hit-testing uses the same layout functions the drawing uses (shared row/top calculations,
   shared message layout and viewport range, shared picker and palette geometry), so drawing and
   clicks cannot drift.
@@ -103,17 +113,22 @@ building this.
 
 ## Column widths
 
-The three columns (Networks, the conversation list and the message/composer column) can be
-resized with the mouse. Drag the border between Networks and the list, or the border between the
-list and the messages, left or right. Dragging a border never clicks, opens or selects anything
-under it. Minimum widths are 8 cells for Networks, 12 for the conversation list and 20 for the
-messages/composer column; a drag clamps at those limits and redraws during the drag only when a
-column width actually changes.
+The columns (Networks, the conversation list, the conversation/composer column and, while a
+thread is open, the thread/composer column at the far right) can be resized with the mouse.
+Drag the border between Networks and the list, between the list and the conversation, or between
+the conversation and the thread pane, left or right. Dragging a border never clicks, opens or
+selects anything under it. Minimum widths are 8 cells for Networks, 12 for the conversation
+list, and 20 for each of the conversation and thread columns; a drag clamps at those limits and
+redraws during the drag only when a column width actually changes. When the terminal is too
+narrow for both the conversation and the thread column, the thread takes the conversation
+pane's place and the conversation column is not drawn.
 
-Double-click either border to reset both widths to their defaults (14 and 32). The chosen
-widths are saved when a drag ends in a small file named `tui-layout` inside the support
-directory from `protocol::support_dir()` (so `TINYCLIENT_DIR` runs keep their own). Writing
-happens on a worker thread, not the drawing thread; a missing or bad file means the defaults.
+Double-click any border to reset all widths to their defaults (14 for Networks, 32 for the list
+and 44 for the thread pane). The chosen widths are saved when a drag ends in a small file named
+`tui-layout` inside the support directory from `protocol::support_dir()` (so `TINYCLIENT_DIR`
+runs keep their own). Writing happens on a worker thread, not the drawing thread; a missing or
+bad file means the defaults, and an older file without a thread width uses the default thread
+width.
 
 When the terminal window shrinks, the widths are clamped for drawing and hit-testing so every
 column stays usable, without overwriting the saved preference; growing the window restores the
@@ -171,12 +186,31 @@ a conversation); within one pane every key has one meaning.
 | `x` | Delete the selected own message (or discard a failed own send) after a confirmation. |
 | `t` | Retry the selected failed send (or the newest failed send). |
 | `+` or `=` | Open the reaction picker for the selected message (the newest when none is selected). |
+| `T` | Open the selected message's thread in the thread pane (or start a thread there when the desktop client allows it for a message with no thread yet). |
+| `Ctrl+T` | While a thread is open, switch focus between the conversation composer and the thread composer. |
 | `s` | Toggle showing spoilers. |
-| `Enter`, `i` | Focus the composer. |
-| `Esc`, `h`, `Left`, `Backspace` | Leave the conversation back to the list. |
+| `Enter`, `i` | Focus this pane's composer (conversation or thread). |
+| `Esc`, `h`, `Left`, `Backspace` | Close the thread pane first if one is open, otherwise leave the conversation back to the list. |
 | `1`–`9`, `Option+1`–`Option+9`, `0`, `Option+0` | Network filter, as in the Inbox. |
 | `r` | Retry the connection when chatd is down. |
 | `q` | Quit. |
+
+### Thread pane (thread messages focused)
+
+Keys are the same as the Conversation pane for scrolling, `[` / `]` selection, `R` reply,
+`e` edit, `x` delete, `t` retry, `+` / `=` reactions and `s` spoilers, but every action acts on
+the thread's own conversation: its messages and its key never touch the parent conversation.
+`T` does not open a thread inside a thread. `Enter` / `i` focuses the thread composer, and
+`Ctrl+T` switches back to the conversation composer. `Esc`, `h`, `Left` and `Backspace` close
+the thread pane.
+
+### Thread composer (focused, typing into the thread)
+
+The same keys as the Composer section below. Its text, edits, deletes, reactions, replies and
+Up-arrow "edit my last sent message" all belong to the thread conversation only, and the
+parent conversation's draft stays parked. `Esc` runs the usual composer steps (completion,
+edit, reply, then leaving the box); once the box is no longer focused, the next `Esc` closes
+the thread pane. `Ctrl+T` switches focus back to the conversation composer.
 
 ### Composer (focused, typing a message)
 
@@ -204,7 +238,8 @@ a conversation); within one pane every key has one meaning.
 | `Ctrl+D`, `Ctrl+Delete` | Delete right. |
 | `Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Y` | Undo / redo / redo. |
 | `Ctrl+O` | Open the emoji/sticker/GIF picker (choice is inserted, or asks to confirm a sticker/GIF). |
-| `Ctrl+K` | Open the command palette (the draft is parked with this conversation). |
+| `Ctrl+K` | Open the command palette (the draft is parked with this conversation or thread). |
+| `Ctrl+T` | Switch focus to the other composer (conversation or thread) while a thread is open. |
 | `Ctrl+C` | Quit. |
 
 `:name:` completion offers the shared emoji table plus custom emoji from the account's

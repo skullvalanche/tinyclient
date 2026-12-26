@@ -1838,7 +1838,11 @@ fn message_dims(app: &App) -> Option<(usize, usize)> {
     if panes.too_small {
         return None;
     }
-    let inner = crate::ui::inner(panes.messages);
+    let rect = match app.effective_focus_pane() {
+        crate::app::FocusPane::Conversation => panes.messages,
+        crate::app::FocusPane::Thread => panes.thread_messages,
+    };
+    let inner = crate::ui::inner(rect);
     (inner.width > 0 && inner.height > 0).then_some((usize::from(inner.width), usize::from(inner.height)))
 }
 
@@ -1846,14 +1850,22 @@ fn reveal_message(app: &mut App, index: usize) {
     let Some((width, height)) = message_dims(app) else {
         return;
     };
-    let now = unix_now();
-    let opts = crate::ui::messages::LayoutOptions {
-        show_spoilers: app.show_spoilers,
-        media: Some(&app.media),
-        account: app.open.as_ref().map(|open| open.key.account()),
+    let Some(key) = app.active_key() else {
+        return;
     };
-    let laid = crate::ui::messages::layout_with(&app.open.as_ref().unwrap().messages, width, now, &opts);
-    let Some(open) = app.open.as_mut() else {
+    let now = unix_now();
+    let laid = {
+        let Some(pane) = app.pane_for_key(&key) else {
+            return;
+        };
+        let opts = crate::ui::messages::LayoutOptions {
+            show_spoilers: app.show_spoilers,
+            media: Some(&app.media),
+            account: Some(pane.key.account()),
+        };
+        crate::ui::messages::layout_pane_with(pane, width, now, &opts)
+    };
+    let Some(open) = app.pane_for_key_mut(&key) else {
         return;
     };
     let total = laid.lines.len();
@@ -2163,11 +2175,11 @@ impl PickerState {
 
 /// Moves the selected message in the open conversation and scrolls it into view.
 pub fn move_message_selection(app: &mut App, delta: isize) -> bool {
-    let Some(open) = app.open.as_ref() else {
+    let Some(open) = app.active_pane() else {
         return false;
     };
-    let ids: Vec<(String, usize)> = open
-        .messages
+    let display = crate::ui::messages::display_messages(open);
+    let ids: Vec<(String, usize)> = display
         .iter()
         .enumerate()
         .filter(|(_, message)| selectable(message))
@@ -2204,38 +2216,48 @@ pub fn move_message_selection(app: &mut App, delta: isize) -> bool {
 
 /// Opens the reaction picker for the selected message (the newest when none is selected).
 pub fn open_for_reactions(app: &mut App) -> bool {
-    let Some(open) = app.open.as_ref() else {
-        return false;
+    let (key, message, index, space, rules) = {
+        let Some(open) = app.active_pane() else {
+            return false;
+        };
+        if !open.loaded && open.root.is_none() {
+            app.notice = Some("Messages are still loading.".to_owned());
+            return false;
+        }
+        let key = open.key.clone();
+        let display = crate::ui::messages::display_messages(open);
+        let selectable_indices: Vec<usize> = display
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| selectable(message))
+            .map(|(index, _)| index)
+            .collect();
+        let selected_index = app
+            .picker
+            .selected
+            .as_ref()
+            .filter(|selected| selected.conversation == key)
+            .and_then(|selected| {
+                display
+                    .iter()
+                    .position(|message| message.id == selected.message_id && selectable(message))
+            })
+            .or_else(|| selectable_indices.last().copied());
+        let Some(index) = selected_index else {
+            app.notice = Some("Select a message to react to.".to_owned());
+            return false;
+        };
+        let space = open
+            .row
+            .space
+            .as_ref()
+            .map(|space| Key {
+                id: space.clone(),
+                ..key.clone()
+            });
+        let rules = app.picker.rules.get(&key).cloned();
+        (key, display[index].clone(), index, space, rules)
     };
-    if !open.loaded {
-        app.notice = Some("Messages are still loading.".to_owned());
-        return false;
-    }
-    let key = open.key.clone();
-    let selectable_indices: Vec<usize> = open
-        .messages
-        .iter()
-        .enumerate()
-        .filter(|(_, message)| selectable(message))
-        .map(|(index, _)| index)
-        .collect();
-    let selected_index = app
-        .picker
-        .selected
-        .as_ref()
-        .filter(|selected| selected.conversation == key)
-        .and_then(|selected| {
-            open.messages
-                .iter()
-                .position(|message| message.id == selected.message_id && selectable(message))
-        })
-        .or_else(|| selectable_indices.last().copied());
-    let Some(index) = selected_index else {
-        app.notice = Some("Select a message to react to.".to_owned());
-        return false;
-    };
-    let message = open.messages[index].clone();
-    let rules = app.picker.rules.get(&key).cloned();
     if let Some(rules) = &rules {
         if rules.set == ReactionSet::Off {
             app.notice = Some(if rules.why.is_empty() {
@@ -2257,14 +2279,6 @@ pub fn open_for_reactions(app: &mut App) -> bool {
         .find(|status| status.key == account)
         .map(|status| status.can)
         .unwrap_or_default();
-    let space = open
-        .row
-        .space
-        .as_ref()
-        .map(|space| Key {
-            id: space.clone(),
-            ..key.clone()
-        });
     app.picker.selected = Some(SelectedMessage {
         conversation: key.clone(),
         message_id: message.id.clone(),
@@ -2295,7 +2309,7 @@ pub fn open_for_reactions(app: &mut App) -> bool {
 
 /// Opens the emoji, sticker and GIF picker for the composer.
 pub fn open_for_composer(app: &mut App) -> bool {
-    let Some(open) = app.open.as_ref() else {
+    let Some(open) = app.active_pane() else {
         app.notice = Some("Open a conversation first.".to_owned());
         return false;
     };
@@ -2345,11 +2359,15 @@ pub fn open_for_composer(app: &mut App) -> bool {
 /// Sends the reaction chosen with Enter in the reaction picker, toggling mine off when the
 /// message already carries it.
 pub fn apply_reaction_choice(app: &mut App, message_id: &str, picked: Picked) -> bool {
-    let Some(open) = app.open.as_ref() else {
+    let Some(open) = app.active_pane() else {
         return false;
     };
     let conversation = open.key.clone();
-    let Some(message) = open.messages.iter().find(|message| message.id == message_id).cloned()
+    let display = crate::ui::messages::display_messages(open);
+    let Some(message) = display
+        .iter()
+        .find(|message| message.id == message_id)
+        .map(|message| (*message).clone())
     else {
         app.notice = Some("That message is gone.".to_owned());
         return true;
@@ -2463,6 +2481,7 @@ mod tests {
         app.open = Some(OpenConversation {
             key: row.key.clone(),
             row,
+            root: None,
             messages,
             last_read: None,
             older: false,

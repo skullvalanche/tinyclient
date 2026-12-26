@@ -47,6 +47,8 @@ pub struct MessageLayout {
     pub boxes: Vec<MediaBox>,
     /// Clickable reaction chips on each line, in display columns.
     pub line_reactions: Vec<Vec<crate::ui::picker::ReactionChip>>,
+    /// The line is a clickable "↪ N replies in thread" row.
+    pub line_thread: Vec<bool>,
 }
 
 /// What `layout_with` needs besides the messages and width.
@@ -166,6 +168,7 @@ fn push_line(
     out.line_emojis.push(emojis);
     out.line_emoji_files.push(emoji_files);
     out.line_reactions.push(Vec::new());
+    out.line_thread.push(false);
 }
 
 fn push_blank(out: &mut MessageLayout) {
@@ -186,16 +189,36 @@ pub fn layout_with(
     now: i64,
     opts: &LayoutOptions<'_>,
 ) -> MessageLayout {
+    layout_with_root(None, messages, width, now, opts)
+}
+
+/// Lays out a thread pane's root message followed by its replies, without repeating the root
+/// if a network's reply page includes it again.
+pub fn layout_with_root(
+    root: Option<&Message>,
+    messages: &[Message],
+    width: usize,
+    now: i64,
+    opts: &LayoutOptions<'_>,
+) -> MessageLayout {
     let mut out = MessageLayout::default();
     if width == 0 {
         return out;
+    }
+    let in_thread = root.is_some();
+    let mut all: Vec<&Message> = Vec::with_capacity(messages.len() + usize::from(in_thread));
+    if let Some(root) = root {
+        all.push(root);
+        all.extend(messages.iter().filter(|message| message.id != root.id));
+    } else {
+        all.extend(messages.iter());
     }
     let emoji_ready = |file: &MediaFile| opts.emoji_ready(file);
     let attachment_media = opts.media.zip(opts.account.as_ref());
     let font = opts.font();
     let mut last_day: Option<(i32, i32)> = None;
     let mut previous: Option<&Message> = None;
-    for (index, message) in messages.iter().enumerate() {
+    for (index, message) in all.iter().copied().enumerate() {
         let day = time::local_day(message.sent);
         let day_key = (day.year, day.of_year);
         let new_day = last_day != Some(day_key);
@@ -301,12 +324,79 @@ pub fn layout_with(
                 *last = chips;
             }
         }
-        if let Some(thread) = message.thread.as_ref().filter(|thread| thread.replies > 0) {
+        if let Some(thread) = message
+            .thread
+            .as_ref()
+            .filter(|thread| thread.replies > 0 && !in_thread)
+        {
             push_line(&mut out, thread_line(thread, width), Vec::new(), Vec::new(), Some(index));
+            if let Some(last) = out.line_thread.last_mut() {
+                *last = true;
+            }
         }
         previous = Some(message);
     }
     out
+}
+
+/// Lays out an open conversation or thread pane, including a thread's root message above
+/// its replies.
+pub fn layout_pane_with(
+    pane: &OpenConversation,
+    width: usize,
+    now: i64,
+    opts: &LayoutOptions<'_>,
+) -> MessageLayout {
+    layout_with_root(pane.root.as_ref(), &pane.messages, width, now, opts)
+}
+
+/// The messages a pane draws, oldest first: its root (for a thread) then its replies, with a
+/// repeated root dropped.
+pub fn display_messages(pane: &OpenConversation) -> Vec<&Message> {
+    let mut out = Vec::new();
+    if let Some(root) = &pane.root {
+        out.push(root);
+        out.extend(pane.messages.iter().filter(|message| message.id != root.id));
+    } else {
+        out.extend(pane.messages.iter());
+    }
+    out
+}
+
+/// The newest sent message on screen in a pane, or the newest drawn message for `visible_newest`.
+pub fn visible_newest_pane_with<'a>(
+    pane: &'a OpenConversation,
+    width: usize,
+    height: usize,
+    offset_from_bottom: usize,
+    now: i64,
+    opts: &LayoutOptions<'_>,
+) -> Option<&'a Message> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let messages = display_messages(pane);
+    if messages.is_empty() {
+        return None;
+    }
+    let laid = layout_with_root(pane.root.as_ref(), &pane.messages, width, now, opts);
+    let total = laid.lines.len();
+    let offset = offset_from_bottom.min(total.saturating_sub(height));
+    let end = total.saturating_sub(offset);
+    let start = end.saturating_sub(height);
+    let mut newest: Option<usize> = None;
+    for index in laid.line_messages[start..end].iter().flatten() {
+        let Some(message) = messages.get(*index) else {
+            continue;
+        };
+        if message.state == SendState::Sent
+            && !message.deleted
+            && newest.is_none_or(|prev| *index > prev)
+        {
+            newest = Some(*index);
+        }
+    }
+    newest.and_then(|index| messages.get(index).copied())
 }
 
 /// A file touched by the viewport: one for each visible image box and each visible custom emoji.
@@ -412,7 +502,7 @@ fn layout_for_pane(app: &App, pane: &OpenConversation, width: usize) -> MessageL
         media: Some(&app.media),
         account: Some(pane.key.account()),
     };
-    layout_with(&pane.messages, width, unix_now(), &opts)
+    layout_pane_with(pane, width, unix_now(), &opts)
 }
 
 /// The half-open line range `[start, end)` on screen, the same for drawing, MarkRead and clicks.
@@ -439,6 +529,8 @@ pub enum MessageClick {
         message_id: String,
         reaction: protocol::Reaction,
     },
+    /// Open the thread whose reply line was clicked.
+    Thread(String),
 }
 
 fn rect_has(rect: Rect, col: u16, row: u16) -> bool {
@@ -453,12 +545,24 @@ fn rect_has(rect: Rect, col: u16, row: u16) -> bool {
 /// Hit-tests a message pane point using the same layout, viewport range and media state the
 /// drawing uses.
 pub fn click_target(app: &App, area: Rect, col: u16, row: u16) -> Option<MessageClick> {
+    let pane = app.open.as_ref()?;
+    click_target_pane(app, pane, area, col, row)
+}
+
+/// Hit-tests a message pane (a conversation or a thread) with the same layout the drawing
+/// uses.
+pub fn click_target_pane(
+    app: &App,
+    pane: &OpenConversation,
+    area: Rect,
+    col: u16,
+    row: u16,
+) -> Option<MessageClick> {
     let inner = crate::ui::inner(area);
     if !rect_has(inner, col, row) {
         return None;
     }
-    let pane = app.open.as_ref()?;
-    if !pane.loaded || pane.messages.is_empty() {
+    if (!pane.loaded && pane.root.is_none()) || pane.messages.is_empty() && pane.root.is_none() {
         return None;
     }
     let laid = layout_for_pane(app, pane, usize::from(inner.width));
@@ -476,11 +580,12 @@ pub fn click_target(app: &App, area: Rect, col: u16, row: u16) -> Option<Message
     if text::hidden_spoiler_at(line, col_index) {
         return Some(MessageClick::Spoiler);
     }
+    let messages = display_messages(pane);
     if let Some(chips) = laid.line_reactions.get(line_index) {
         for chip in chips {
             if col_index >= chip.start && col_index < chip.end {
                 let message_index = laid.line_messages.get(line_index).copied().flatten()?;
-                let message = pane.messages.get(message_index)?;
+                let message = messages.get(message_index)?;
                 return Some(MessageClick::Reaction {
                     message_id: message.id.clone(),
                     reaction: chip.reaction.clone(),
@@ -489,9 +594,12 @@ pub fn click_target(app: &App, area: Rect, col: u16, row: u16) -> Option<Message
         }
     }
     let message_index = laid.line_messages.get(line_index).copied().flatten()?;
-    let message = pane.messages.get(message_index)?;
+    let message = messages.get(message_index)?;
     if message.kind == MessageKind::System || message.deleted {
         return None;
+    }
+    if laid.line_thread.get(line_index).copied().unwrap_or(false) {
+        return Some(MessageClick::Thread(message.id.clone()));
     }
     Some(MessageClick::Select(message.id.clone()))
 }
@@ -501,14 +609,35 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         .open
         .as_ref()
         .map_or_else(|| "Messages".to_owned(), |pane| pane.row.title.clone());
-    let title = text::truncate(&title, usize::from(area.width.saturating_sub(4)).max(1));
+    draw_pane(frame, app, area, app.open.as_ref(), &title);
+}
+
+pub fn draw_thread(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(thread) = app.thread.as_ref() else {
+        return;
+    };
+    let title = text::truncate(
+        &format!("Thread · {}", thread.pane.row.title),
+        usize::from(area.width.saturating_sub(4)).max(1),
+    );
+    draw_pane(frame, app, area, Some(&thread.pane), &title);
+}
+
+fn draw_pane(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    pane: Option<&OpenConversation>,
+    title: &str,
+) {
+    let title = text::truncate(title, usize::from(area.width.saturating_sub(4)).max(1));
     let block = Block::bordered().title(format!(" {title} "));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let Some(pane) = app.open.as_ref() else {
+    let Some(pane) = pane else {
         frame.render_widget(
             Paragraph::new("Select a conversation on the left.")
                 .style(Style::default().fg(Color::DarkGray)),
@@ -516,14 +645,14 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         );
         return;
     };
-    if !pane.loaded {
+    if !pane.loaded && pane.root.is_none() {
         frame.render_widget(
             Paragraph::new("Loading messages…").style(Style::default().fg(Color::DarkGray)),
             inner,
         );
         return;
     }
-    if pane.messages.is_empty() {
+    if pane.messages.is_empty() && pane.root.is_none() {
         frame.render_widget(
             Paragraph::new("No messages.").style(Style::default().fg(Color::DarkGray)),
             inner,
@@ -535,10 +664,11 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let total = laid.lines.len();
     let height = usize::from(inner.height);
     let (start, end) = viewport_bounds(total, height, pane.offset_from_bottom);
+    let messages = display_messages(pane);
     let selected = app
         .picker
         .selected_message_id(&pane.key)
-        .and_then(|id| pane.messages.iter().position(|message| message.id == id));
+        .and_then(|id| messages.iter().position(|message| message.id == id));
     for (row, line) in laid.lines[start..end].iter().enumerate() {
         let y = inner.y + row as u16;
         let mut line = line.clone();
@@ -621,6 +751,16 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             );
         }
     }
+    if pane.root.is_some() && !pane.loaded {
+        let width = usize::from(inner.width);
+        if width > 0 && inner.height > 0 {
+            frame.render_widget(
+                Paragraph::new(text::truncate("Loading replies…", width))
+                    .style(Style::default().fg(Color::DarkGray)),
+                Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+            );
+        }
+    }
 }
 
 /// Lines of one conversation at the current pane width, for the app's scroll bounds.
@@ -636,7 +776,7 @@ pub fn line_count_with(
     now: i64,
     opts: &LayoutOptions<'_>,
 ) -> usize {
-    layout_with(&pane.messages, width, now, opts).lines.len()
+    layout_pane_with(pane, width, now, opts).lines.len()
 }
 
 #[cfg(test)]
@@ -864,6 +1004,7 @@ mod tests {
         let pane = OpenConversation {
             key: row.key.clone(),
             row,
+            root: None,
             messages: vec![first, second],
             last_read: None,
             older: false,
@@ -893,6 +1034,7 @@ mod tests {
         app.open = Some(OpenConversation {
             key: row.key.clone(),
             row,
+            root: None,
             messages,
             last_read: None,
             older: false,

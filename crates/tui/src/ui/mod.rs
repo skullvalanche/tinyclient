@@ -12,6 +12,7 @@ pub mod search;
 pub mod settings;
 pub mod sidebar;
 pub mod signin;
+pub mod thread;
 
 use crate::app::{App, Connection, FocusState};
 use crate::columns::{self, Columns};
@@ -34,6 +35,11 @@ pub struct Panes {
     pub conversations: Rect,
     pub messages: Rect,
     pub composer: Rect,
+    pub thread: Rect,
+    pub thread_messages: Rect,
+    pub thread_composer: Rect,
+    /// The terminal is too narrow for both columns, so the thread takes the conversation's place.
+    pub thread_replaces: bool,
     pub status: Rect,
     pub too_small: bool,
 }
@@ -45,6 +51,8 @@ pub enum Divider {
     Networks,
     /// Between the conversation list and the message/composer column.
     Conversations,
+    /// Between the conversation and the thread pane.
+    Thread,
 }
 
 /// The pane rectangles for a terminal of this size with the default column widths. Used by
@@ -56,13 +64,17 @@ pub fn panes(width: u16, height: u16) -> Panes {
 
 /// The pane rectangles for the app, using its saved column widths clamped to the terminal.
 pub fn panes_for(app: &App) -> Panes {
-    panes_with(app.width, app.height, app.columns)
+    panes_with_thread(app.width, app.height, app.columns, app.thread.is_some())
 }
 
 /// The pane rectangles for a terminal of this size and a column preference, clamped for the
 /// current width. Used both for drawing and for knowing how many lines and rows are on screen
 /// (paging, watching, MarkRead, clicks and the wheel).
 pub fn panes_with(width: u16, height: u16, columns: Columns) -> Panes {
+    panes_with_thread(width, height, columns, false)
+}
+
+pub fn panes_with_thread(width: u16, height: u16, columns: Columns, thread_open: bool) -> Panes {
     let full = Rect::new(0, 0, width, height);
     if width < MIN_WIDTH || height < MIN_HEIGHT {
         return Panes {
@@ -70,31 +82,79 @@ pub fn panes_with(width: u16, height: u16, columns: Columns) -> Panes {
             conversations: full,
             messages: full,
             composer: full,
+            thread: full,
+            thread_messages: full,
+            thread_composer: full,
+            thread_replaces: false,
             status: full,
             too_small: true,
         };
     }
     let status = Rect::new(0, height - 1, width, 1);
     let body_height = height - 1;
-    let (networks_w, conversations_w, messages_w) = columns::widths(width, columns);
+    let (networks_w, conversations_w, right_w) = columns::widths(width, columns);
     let networks = Rect::new(0, 0, networks_w, body_height);
     let conversations = Rect::new(networks_w, 0, conversations_w, body_height);
-    let right_column = Rect::new(networks_w + conversations_w, 0, messages_w, body_height);
-    let right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(6)])
-        .split(right_column);
+    let right_x = networks_w + conversations_w;
+    let split_vertical = |rect: Rect| -> (Rect, Rect) {
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(4), Constraint::Length(6)])
+            .split(rect);
+        (parts[0], parts[1])
+    };
+    if !thread_open {
+        let right_column = Rect::new(right_x, 0, right_w, body_height);
+        let (messages, composer) = split_vertical(right_column);
+        return Panes {
+            networks,
+            conversations,
+            messages,
+            composer,
+            thread: Rect::new(right_x + right_w, 0, 0, body_height),
+            thread_messages: Rect::new(right_x + right_w, 0, 0, 0),
+            thread_composer: Rect::new(right_x + right_w, 0, 0, 0),
+            thread_replaces: false,
+            status,
+            too_small: false,
+        };
+    }
+    let (conversation_w, thread_w, replaces) = columns::thread_split(right_w, columns);
+    if replaces {
+        let column = Rect::new(right_x, 0, thread_w, body_height);
+        let (thread_messages, thread_composer) = split_vertical(column);
+        return Panes {
+            networks,
+            conversations,
+            messages: Rect::new(right_x, 0, 0, 0),
+            composer: Rect::new(right_x, 0, 0, 0),
+            thread: column,
+            thread_messages,
+            thread_composer,
+            thread_replaces: true,
+            status,
+            too_small: false,
+        };
+    }
+    let conversation_column = Rect::new(right_x, 0, conversation_w, body_height);
+    let thread_column = Rect::new(right_x + conversation_w, 0, thread_w, body_height);
+    let (messages, composer) = split_vertical(conversation_column);
+    let (thread_messages, thread_composer) = split_vertical(thread_column);
     Panes {
         networks,
         conversations,
-        messages: right[0],
-        composer: right[1],
+        messages,
+        composer,
+        thread: thread_column,
+        thread_messages,
+        thread_composer,
+        thread_replaces: false,
         status,
         too_small: false,
     }
 }
 
-/// The border under a point, when it is on one of the two column dividers in the body rows.
+/// The border under a point, when it is on one of the column dividers in the body rows.
 pub fn divider_at(panes: &Panes, col: u16, row: u16) -> Option<Divider> {
     if panes.too_small || row >= panes.status.y {
         return None;
@@ -108,6 +168,13 @@ pub fn divider_at(panes: &Panes, col: u16, row: u16) -> Option<Divider> {
     let second_right = panes.messages.x;
     if col >= second_left && col <= second_right {
         return Some(Divider::Conversations);
+    }
+    if panes.thread.width > 0 && !panes.thread_replaces && panes.messages.width > 0 {
+        let third_left = panes.messages.right().saturating_sub(1);
+        let third_right = panes.thread_messages.x;
+        if col >= third_left && col <= third_right {
+            return Some(Divider::Thread);
+        }
     }
     None
 }
@@ -136,8 +203,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     sidebar::draw_networks(frame, app, panes.networks);
     sidebar::draw_inbox(frame, app, panes.conversations);
-    messages::draw(frame, app, panes.messages);
-    composer::draw(frame, app, panes.composer);
+    if !panes.thread_replaces {
+        messages::draw(frame, app, panes.messages);
+        composer::draw(frame, app, panes.composer);
+    }
+    if app.thread.is_some() {
+        thread::draw(frame, app, panes.thread_messages, panes.thread_composer);
+    }
     draw_status(frame, app, panes.status);
     picker::draw(frame, app, area);
     search::draw(frame, app);
@@ -220,8 +292,11 @@ fn right_words(app: &App) -> (String, Style) {
         KeyContext::Inbox => {
             "j/k move  Enter open  Ctrl+K  n home  f folders  s spaces  Option+1-9 filter  Option+0 all  r retry  q quit"
         }
+        KeyContext::Conversation if app.effective_focus_pane() == crate::app::FocusPane::Thread => {
+            "j/k scroll  Ctrl+T conversation  Ctrl+K  Ctrl+O emoji  i write  Esc close thread  q quit"
+        }
         KeyContext::Conversation => {
-            "j/k scroll  Ctrl+K  Ctrl+O emoji  Option+1-9 filter  Option+0 all  i write  Esc back  q quit"
+            "j/k scroll  Ctrl+K  Ctrl+O emoji  Option+1-9 filter  Option+0 all  i write  Esc back  T thread  Ctrl+T switch  q quit"
         }
         KeyContext::Composer => composer::status_hint(),
         KeyContext::Picker => app.picker.hint(),
@@ -230,7 +305,7 @@ fn right_words(app: &App) -> (String, Style) {
 }
 
 fn typing_line(app: &App) -> Option<String> {
-    let open = app.open.as_ref()?;
+    let open = app.active_pane()?;
     let typists: Vec<_> = open.typists.iter().map(|t| &t.typist).collect();
     if typists.is_empty() {
         return None;
@@ -307,6 +382,7 @@ mod tests {
         app.open = Some(OpenConversation {
             key: row.key.clone(),
             row,
+            root: None,
             messages: vec![
                 Message::plain("m1", "Yusuf", "hello from the test", 1, false),
                 Message::plain("m2", "Robin", "hi back", 2, true),
