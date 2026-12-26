@@ -10,11 +10,11 @@ use crate::client::ClientError;
 use crate::keys::{self, KeyAction, KeyContext, ScrollStep};
 use crate::ui;
 use crate::ui::messages;
-use crossterm::event::{KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use protocol::{
-    Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key, Keychain, Message, Network,
-    NetworkStatus, Page, Request, Response, SendState, Typist, Watching, AccountStatus, PAGE_LIMIT,
-    ROWS_WATCHED,
+    CatalogKind, Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key, Keychain, Message,
+    Network, NetworkStatus, Page, Request, Response, SendState, Typist, Watching, AccountStatus,
+    PAGE_LIMIT, ROWS_WATCHED,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -89,6 +89,19 @@ pub enum Tag {
     MessagesOlder { key: Key },
     Watch { conversation: Option<Key> },
     MarkRead { key: Key, message_id: String },
+    React {
+        conversation: Key,
+        message_id: String,
+        emoji: String,
+        on: bool,
+        burst: bool,
+    },
+    Reactions { conversation: Key },
+    Catalog {
+        kind: CatalogKind,
+        token: u64,
+        append: bool,
+    },
 }
 
 /// Every kind of input reaches `App::update` as one of these.
@@ -194,6 +207,8 @@ pub struct App {
     pub open: Option<OpenConversation>,
     /// A one-line message from a refusal or a failed request, cleared on the next keypress.
     pub notice: Option<String>,
+    /// Reactions, message selection and the emoji, sticker and GIF picker.
+    pub picker: ui::picker::PickerState,
     pub quit: bool,
     restart_client: bool,
     outbox: Vec<Ask>,
@@ -216,6 +231,7 @@ impl App {
             inbox: InboxState::default(),
             open: None,
             notice: None,
+            picker: ui::picker::PickerState::default(),
             quit: false,
             restart_client: false,
             outbox: Vec::new(),
@@ -226,7 +242,9 @@ impl App {
     }
 
     pub fn key_context(&self) -> KeyContext {
-        if self.open.is_some() {
+        if self.picker.is_open() {
+            KeyContext::Picker
+        } else if self.open.is_some() {
             KeyContext::Conversation
         } else {
             KeyContext::Inbox
@@ -235,6 +253,22 @@ impl App {
 
     pub fn drain_requests(&mut self) -> Vec<Ask> {
         std::mem::take(&mut self.outbox)
+    }
+
+    pub(crate) fn queue(&mut self, tag: Tag, request: Request) {
+        self.ask(tag, request);
+    }
+
+    /// Opens the emoji, sticker and GIF picker for the composer.
+    #[allow(dead_code)]
+    pub fn open_composer_picker(&mut self) -> bool {
+        ui::picker::open_for_composer(self)
+    }
+
+    /// A pick made in the composer picker: an emoji to insert, or a sticker/GIF to send.
+    #[allow(dead_code)]
+    pub fn take_picker_choice(&mut self) -> Option<ui::picker::Picked> {
+        self.picker.take_composer_choice()
     }
 
     pub fn take_restart_client(&mut self) -> bool {
@@ -396,6 +430,9 @@ impl App {
         if let Some(due) = self.watch.due {
             consider(due);
         }
+        if let Some(at) = self.picker.next_deadline() {
+            consider(at);
+        }
         deadline
     }
 
@@ -419,6 +456,13 @@ impl App {
         }
         if self.watch.due.is_some_and(|due| due <= now) {
             self.send_watch(now);
+        }
+        let picker_out = self.picker.on_timer(now);
+        for (tag, request) in picker_out.asks {
+            self.ask(tag, request);
+        }
+        if picker_out.dirty {
+            dirty = true;
         }
         dirty
     }
@@ -457,6 +501,27 @@ impl App {
                 dirty = true;
             }
             self.touch_input(now);
+        }
+        if self.picker.is_open() {
+            if key.kind == KeyEventKind::Press
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('c')
+            {
+                self.quit = true;
+                return true;
+            }
+            let outcome = self.picker.on_key(key, now, self.width, self.height);
+            for (tag, request) in outcome.asks {
+                self.ask(tag, request);
+            }
+            if let Some((message_id, picked)) = outcome.react {
+                dirty |= ui::picker::apply_reaction_choice(self, &message_id, picked);
+            }
+            if let Some(words) = outcome.notice {
+                self.notice = Some(words);
+                dirty = true;
+            }
+            return dirty || outcome.dirty;
         }
         let context = self.key_context();
         let action = keys::map(key, context);
@@ -533,6 +598,9 @@ impl App {
             }
             KeyAction::ScrollTop => self.scroll_messages_top(now) || dirty,
             KeyAction::ScrollBottom => self.scroll_messages_bottom(now) || dirty,
+            KeyAction::SelectMessagePrev => ui::picker::move_message_selection(self, -1) || dirty,
+            KeyAction::SelectMessageNext => ui::picker::move_message_selection(self, 1) || dirty,
+            KeyAction::OpenReactions => ui::picker::open_for_reactions(self) || dirty,
             KeyAction::None => dirty,
         }
     }
@@ -562,6 +630,7 @@ impl App {
         }
         self.width = width;
         self.height = height;
+        self.picker.on_resize(width, height);
         self.clamp_inbox_scroll();
         self.clamp_open_scroll();
         self.mark_watch_dirty(now);
@@ -830,10 +899,14 @@ impl App {
         self.ask(
             Tag::MessagesNewest { key: key.clone() },
             Request::Messages {
-                conversation: key,
+                conversation: key.clone(),
                 page: Page::Newest,
                 limit: PAGE_LIMIT,
             },
+        );
+        self.ask(
+            Tag::Reactions { conversation: key.clone() },
+            Request::Reactions { conversation: key },
         );
     }
 
@@ -1070,8 +1143,48 @@ impl App {
                 self.maybe_mark_read(now);
                 false
             }
+            (
+                Tag::Reactions { conversation },
+                Ok(Response::Reactions {
+                    conversation: answered,
+                    rules,
+                }),
+            ) => {
+                if answered != conversation {
+                    return false;
+                }
+                let asks = self.picker.set_rules(conversation, rules);
+                for (tag, request) in asks {
+                    self.ask(tag, request);
+                }
+                true
+            }
+            (Tag::React { .. }, Ok(Response::Ok)) => false,
+            (Tag::Reactions { .. }, Ok(Response::Error { .. })) => false,
+            (
+                Tag::Catalog { kind, token, append },
+                Ok(Response::Catalog { items, cursor }),
+            ) => {
+                let outcome = self.picker.catalog_answer(kind, token, append, items, cursor);
+                for (tag, request) in outcome.asks {
+                    self.ask(tag, request);
+                }
+                outcome.dirty
+            }
+            (
+                Tag::Catalog { kind, token, .. },
+                Ok(Response::Error { code, detail }),
+            ) => {
+                let words = error_words("load the picker", code, &detail);
+                self.picker.catalog_failed(kind, token, words.clone());
+                self.notice = Some(words);
+                true
+            }
             (tag, Ok(Response::Error { code, detail })) => {
                 let words = error_words(action_of(&tag), code, &detail);
+                if let Tag::React { conversation, .. } = &tag {
+                    self.picker.forget_rules(conversation);
+                }
                 self.fail_tag(&tag, true);
                 self.notice = Some(words);
                 true
@@ -1090,11 +1203,19 @@ impl App {
 
     fn answer_failed(&mut self, tag: Tag, err: ClientError) -> bool {
         let gone = matches!(err, ClientError::Gone);
+        let words = err.words(action_of(&tag));
+        if let Tag::Catalog { kind, token, .. } = &tag {
+            self.picker.catalog_failed(*kind, *token, words.clone());
+        }
+        if let Tag::React { conversation, .. } = &tag {
+            self.picker.forget_rules(conversation);
+        }
+        let silent = matches!(&tag, Tag::Reactions { .. });
         self.fail_tag(&tag, gone);
-        if gone {
+        if gone || silent {
             return false;
         }
-        self.notice = Some(err.words(action_of(&tag)));
+        self.notice = Some(words);
         true
     }
 
@@ -1122,7 +1243,12 @@ impl App {
                     }
                 }
             }
-            Tag::Row { .. } | Tag::Status | Tag::Watch { .. } => {}
+            Tag::Row { .. }
+            | Tag::Status
+            | Tag::Watch { .. }
+            | Tag::React { .. }
+            | Tag::Reactions { .. }
+            | Tag::Catalog { .. } => {}
             Tag::MarkRead { .. } => {
                 if let Some((key, id)) = self.read.in_flight.take() {
                     if self.read.last_sent.get(&key) == Some(&id) {
@@ -1353,6 +1479,9 @@ fn action_of(tag: &Tag) -> &'static str {
         Tag::MessagesOlder { .. } => "load earlier messages",
         Tag::Watch { .. } => "watch the open chats",
         Tag::MarkRead { .. } => "mark that read",
+        Tag::React { .. } => "react to that message",
+        Tag::Reactions { .. } => "check what reactions this chat takes",
+        Tag::Catalog { .. } => "load the picker",
     }
 }
 

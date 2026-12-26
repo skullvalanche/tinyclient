@@ -9,6 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 pub enum KeyContext {
     Inbox,
     Conversation,
+    Picker,
 }
 
 impl KeyContext {
@@ -16,6 +17,7 @@ impl KeyContext {
     pub fn text_input_focused(self) -> bool {
         match self {
             KeyContext::Inbox | KeyContext::Conversation => false,
+            KeyContext::Picker => true,
         }
     }
 }
@@ -46,6 +48,9 @@ pub enum KeyAction {
     ScrollDown(ScrollStep),
     ScrollTop,
     ScrollBottom,
+    SelectMessagePrev,
+    SelectMessageNext,
+    OpenReactions,
 }
 
 fn digit_number(digit: u8) -> KeyAction {
@@ -132,8 +137,12 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::PageUp | KeyCode::Char('b') => KeyAction::ScrollUp(ScrollStep::Page),
             KeyCode::Char('g') | KeyCode::Home => KeyAction::ScrollTop,
             KeyCode::Char('G') | KeyCode::End => KeyAction::ScrollBottom,
+            KeyCode::Char('[') => KeyAction::SelectMessagePrev,
+            KeyCode::Char(']') => KeyAction::SelectMessageNext,
+            KeyCode::Char('+') | KeyCode::Char('=') => KeyAction::OpenReactions,
             _ => KeyAction::None,
         },
+        KeyContext::Picker => KeyAction::None,
     }
 }
 
@@ -266,6 +275,26 @@ mod tests {
                 KeyAction::None
             );
         }
+    }
+
+    #[test]
+    fn message_selection_and_reaction_keys() {
+        assert_eq!(
+            map(key(KeyCode::Char('['), KeyModifiers::NONE), KeyContext::Conversation),
+            KeyAction::SelectMessagePrev
+        );
+        assert_eq!(
+            map(key(KeyCode::Char(']'), KeyModifiers::NONE), KeyContext::Conversation),
+            KeyAction::SelectMessageNext
+        );
+        assert_eq!(
+            map(key(KeyCode::Char('+'), KeyModifiers::SHIFT), KeyContext::Conversation),
+            KeyAction::OpenReactions
+        );
+        assert_eq!(
+            map(key(KeyCode::Enter, KeyModifiers::NONE), KeyContext::Picker),
+            KeyAction::None
+        );
     }
 
     #[test]

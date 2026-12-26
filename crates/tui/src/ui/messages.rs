@@ -165,6 +165,9 @@ pub fn layout(messages: &[Message], width: usize, now: i64) -> MessageLayout {
                 push_line(&mut out, line, Some(index));
             }
         }
+        if let Some(line) = crate::ui::picker::reaction_line(&message.reactions, width) {
+            push_line(&mut out, line, Some(index));
+        }
         previous = Some(message);
     }
     out
@@ -244,10 +247,20 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let offset = pane.offset_from_bottom.min(total.saturating_sub(height));
     let end = total.saturating_sub(offset);
     let start = end.saturating_sub(height);
+    let selected = app
+        .picker
+        .selected_message_id(&pane.key)
+        .and_then(|id| pane.messages.iter().position(|message| message.id == id));
     for (row, line) in laid.lines[start..end].iter().enumerate() {
         let y = inner.y + row as u16;
+        let mut line = line.clone();
+        if let Some(index) = selected {
+            if laid.line_messages.get(start + row).copied().flatten() == Some(index) {
+                line = line.style(Style::default().bg(Color::DarkGray));
+            }
+        }
         frame.render_widget(
-            Paragraph::new(line.clone()),
+            Paragraph::new(line),
             Rect::new(inner.x, y, inner.width, 1),
         );
     }

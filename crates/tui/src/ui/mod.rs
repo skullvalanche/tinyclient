@@ -110,6 +110,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     messages::draw(frame, app, panes.messages);
     composer::draw(frame, app, panes.composer);
     draw_status(frame, app, panes.status);
+    picker::draw(frame, app, area);
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
@@ -176,6 +177,12 @@ fn keychain_words(keychain: &Keychain) -> Option<String> {
 }
 
 fn right_words(app: &App) -> (String, Style) {
+    if app.picker.is_open() {
+        return (
+            app.picker.hint().to_owned(),
+            Style::default().fg(Color::DarkGray),
+        );
+    }
     if let Some(line) = typing_line(app) {
         return (line, Style::default().fg(Color::Cyan));
     }
@@ -184,8 +191,9 @@ fn right_words(app: &App) -> (String, Style) {
             "j/k move  Enter open  Option+1-9 filter  Option+0 all  r retry  q quit"
         }
         KeyContext::Conversation => {
-            "j/k scroll  PgUp/PgDn  Option+1-9 filter  Option+0 all  Esc back  q quit"
+            "j/k scroll  [ ] select  + react  Option+1-9 filter  Option+0 all  Esc back  q quit"
         }
+        KeyContext::Picker => app.picker.hint(),
     };
     (hint.to_owned(), Style::default().fg(Color::DarkGray))
 }
