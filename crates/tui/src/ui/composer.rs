@@ -299,6 +299,13 @@ impl Rows for WrappedRows {
     }
 }
 
+fn editable(message: &Message) -> bool {
+    message.outgoing
+        && !message.deleted
+        && message.state == SendState::Sent
+        && message.kind == protocol::MessageKind::Normal
+}
+
 fn typing_interval(network: Network) -> Duration {
     Duration::from_secs(match network {
         Network::Discord
@@ -798,14 +805,34 @@ impl App {
             self.notice = Some("Select one of your own sent messages to edit.".to_owned());
             return true;
         };
-        if !message.outgoing
-            || message.deleted
-            || message.state != SendState::Sent
-            || message.kind != protocol::MessageKind::Normal
-        {
+        if !editable(&message) {
             self.notice = Some("Select one of your own sent messages to edit.".to_owned());
             return true;
         }
+        self.start_edit(key, message)
+    }
+
+    /// `Up` in an empty box: edit my newest message. False when there is nothing to edit.
+    fn edit_last_sent(&mut self, key: &Key) -> bool {
+        let empty = self.composer.entries.get(key).is_some_and(|entry| {
+            entry.edit.is_none() && entry.pending_send.is_none() && entry.editor.text().is_empty()
+        });
+        if !empty {
+            return false;
+        }
+        let Some(message) = self
+            .open
+            .as_ref()
+            .filter(|open| open.key == *key)
+            .and_then(|open| open.messages.iter().rev().find(|message| editable(message)))
+            .cloned()
+        else {
+            return false;
+        };
+        self.start_edit(key.clone(), message)
+    }
+
+    fn start_edit(&mut self, key: Key, message: Message) -> bool {
         let (source, tokens) = mention::source(&message);
         let mut dirty = false;
         if let Some(entry) = self.composer.entries.get_mut(&key) {
@@ -967,6 +994,9 @@ impl App {
                     return true;
                 }
             }
+        }
+        if action == ComposerAction::Up && self.edit_last_sent(&key) {
+            return true;
         }
         let old_text = match self.composer.entries.get(&key) {
             Some(entry) => entry.editor.text().to_owned(),
@@ -2373,6 +2403,33 @@ mod tests {
             .drain_requests()
             .iter()
             .all(|ask| !matches!(ask.request, Request::SetDraft { .. })));
+    }
+
+    #[test]
+    fn up_in_an_empty_composer_edits_my_last_message() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        let mine = Message::plain("m1", "Me", "teh typo", 1, true);
+        let theirs = Message::plain("m2", "Ada", "newer", 2, false);
+        app.apply_newest(key.clone(), vec![mine, theirs], None, false, false, now);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE, now);
+        assert_eq!(app.composer_draft(&key).as_deref(), Some("teh typo"));
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert_eq!(entry.edit.as_ref().unwrap().message_id, "m1");
+    }
+
+    #[test]
+    fn up_with_text_in_the_composer_only_moves_the_cursor() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        let mine = Message::plain("m1", "Me", "old", 1, true);
+        app.apply_newest(key.clone(), vec![mine], None, false, false, now);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        app.update(Msg::Paste("half typed".into()), now);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE, now);
+        assert_eq!(app.composer_draft(&key).as_deref(), Some("half typed"));
+        assert!(app.composer.entries.get(&key).unwrap().edit.is_none());
     }
 
     #[test]

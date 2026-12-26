@@ -187,6 +187,7 @@ a conversation); within one pane every key has one meaning.
 | `Shift+Enter`, `Option+Enter`, `Ctrl+Enter` | New line. |
 | `Esc` | Dismiss a completion, cancel an edit, or leave the composer back to the conversation. |
 | `Tab` / `Shift+Tab` (`BackTab`) | Accept the selected completion / step to the previous completion. |
+| `Up` in an empty composer | Edit your last sent message; `Enter` saves, `Esc` cancels. |
 | `Up`, `Down` (and `Shift+Up/Down`) | Move through the completion list when it is open; otherwise move the cursor / select lines. |
 | `Left`, `Right` (and `Shift+Left/Right`) | Move / select by character. |
 | `Option+Left`, `Option+Right` (and `Shift` variants) | Move / select by word. |
