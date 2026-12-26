@@ -31,6 +31,8 @@ use std::time::Instant;
 fn main() -> io::Result<()> {
     protocol::crash::install_panic_hook("tinyclient-tui");
     time::init();
+    // Query the terminal before input starts reading from stdin, as ratatui-image requires.
+    let picker = media::query_picker();
     let mut terminal = ratatui::try_init()?;
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -48,15 +50,23 @@ fn main() -> io::Result<()> {
         restore_terminal();
         return Err(err);
     }
-    let result = run(&mut terminal);
+    let result = run(&mut terminal, picker);
     restore_terminal();
     result
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
+fn run(
+    terminal: &mut ratatui::DefaultTerminal,
+    picker: Option<ratatui_image::picker::Picker>,
+) -> io::Result<()> {
     let size = terminal.size()?;
     let mut app = App::new(size.width, size.height);
     let (tx, rx) = mpsc::channel::<Msg>();
+    if let Some(picker) = picker {
+        let font = picker.font_size();
+        let worker = media::spawn_worker(picker, tx.clone());
+        app.configure_media(font, worker);
+    }
     spawn_input(tx.clone());
     client::start(tx.clone());
     let mut dirty = true;

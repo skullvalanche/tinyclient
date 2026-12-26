@@ -103,6 +103,7 @@ pub enum KeyAction {
     DeleteSelected,
     RetryFailed,
     OpenReactions,
+    ToggleSpoilers,
 }
 
 fn digit_number(digit: u8) -> KeyAction {
@@ -206,6 +207,7 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::Char('x') => KeyAction::DeleteSelected,
             KeyCode::Char('t') => KeyAction::RetryFailed,
             KeyCode::Char('+') | KeyCode::Char('=') => KeyAction::OpenReactions,
+            KeyCode::Char('s') => KeyAction::ToggleSpoilers,
             _ => KeyAction::None,
         },
         KeyContext::Composer => map_composer(key),
@@ -328,6 +330,14 @@ mod tests {
         assert_eq!(
             map(key(KeyCode::PageUp, KeyModifiers::NONE), KeyContext::Conversation),
             KeyAction::ScrollUp(ScrollStep::Page)
+        );
+        assert_eq!(
+            map(key(KeyCode::Char('s'), KeyModifiers::NONE), KeyContext::Conversation),
+            KeyAction::ToggleSpoilers
+        );
+        assert_eq!(
+            map(key(KeyCode::Char('x'), KeyModifiers::NONE), KeyContext::Conversation),
+            KeyAction::DeleteSelected
         );
     }
 

@@ -8,14 +8,15 @@
 
 use crate::client::ClientError;
 use crate::keys::{self, KeyAction, KeyContext, ScrollStep};
+use crate::media::{self, MediaState};
 use crate::ui;
 use crate::ui::composer::Composer;
 use crate::ui::messages;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use protocol::{
-    CatalogKind, Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key, Keychain, Message,
-    Network, NetworkStatus, Page, Request, Response, SendState, Typist, Watching, AccountStatus,
-    PAGE_LIMIT,
+    AccountKey, CatalogKind, Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key,
+    Keychain, Message, Network, NetworkStatus, Page, Request, Response, SendState, Typist,
+    Watching, AccountStatus, PAGE_LIMIT,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -136,6 +137,7 @@ pub enum Tag {
         token: u64,
         append: bool,
     },
+    Fetch { account: AccountKey, ids: Vec<String> },
 }
 
 /// Every kind of input reaches `App::update` as one of these.
@@ -151,6 +153,7 @@ pub enum Msg {
     },
     Disconnected,
     Stopped(Stopped),
+    Media(media::MediaEvent),
     Answer {
         tag: Tag,
         result: Result<Box<Response>, ClientError>,
@@ -247,6 +250,8 @@ pub struct App {
     /// Reactions, message selection and the emoji, sticker and GIF picker.
     pub picker: ui::picker::PickerState,
     pub quit: bool,
+    pub media: MediaState,
+    pub show_spoilers: bool,
     restart_client: bool,
     outbox: Vec<Ask>,
     watch: WatchState,
@@ -272,6 +277,8 @@ impl App {
             notice: None,
             picker: ui::picker::PickerState::default(),
             quit: false,
+            media: MediaState::default(),
+            show_spoilers: false,
             restart_client: false,
             outbox: Vec::new(),
             watch: WatchState::default(),
@@ -528,12 +535,16 @@ impl App {
                 true
             }
             Msg::Paste(text) => self.on_paste(text, now),
+            Msg::Media(event) => self.media.on_event(event),
             Msg::Answer { tag, result } => match result {
                 Ok(response) => self.on_answer(tag, Ok(*response), now),
                 Err(err) => self.on_answer(tag, Err(err), now),
             },
         };
         self.maybe_mark_read(now);
+        if dirty {
+            self.sync_media();
+        }
         dirty
     }
 
@@ -691,6 +702,10 @@ impl App {
             }
             KeyAction::ScrollTop => self.scroll_messages_top(now) || dirty,
             KeyAction::ScrollBottom => self.scroll_messages_bottom(now) || dirty,
+            KeyAction::ToggleSpoilers => {
+                self.show_spoilers = !self.show_spoilers;
+                true
+            }
             KeyAction::FocusComposer => self.focus_composer(now) || dirty,
             KeyAction::Composer(action) => self.on_composer_action(action, now) || dirty,
             KeyAction::SelectMessagePrev => ui::picker::move_message_selection(self, -1) || dirty,
@@ -754,6 +769,7 @@ impl App {
         self.networks = data.networks;
         self.accounts = data.accounts;
         self.keychain = data.keychain;
+        self.media.clear_local_failures();
         self.notice = None;
         if restarted || reconnecting || !self.inbox.loaded {
             self.reload_all(now);
@@ -832,6 +848,7 @@ impl App {
                 }
                 changed
             }
+            Change::Media { account, file } => self.media.observe(&account, &file),
             Change::Typing {
                 conversation,
                 typists,
@@ -1004,6 +1021,7 @@ impl App {
             typists: Vec::new(),
         });
         self.notice = None;
+        self.show_spoilers = false;
         self.mark_watch_dirty(now);
         self.ask(
             Tag::MessagesNewest { key: key.clone() },
@@ -1061,9 +1079,14 @@ impl App {
 
     fn message_line_count(&self) -> usize {
         let width = self.message_dims().map_or(1, |(w, _)| w);
-        self.open
-            .as_ref()
-            .map_or(0, |pane| messages::line_count(pane, width, unix_now()))
+        self.open.as_ref().map_or(0, |pane| {
+            let opts = messages::LayoutOptions {
+                show_spoilers: self.show_spoilers,
+                media: Some(&self.media),
+                account: Some(pane.key.account()),
+            };
+            messages::line_count_with(pane, width, unix_now(), &opts)
+        })
     }
 
     fn max_message_offset(&self) -> usize {
@@ -1138,7 +1161,12 @@ impl App {
             if !open.loaded || !open.older || open.loading_older || open.messages.is_empty() {
                 return;
             }
-            let total = messages::line_count(open, width, unix_now());
+            let opts = messages::LayoutOptions {
+                show_spoilers: self.show_spoilers,
+                media: Some(&self.media),
+                account: Some(open.key.account()),
+            };
+            let total = messages::line_count_with(open, width, unix_now(), &opts);
             let max_offset = total.saturating_sub(height);
             if open.offset_from_bottom < max_offset.saturating_sub(2) {
                 return;
@@ -1171,12 +1199,18 @@ impl App {
         if !open.loaded {
             return;
         }
-        let Some(newest) = messages::visible_newest(
+        let opts = messages::LayoutOptions {
+            show_spoilers: self.show_spoilers,
+            media: Some(&self.media),
+            account: Some(open.key.account()),
+        };
+        let Some(newest) = messages::visible_newest_with(
             &open.messages,
             width,
             height,
             open.offset_from_bottom,
             unix_now(),
+            &opts,
         ) else {
             return;
         };
@@ -1203,6 +1237,90 @@ impl App {
                 message_id,
             },
         );
+    }
+
+    /// Attaches the terminal cell size and media worker from `main`.
+    pub fn configure_media(&mut self, font: ratatui_image::FontSize, worker: std::sync::mpsc::Sender<media::Job>) {
+        self.media.configure(font, worker);
+    }
+
+    /// Asks chatd for files on screen that are not on disk yet, and queues decoding for files
+    /// already on disk. Only the files touching the viewport are considered.
+    fn sync_media(&mut self) {
+        if !self.media.has_worker() {
+            return;
+        }
+        let Some((account, wants)) = (|| {
+            let open = self.open.as_ref()?;
+            if !open.loaded {
+                return None;
+            }
+            let (width, height) = self.message_dims()?;
+            let account = open.key.account();
+            let now = unix_now();
+            let laid = {
+                let opts = messages::LayoutOptions {
+                    show_spoilers: self.show_spoilers,
+                    media: Some(&self.media),
+                    account: Some(account.clone()),
+                };
+                messages::layout_with(&open.messages, width, now, &opts)
+            };
+            let total = laid.lines.len();
+            let offset = open.offset_from_bottom.min(total.saturating_sub(height));
+            let end = total.saturating_sub(offset);
+            let start = end.saturating_sub(height);
+            let font = self.media.font();
+            let wants = messages::visible_wants(&laid, start, end, font);
+            Some((account, wants))
+        })() else {
+            return;
+        };
+        let live = matches!(self.connection, Connection::Live { .. });
+        let mut seen = std::collections::HashSet::new();
+        let mut fetch_groups: HashMap<u32, Vec<String>> = HashMap::new();
+        for want in wants {
+            if !seen.insert((want.file.id.clone(), want.cols, want.rows, want.size)) {
+                continue;
+            }
+            self.media.observe(&account, &want.file);
+            let effective = self.media.effective(&account, &want.file);
+            if effective.path.as_deref().is_some_and(|path| !path.is_empty()) {
+                self.media.want_decode(
+                    &account,
+                    &effective,
+                    want.cols,
+                    want.rows,
+                    want.animated_gif,
+                );
+            } else if effective.failed.is_none()
+                && live
+                && self.media.needs_fetch(&account, &effective.id, want.size)
+            {
+                fetch_groups
+                    .entry(want.size)
+                    .or_default()
+                    .push(effective.id.clone());
+            }
+        }
+        for (size, ids) in fetch_groups {
+            if ids.is_empty() {
+                continue;
+            }
+            self.media.mark_asked(&account, &ids, size);
+            let tag = Tag::Fetch {
+                account: account.clone(),
+                ids: ids.clone(),
+            };
+            let request = Request::Fetch {
+                account: account.clone(),
+                ids,
+                size: Some(size),
+                retry: false,
+                span: None,
+            };
+            self.ask(tag, request);
+        }
     }
 
     fn on_answer(
@@ -1425,6 +1543,13 @@ impl App {
                 self.notice = Some(words);
                 true
             }
+            (Tag::Fetch { account, .. }, Ok(Response::Media { files })) => {
+                let mut changed = false;
+                for file in &files {
+                    changed |= self.media.observe(&account, file);
+                }
+                changed
+            }
             (tag, Ok(Response::Error { code, detail })) => {
                 let words = error_words(action_of(&tag), code, &detail);
                 if let Tag::React { conversation, .. } = &tag {
@@ -1488,6 +1613,7 @@ impl App {
                     }
                 }
             }
+            Tag::Fetch { account, ids } => self.media.fetch_failed(account, ids),
             Tag::Row { .. } | Tag::Status | Tag::Watch { .. } => {}
             Tag::NavHome { .. }
             | Tag::NavFolders { .. }
@@ -1618,8 +1744,15 @@ impl App {
         let (width, height) = self.message_dims().unwrap_or((1, 1));
         let unix = unix_now();
         let old_total = self.open.as_ref().filter(|open| open.key == key).map_or(0, |open| {
-            messages::line_count(open, width, unix)
+            let opts = messages::LayoutOptions {
+                show_spoilers: self.show_spoilers,
+                media: Some(&self.media),
+                account: Some(open.key.account()),
+            };
+            messages::line_count_with(open, width, unix, &opts)
         });
+        let show_spoilers = self.show_spoilers;
+        let account = key.account();
         let ask_again = {
             let Some(open) = &mut self.open else {
                 return false;
@@ -1638,7 +1771,12 @@ impl App {
             }
             let mut merged: Vec<Message> = by_id.into_values().collect();
             merged.sort_by_key(Message::rank);
-            let new_total = messages::layout(&merged, width, unix).lines.len();
+            let opts = messages::LayoutOptions {
+                show_spoilers,
+                media: Some(&self.media),
+                account: Some(account.clone()),
+            };
+            let new_total = messages::layout_with(&merged, width, unix, &opts).lines.len();
             if was_loaded && open.offset_from_bottom > 0 && new_total > old_total {
                 open.offset_from_bottom += new_total - old_total;
             }
@@ -1655,7 +1793,12 @@ impl App {
             open.loading_newest = false;
             let ask_again = open.refresh_newest;
             open.refresh_newest = false;
-            let total = messages::line_count(open, width, unix);
+            let opts = messages::LayoutOptions {
+                show_spoilers,
+                media: Some(&self.media),
+                account: Some(account),
+            };
+            let total = messages::line_count_with(open, width, unix, &opts);
             open.offset_from_bottom = open
                 .offset_from_bottom
                 .min(total.saturating_sub(height));
@@ -1765,6 +1908,7 @@ fn action_of(tag: &Tag) -> &'static str {
         Tag::React { .. } => "react to that message",
         Tag::Reactions { .. } => "check what reactions this chat takes",
         Tag::Catalog { .. } => "load the picker",
+        Tag::Fetch { .. } => "load that picture",
     }
 }
 
@@ -2274,6 +2418,119 @@ mod tests {
             })
             .expect("top visible message is marked read");
         assert_eq!(at_top, expected_top);
+    }
+
+    fn image_attachment(id: &str, width: u32, height: u32) -> protocol::Attachment {
+        let mut file = protocol::MediaFile::new(id, protocol::MediaKind::Image);
+        file.width = width;
+        file.height = height;
+        protocol::Attachment::new(format!("{id}.png"), file)
+    }
+
+    fn open_with_messages(app: &mut App, messages: Vec<protocol::Message>, now: Instant) -> Key {
+        let row = conversation("Ada");
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.connection = Connection::Live { started: 1 };
+        app.open_conversation(row.clone(), now);
+        let key = row.key.clone();
+        app.apply_newest(key.clone(), messages, None, false, false, now);
+        let _ = app.drain_requests();
+        key
+    }
+
+    #[test]
+    fn only_on_screen_images_are_fetched_and_a_spoiler_waits_until_revealed() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        app.configure_media(media::DEFAULT_FONT, tx);
+        let mut hidden = Message::plain("m1", "Ada", "look", 1, false);
+        hidden.attachments = vec![image_attachment("p1", 400, 300)];
+        hidden.attachments[0].spoiler = true;
+        let mut below: Vec<Message> = (0..40)
+            .map(|n| Message::plain(format!("t{n}"), "Ada", format!("line {n}"), 2 + n as i64, false))
+            .collect();
+        let mut messages = vec![hidden];
+        messages.append(&mut below);
+        open_with_messages(&mut app, messages, now);
+        app.sync_media();
+        assert!(app.drain_requests().iter().all(|ask| !matches!(ask.request, Request::Fetch { .. })));
+
+        app.show_spoilers = true;
+        app.sync_media();
+        assert!(app.drain_requests().iter().all(|ask| !matches!(ask.request, Request::Fetch { .. })));
+        // Scroll to the top, where the revealed image is on screen.
+        app.scroll_messages_top(now);
+        app.sync_media();
+        let asks = app.drain_requests();
+        let fetch = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Fetch { .. }))
+            .expect("visible image fetched");
+        assert!(matches!(
+            &fetch.request,
+            Request::Fetch { ids, size: Some(size), retry: false, span: None, .. }
+                if ids == &vec!["p1".to_owned()] && *size > 0
+        ));
+        assert!(matches!(&fetch.tag, Tag::Fetch { ids, .. } if ids == &vec!["p1".to_owned()]));
+    }
+
+    #[test]
+    fn fetch_answer_and_media_change_queue_decoding_for_files_on_disk() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.configure_media(media::DEFAULT_FONT, tx);
+        let mut message = Message::plain("m1", "Ada", "look", 1, false);
+        message.attachments = vec![image_attachment("p1", 400, 300)];
+        open_with_messages(&mut app, vec![message], now);
+        app.sync_media();
+        let asks = app.drain_requests();
+        let fetch = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::Fetch { .. }))
+            .expect("fetch request");
+        let Tag::Fetch { account, ids } = fetch.tag.clone() else {
+            panic!("fetch tag");
+        };
+        app.on_answer(
+            Tag::Fetch { account: account.clone(), ids: ids.clone() },
+            Ok(Response::Media {
+                files: vec![{
+                    let mut file = protocol::MediaFile::new("p1", protocol::MediaKind::Image);
+                    file.width = 400;
+                    file.height = 300;
+                    file.path = Some("/tmp/p1.png".into());
+                    file
+                }],
+            }),
+            now,
+        );
+        app.sync_media();
+        let job = rx.recv_timeout(Duration::from_secs(1)).expect("decode job queued");
+        let (id, cols, rows, gif) = job.parts();
+        assert_eq!(id, "p1");
+        assert!(cols > 0 && rows > 0);
+        assert!(!gif);
+
+        // A Change::Media updates the stored path and failure state.
+        let mut failed = protocol::MediaFile::new("p1", protocol::MediaKind::Image);
+        failed.failed = Some("Offline".into());
+        app.update(
+            Msg::Changes {
+                reset: false,
+                changes: vec![Change::Media { account, file: failed },
+                ],
+            },
+            now,
+        );
+        let effective = app.media.effective(&app_account(&app), &protocol::MediaFile::new("p1", protocol::MediaKind::Image));
+        assert_eq!(effective.failed.as_deref(), Some("Offline"));
+    }
+
+    fn app_account(app: &App) -> protocol::AccountKey {
+        app.open.as_ref().unwrap().key.account()
     }
 
     #[test]

@@ -1653,10 +1653,15 @@ fn reveal_message(app: &mut App, index: usize) {
         return;
     };
     let now = unix_now();
+    let opts = crate::ui::messages::LayoutOptions {
+        show_spoilers: app.show_spoilers,
+        media: Some(&app.media),
+        account: app.open.as_ref().map(|open| open.key.account()),
+    };
+    let laid = crate::ui::messages::layout_with(&app.open.as_ref().unwrap().messages, width, now, &opts);
     let Some(open) = app.open.as_mut() else {
         return;
     };
-    let laid = crate::ui::messages::layout(&open.messages, width, now);
     let total = laid.lines.len();
     let Some(first) = laid.line_messages.iter().position(|at| *at == Some(index)) else {
         return;
