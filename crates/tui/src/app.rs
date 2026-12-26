@@ -1,0 +1,1463 @@
+//! State, the `Msg` enum and update: everything that changes what is on screen.
+//!
+//! Input, chatd answers and timers all arrive as `Msg` on one channel and go through
+//! `App::update`. Panes read `App` and draw; they never call the socket. Requests the app wants
+//! to send are collected in an outbox and drained by the event loop, which hands them to
+//! `client::request`. Later phases add variants to `Msg`, `Tag` and `KeyAction`, and state here,
+//! without changing this flow.
+
+use crate::client::ClientError;
+use crate::keys::{self, KeyAction, KeyContext, ScrollStep};
+use crate::ui;
+use crate::ui::messages;
+use crossterm::event::{KeyEvent, KeyEventKind};
+use protocol::{
+    Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key, Keychain, Message, NetworkStatus,
+    Page, Request, Response, SendState, Typist, Watching, AccountStatus, PAGE_LIMIT, ROWS_WATCHED,
+};
+use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// A change to what is on screen is sent once it has been still this long.
+pub const WATCH_QUIET: Duration = Duration::from_millis(200);
+/// However long changes keep coming, chatd hears within this.
+pub const WATCH_LATEST: Duration = Duration::from_secs(1);
+/// After this long without input while focused, `Watching.active` drops to false.
+pub const IDLE_AFTER: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusState {
+    /// No focus event has arrived. Treated as not focused, and MarkRead is never sent.
+    Unknown,
+    Focused,
+    Unfocused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    KeepsStopping,
+    CannotStart,
+    OtherVersion,
+}
+
+impl Stopped {
+    pub fn words(self) -> &'static str {
+        match self {
+            Stopped::KeepsStopping => {
+                "tinyclient's background service stopped several times in a few minutes, so it is not being started again. Press r to try again."
+            }
+            Stopped::CannotStart => {
+                "tinyclient's background service could not be started. Press r to try again."
+            }
+            Stopped::OtherVersion => {
+                "Parts of tinyclient are different versions. Quit and reopen tinyclient."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Connection {
+    Starting,
+    Live { started: u64 },
+    Reconnecting,
+    Failed(Stopped),
+}
+
+/// The fields of `Response::Status` the client uses. The connection thread sends this when it
+/// gets an answer, and `Tag::Status` refreshes it after a `Change::Status`.
+#[derive(Debug, Clone)]
+pub struct StatusData {
+    pub networks: Vec<NetworkStatus>,
+    pub accounts: Vec<AccountStatus>,
+    pub keychain: Keychain,
+    pub started: u64,
+}
+
+/// What a request answer belongs to. Later phases add a variant per new request kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tag {
+    Status,
+    Inbox { offset: u32, append: bool },
+    Row { key: Key },
+    MessagesNewest { key: Key },
+    MessagesOlder { key: Key },
+    Watch { conversation: Option<Key> },
+    MarkRead { key: Key, message_id: String },
+}
+
+/// Every kind of input reaches `App::update` as one of these.
+#[derive(Debug)]
+pub enum Msg {
+    Key(KeyEvent),
+    Focus(bool),
+    Resize(u16, u16),
+    Status(StatusData),
+    Changes {
+        reset: bool,
+        changes: Vec<Change>,
+    },
+    Disconnected,
+    Stopped(Stopped),
+    Answer {
+        tag: Tag,
+        result: Result<Box<Response>, ClientError>,
+    },
+}
+
+/// One request the app wants sent to chatd.
+#[derive(Debug)]
+pub struct Ask {
+    pub tag: Tag,
+    pub request: Request,
+}
+
+#[derive(Debug, Default)]
+pub struct InboxState {
+    pub rows: Vec<Conversation>,
+    pub total: u32,
+    pub counts: InboxCounts,
+    pub selected: usize,
+    pub scroll: usize,
+    pub loaded: bool,
+    pub loading: bool,
+    pub loading_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveTypist {
+    pub typist: Typist,
+    pub until: Instant,
+}
+
+#[derive(Debug)]
+pub struct OpenConversation {
+    pub key: Key,
+    pub row: Conversation,
+    pub messages: Vec<Message>,
+    pub last_read: Option<String>,
+    /// The answer said chatd holds messages older than the oldest one here.
+    pub older: bool,
+    /// The answer said chatd holds messages newer than the newest one here.
+    pub newer: bool,
+    pub loaded: bool,
+    pub loading_newest: bool,
+    pub refresh_newest: bool,
+    pub loading_older: bool,
+    /// The scroll offset from the bottom, in wrapped lines. 0 follows the newest message.
+    pub offset_from_bottom: usize,
+    pub typists: Vec<ActiveTypist>,
+}
+
+#[derive(Debug, Default)]
+struct ReadState {
+    /// The newest message id sent as `MarkRead` for each conversation, so the same one is not
+    /// sent on every keypress.
+    last_sent: HashMap<Key, String>,
+    in_flight: Option<(Key, String)>,
+}
+
+#[derive(Debug, Default)]
+struct WatchState {
+    sent: Option<Watching>,
+    changed_at: Option<Instant>,
+    due: Option<Instant>,
+}
+
+impl WatchState {
+    fn forget(&mut self) {
+        self.sent = None;
+        self.changed_at = None;
+        self.due = None;
+    }
+}
+
+pub struct App {
+    pub connection: Connection,
+    pub networks: Vec<NetworkStatus>,
+    pub accounts: Vec<AccountStatus>,
+    pub keychain: Keychain,
+    pub focus: FocusState,
+    last_input: Option<Instant>,
+    pub width: u16,
+    pub height: u16,
+    pub inbox: InboxState,
+    pub open: Option<OpenConversation>,
+    /// A one-line message from a refusal or a failed request, cleared on the next keypress.
+    pub notice: Option<String>,
+    pub quit: bool,
+    restart_client: bool,
+    outbox: Vec<Ask>,
+    watch: WatchState,
+    read: ReadState,
+    started: u64,
+}
+
+impl App {
+    pub fn new(width: u16, height: u16) -> App {
+        App {
+            connection: Connection::Starting,
+            networks: Vec::new(),
+            accounts: Vec::new(),
+            keychain: Keychain::default(),
+            focus: FocusState::Unknown,
+            last_input: None,
+            width,
+            height,
+            inbox: InboxState::default(),
+            open: None,
+            notice: None,
+            quit: false,
+            restart_client: false,
+            outbox: Vec::new(),
+            watch: WatchState::default(),
+            read: ReadState::default(),
+            started: 0,
+        }
+    }
+
+    pub fn key_context(&self) -> KeyContext {
+        if self.open.is_some() {
+            KeyContext::Conversation
+        } else {
+            KeyContext::Inbox
+        }
+    }
+
+    pub fn drain_requests(&mut self) -> Vec<Ask> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    pub fn take_restart_client(&mut self) -> bool {
+        std::mem::take(&mut self.restart_client)
+    }
+
+    fn ask(&mut self, tag: Tag, request: Request) {
+        self.outbox.push(Ask { tag, request });
+    }
+
+    fn inbox_height(&self) -> usize {
+        let panes = ui::panes(self.width, self.height);
+        if panes.too_small {
+            0
+        } else {
+            usize::from(ui::inner(panes.conversations).height)
+        }
+    }
+
+    fn message_dims(&self) -> Option<(usize, usize)> {
+        let panes = ui::panes(self.width, self.height);
+        if panes.too_small {
+            return None;
+        }
+        let inner = ui::inner(panes.messages);
+        (inner.width > 0 && inner.height > 0)
+            .then_some((usize::from(inner.width), usize::from(inner.height)))
+    }
+
+    fn is_active(&self, now: Instant) -> bool {
+        self.focus == FocusState::Focused
+            && self
+                .last_input
+                .is_some_and(|at| now.saturating_duration_since(at) < IDLE_AFTER)
+    }
+
+    fn touch_input(&mut self, now: Instant) {
+        if self.focus != FocusState::Focused {
+            return;
+        }
+        let was_active = self.is_active(now);
+        self.last_input = Some(now);
+        if !was_active {
+            self.mark_watch_dirty(now);
+        }
+    }
+
+    fn mark_watch_dirty(&mut self, now: Instant) {
+        let first = *self.watch.changed_at.get_or_insert(now);
+        let proposed = (now + WATCH_QUIET).min(first + WATCH_LATEST);
+        self.watch.due = Some(self.watch.due.map_or(proposed, |old| old.min(proposed)));
+    }
+
+    fn wanted_watching(&self, now: Instant) -> Watching {
+        let rows = if self.inbox.rows.is_empty() || self.inbox_height() == 0 {
+            Vec::new()
+        } else {
+            let height = self.inbox_height();
+            let start = self.inbox.scroll.min(self.inbox.rows.len());
+            let end = (start + height).min(self.inbox.rows.len());
+            self.inbox.rows[start..end]
+                .iter()
+                .take(ROWS_WATCHED)
+                .map(|row| row.key.clone())
+                .collect()
+        };
+        let focused = self.focus == FocusState::Focused;
+        Watching {
+            conversation: self.open.as_ref().map(|pane| pane.key.clone()),
+            people: Vec::new(),
+            members: None,
+            space: None,
+            rows,
+            focused,
+            active: self.is_active(now),
+        }
+    }
+
+    fn send_watch(&mut self, now: Instant) {
+        self.watch.due = None;
+        self.watch.changed_at = None;
+        if !matches!(self.connection, Connection::Live { .. }) {
+            return;
+        }
+        let wanted = self.wanted_watching(now);
+        if self.watch.sent.as_ref() == Some(&wanted) {
+            return;
+        }
+        self.watch.sent = Some(wanted.clone());
+        let conversation = wanted.conversation.clone();
+        self.ask(Tag::Watch { conversation }, Request::Watch(wanted));
+    }
+
+    /// The next time the app has something to do (a typing line ending, `active` going idle,
+    /// or a debounced `Watch`). `None` means block until a message arrives.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let mut deadline: Option<Instant> = None;
+        let mut consider = |at: Instant| {
+            deadline = Some(deadline.map_or(at, |current| current.min(at)));
+        };
+        if let Some(open) = &self.open {
+            for typist in &open.typists {
+                consider(typist.until);
+            }
+        }
+        if self.focus == FocusState::Focused {
+            if let Some(at) = self.last_input {
+                consider(at + IDLE_AFTER);
+            }
+        }
+        if let Some(due) = self.watch.due {
+            consider(due);
+        }
+        deadline
+    }
+
+    /// Handles a deadline from `next_deadline`. Returns whether the screen needs a redraw.
+    pub fn on_timer(&mut self, now: Instant) -> bool {
+        let mut dirty = false;
+        if let Some(open) = &mut self.open {
+            let before = open.typists.len();
+            open.typists.retain(|typist| typist.until > now);
+            if open.typists.len() != before {
+                dirty = true;
+            }
+        }
+        if self.focus == FocusState::Focused
+            && self
+                .last_input
+                .is_some_and(|at| now.saturating_duration_since(at) >= IDLE_AFTER)
+        {
+            self.last_input = None;
+            self.mark_watch_dirty(now);
+        }
+        if self.watch.due.is_some_and(|due| due <= now) {
+            self.send_watch(now);
+        }
+        dirty
+    }
+
+    /// Applies one message. Returns whether anything visible may have changed.
+    pub fn update(&mut self, msg: Msg, now: Instant) -> bool {
+        let dirty = match msg {
+            Msg::Key(key) => self.on_key(key, now),
+            Msg::Focus(focused) => self.on_focus(focused, now),
+            Msg::Resize(width, height) => self.on_resize(width, height, now),
+            Msg::Status(data) => self.apply_status_data(data, now),
+            Msg::Changes { reset, changes } => self.on_changes(reset, changes, now),
+            Msg::Disconnected => {
+                self.connection = Connection::Reconnecting;
+                self.watch.forget();
+                true
+            }
+            Msg::Stopped(why) => {
+                self.connection = Connection::Failed(why);
+                self.watch.forget();
+                true
+            }
+            Msg::Answer { tag, result } => match result {
+                Ok(response) => self.on_answer(tag, Ok(*response), now),
+                Err(err) => self.on_answer(tag, Err(err), now),
+            },
+        };
+        self.maybe_mark_read(now);
+        dirty
+    }
+
+    fn on_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let mut dirty = false;
+        if key.kind != KeyEventKind::Release {
+            if self.notice.take().is_some() {
+                dirty = true;
+            }
+            self.touch_input(now);
+        }
+        let context = self.key_context();
+        let action = keys::map(key, context);
+        if action == KeyAction::None {
+            return dirty;
+        }
+        if self.notice.take().is_some() {
+            dirty = true;
+        }
+        match action {
+            KeyAction::Quit => {
+                self.quit = true;
+                true
+            }
+            KeyAction::Retry => {
+                if matches!(self.connection, Connection::Failed(_)) {
+                    self.connection = Connection::Starting;
+                    self.restart_client = true;
+                    self.watch.forget();
+                    true
+                } else {
+                    dirty
+                }
+            }
+            KeyAction::Back => {
+                if self.open.take().is_some() {
+                    let _ = self.read.in_flight.take();
+                    self.mark_watch_dirty(now);
+                    true
+                } else {
+                    dirty
+                }
+            }
+            KeyAction::SelectPrev => self.select_inbox_step(-1, now) || dirty,
+            KeyAction::SelectNext => self.select_inbox_step(1, now) || dirty,
+            KeyAction::SelectPagePrev => {
+                let step = ui::step_lines(ScrollStep::Page, self.inbox_height()) as isize;
+                self.select_inbox_step(-step, now) || dirty
+            }
+            KeyAction::SelectPageNext => {
+                let step = ui::step_lines(ScrollStep::Page, self.inbox_height()) as isize;
+                self.select_inbox_step(step, now) || dirty
+            }
+            KeyAction::SelectFirst => self.select_inbox_to(0, now) || dirty,
+            KeyAction::SelectLast => {
+                let last = self.inbox.rows.len().saturating_sub(1);
+                self.select_inbox_to(last, now) || dirty
+            }
+            KeyAction::OpenSelected => {
+                if let Some(row) = self.inbox.rows.get(self.inbox.selected).cloned() {
+                    self.open_conversation(row, now);
+                    true
+                } else {
+                    dirty
+                }
+            }
+            KeyAction::ScrollUp(step) => {
+                let lines = ui::step_lines(step, self.message_dims().map_or(1, |(_, h)| h));
+                self.scroll_messages_up(lines, now) || dirty
+            }
+            KeyAction::ScrollDown(step) => {
+                let lines = ui::step_lines(step, self.message_dims().map_or(1, |(_, h)| h));
+                self.scroll_messages_down(lines, now) || dirty
+            }
+            KeyAction::ScrollTop => self.scroll_messages_top(now) || dirty,
+            KeyAction::ScrollBottom => self.scroll_messages_bottom(now) || dirty,
+            KeyAction::None => dirty,
+        }
+    }
+
+    fn on_focus(&mut self, focused: bool, now: Instant) -> bool {
+        let next = if focused {
+            FocusState::Focused
+        } else {
+            FocusState::Unfocused
+        };
+        if self.focus == next {
+            return false;
+        }
+        self.focus = next;
+        if focused {
+            self.last_input = Some(now);
+        } else {
+            self.last_input = None;
+        }
+        self.mark_watch_dirty(now);
+        true
+    }
+
+    fn on_resize(&mut self, width: u16, height: u16, now: Instant) -> bool {
+        if self.width == width && self.height == height {
+            return false;
+        }
+        self.width = width;
+        self.height = height;
+        self.clamp_inbox_scroll();
+        self.clamp_open_scroll();
+        self.mark_watch_dirty(now);
+        self.maybe_load_inbox_more();
+        self.maybe_load_older();
+        true
+    }
+
+    fn apply_status_data(&mut self, data: StatusData, now: Instant) -> bool {
+        let restarted = self.started != 0 && data.started != 0 && data.started != self.started;
+        let reconnecting = matches!(
+            self.connection,
+            Connection::Starting | Connection::Reconnecting | Connection::Failed(_)
+        );
+        if data.started != 0 {
+            self.started = data.started;
+        }
+        self.connection = Connection::Live {
+            started: data.started,
+        };
+        self.networks = data.networks;
+        self.accounts = data.accounts;
+        self.keychain = data.keychain;
+        self.notice = None;
+        if restarted || reconnecting || !self.inbox.loaded {
+            self.reload_all(now);
+        }
+        true
+    }
+
+    fn on_changes(&mut self, reset: bool, changes: Vec<Change>, now: Instant) -> bool {
+        if reset {
+            self.reload_all(now);
+            return true;
+        }
+        let mut dirty = false;
+        for change in changes {
+            dirty |= self.apply_change(change, now);
+        }
+        dirty
+    }
+
+    fn apply_change(&mut self, change: Change, now: Instant) -> bool {
+        match change {
+            Change::Status => {
+                self.ask(Tag::Status, Request::Status);
+                false
+            }
+            Change::Conversation { conversation } => {
+                let known = self.inbox.rows.iter().any(|row| row.key == conversation)
+                    || self
+                        .open
+                        .as_ref()
+                        .is_some_and(|pane| pane.key == conversation);
+                if known {
+                    self.ask(
+                        Tag::Row {
+                            key: conversation.clone(),
+                        },
+                        Request::Conversation { conversation },
+                    );
+                    false
+                } else if self.inbox.loaded {
+                    self.load_inbox_first();
+                    true
+                } else {
+                    false
+                }
+            }
+            Change::Messages { conversation } => {
+                let mut request = false;
+                let mut changed = false;
+                if let Some(open) = &mut self.open {
+                    if open.key == conversation {
+                        changed = true;
+                        if open.loading_newest {
+                            open.refresh_newest = true;
+                        } else {
+                            open.loading_newest = true;
+                            request = true;
+                        }
+                    }
+                }
+                if request {
+                    let key = conversation.clone();
+                    self.ask(
+                        Tag::MessagesNewest { key: key.clone() },
+                        Request::Messages {
+                            conversation: key,
+                            page: Page::Newest,
+                            limit: PAGE_LIMIT,
+                        },
+                    );
+                }
+                changed
+            }
+            Change::Typing {
+                conversation,
+                typists,
+            } => {
+                if let Some(open) = &mut self.open {
+                    if open.key == conversation {
+                        let active = active_typists(typists, now);
+                        if open.typists != active {
+                            open.typists = active;
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn reload_all(&mut self, now: Instant) {
+        self.load_inbox_first();
+        if let Some((key, id)) = self.read.in_flight.take() {
+            if self.read.last_sent.get(&key) == Some(&id) {
+                self.read.last_sent.remove(&key);
+            }
+        }
+        let mut request_key = None;
+        if let Some(open) = &mut self.open {
+            open.loading_older = false;
+            open.loading_newest = true;
+            open.refresh_newest = false;
+            request_key = Some(open.key.clone());
+        }
+        if let Some(key) = request_key {
+            self.ask(
+                Tag::MessagesNewest { key: key.clone() },
+                Request::Messages {
+                    conversation: key,
+                    page: Page::Newest,
+                    limit: PAGE_LIMIT,
+                },
+            );
+        }
+        self.watch.forget();
+        self.mark_watch_dirty(now);
+    }
+
+    fn load_inbox_first(&mut self) {
+        self.inbox.loading = true;
+        self.ask(
+            Tag::Inbox {
+                offset: 0,
+                append: false,
+            },
+            Request::Inbox {
+                network: None,
+                filter: InboxFilter::All,
+                offset: 0,
+                limit: PAGE_LIMIT,
+            },
+        );
+    }
+
+    fn maybe_load_inbox_more(&mut self) {
+        if self.inbox.loading_more || !self.inbox.loaded {
+            return;
+        }
+        if self.inbox.rows.len() >= usize::try_from(self.inbox.total).unwrap_or(usize::MAX) {
+            return;
+        }
+        if self.inbox.selected + 3 < self.inbox.rows.len() {
+            return;
+        }
+        self.inbox.loading_more = true;
+        let offset = self.inbox.rows.len() as u32;
+        self.ask(
+            Tag::Inbox {
+                offset,
+                append: true,
+            },
+            Request::Inbox {
+                network: None,
+                filter: InboxFilter::All,
+                offset,
+                limit: PAGE_LIMIT,
+            },
+        );
+    }
+
+    fn clamp_inbox_scroll(&mut self) {
+        let len = self.inbox.rows.len();
+        if len == 0 {
+            self.inbox.selected = 0;
+            self.inbox.scroll = 0;
+            return;
+        }
+        if self.inbox.selected >= len {
+            self.inbox.selected = len - 1;
+        }
+        let height = self.inbox_height().max(1);
+        if self.inbox.scroll >= len {
+            self.inbox.scroll = len - 1;
+        }
+        if self.inbox.selected < self.inbox.scroll {
+            self.inbox.scroll = self.inbox.selected;
+        }
+        if self.inbox.selected >= self.inbox.scroll + height {
+            self.inbox.scroll = self.inbox.selected + 1 - height;
+        }
+    }
+
+    fn select_inbox_step(&mut self, delta: isize, now: Instant) -> bool {
+        if self.inbox.rows.is_empty() {
+            return false;
+        }
+        let current = self.inbox.selected.min(self.inbox.rows.len() - 1);
+        let next = if delta >= 0 {
+            current.saturating_add(delta as usize).min(self.inbox.rows.len() - 1)
+        } else {
+            current.saturating_sub(delta.unsigned_abs())
+        };
+        self.select_inbox_to(next, now)
+    }
+
+    fn select_inbox_to(&mut self, index: usize, now: Instant) -> bool {
+        if self.inbox.rows.is_empty() {
+            return false;
+        }
+        let index = index.min(self.inbox.rows.len() - 1);
+        let before_selected = self.inbox.selected;
+        let before_scroll = self.inbox.scroll;
+        self.inbox.selected = index;
+        self.clamp_inbox_scroll();
+        let changed = self.inbox.selected != before_selected || self.inbox.scroll != before_scroll;
+        if changed {
+            self.mark_watch_dirty(now);
+        }
+        self.maybe_load_inbox_more();
+        changed
+    }
+
+    fn open_conversation(&mut self, row: Conversation, now: Instant) {
+        let key = row.key.clone();
+        self.open = Some(OpenConversation {
+            key: key.clone(),
+            row,
+            messages: Vec::new(),
+            last_read: None,
+            older: false,
+            newer: false,
+            loaded: false,
+            loading_newest: true,
+            refresh_newest: false,
+            loading_older: false,
+            offset_from_bottom: 0,
+            typists: Vec::new(),
+        });
+        self.notice = None;
+        self.mark_watch_dirty(now);
+        self.ask(
+            Tag::MessagesNewest { key: key.clone() },
+            Request::Messages {
+                conversation: key,
+                page: Page::Newest,
+                limit: PAGE_LIMIT,
+            },
+        );
+    }
+
+    fn message_line_count(&self) -> usize {
+        let width = self.message_dims().map_or(1, |(w, _)| w);
+        self.open
+            .as_ref()
+            .map_or(0, |pane| messages::line_count(pane, width))
+    }
+
+    fn max_message_offset(&self) -> usize {
+        let Some((_, height)) = self.message_dims() else {
+            return 0;
+        };
+        self.message_line_count().saturating_sub(height)
+    }
+
+    fn clamp_open_scroll(&mut self) {
+        let max_offset = self.max_message_offset();
+        if let Some(open) = &mut self.open {
+            open.offset_from_bottom = open.offset_from_bottom.min(max_offset);
+        }
+    }
+
+    fn scroll_messages_up(&mut self, lines: usize, now: Instant) -> bool {
+        let max_offset = self.max_message_offset();
+        let Some(open) = &mut self.open else {
+            return false;
+        };
+        let before = open.offset_from_bottom;
+        open.offset_from_bottom = open
+            .offset_from_bottom
+            .saturating_add(lines)
+            .min(max_offset);
+        let changed = open.offset_from_bottom != before;
+        self.maybe_load_older();
+        self.maybe_mark_read(now);
+        changed
+    }
+
+    fn scroll_messages_down(&mut self, lines: usize, now: Instant) -> bool {
+        let Some(open) = &mut self.open else {
+            return false;
+        };
+        let before = open.offset_from_bottom;
+        open.offset_from_bottom = open.offset_from_bottom.saturating_sub(lines);
+        let changed = open.offset_from_bottom != before;
+        self.maybe_mark_read(now);
+        changed
+    }
+
+    fn scroll_messages_top(&mut self, now: Instant) -> bool {
+        let max_offset = self.max_message_offset();
+        let Some(open) = &mut self.open else {
+            return false;
+        };
+        let changed = open.offset_from_bottom != max_offset;
+        open.offset_from_bottom = max_offset;
+        self.maybe_load_older();
+        self.maybe_mark_read(now);
+        changed
+    }
+
+    fn scroll_messages_bottom(&mut self, now: Instant) -> bool {
+        let Some(open) = &mut self.open else {
+            return false;
+        };
+        let changed = open.offset_from_bottom != 0;
+        open.offset_from_bottom = 0;
+        self.maybe_mark_read(now);
+        changed
+    }
+
+    fn maybe_load_older(&mut self) {
+        let Some((width, height)) = self.message_dims() else {
+            return;
+        };
+        let mut oldest = None;
+        if let Some(open) = &mut self.open {
+            if !open.loaded || !open.older || open.loading_older || open.messages.is_empty() {
+                return;
+            }
+            let total = messages::line_count(open, width);
+            let max_offset = total.saturating_sub(height);
+            if open.offset_from_bottom < max_offset.saturating_sub(2) {
+                return;
+            }
+            open.loading_older = true;
+            oldest = Some((open.key.clone(), open.messages[0].id.clone()));
+        }
+        if let Some((key, id)) = oldest {
+            self.ask(
+                Tag::MessagesOlder { key: key.clone() },
+                Request::Messages {
+                    conversation: key,
+                    page: Page::Before { id },
+                    limit: PAGE_LIMIT,
+                },
+            );
+        }
+    }
+
+    fn maybe_mark_read(&mut self, _now: Instant) {
+        if self.focus != FocusState::Focused || self.read.in_flight.is_some() {
+            return;
+        }
+        let Some((width, height)) = self.message_dims() else {
+            return;
+        };
+        let Some(open) = &self.open else {
+            return;
+        };
+        if !open.loaded {
+            return;
+        }
+        let Some(newest) = messages::visible_newest(
+            &open.messages,
+            width,
+            height,
+            open.offset_from_bottom,
+        ) else {
+            return;
+        };
+        if newest.state != SendState::Sent {
+            return;
+        }
+        let key = open.key.clone();
+        let message_id = newest.id.clone();
+        if self.read.last_sent.get(&key) == Some(&message_id) {
+            return;
+        }
+        if self.read.last_sent.len() >= 256 {
+            self.read.last_sent.clear();
+        }
+        self.read.last_sent.insert(key.clone(), message_id.clone());
+        self.read.in_flight = Some((key.clone(), message_id.clone()));
+        self.ask(
+            Tag::MarkRead {
+                key: key.clone(),
+                message_id: message_id.clone(),
+            },
+            Request::MarkRead {
+                conversation: key,
+                message_id,
+            },
+        );
+    }
+
+    fn on_answer(
+        &mut self,
+        tag: Tag,
+        result: Result<Response, ClientError>,
+        now: Instant,
+    ) -> bool {
+        match (tag, result) {
+            (
+                Tag::Status,
+                Ok(Response::Status {
+                    networks,
+                    accounts,
+                    keychain,
+                    started,
+                    ..
+                }),
+            ) => self.apply_status_data(
+                StatusData {
+                    networks,
+                    accounts,
+                    keychain,
+                    started,
+                },
+                now,
+            ),
+            (
+                Tag::Inbox { append, .. },
+                Ok(Response::Conversations {
+                    conversations,
+                    total,
+                    counts,
+                }),
+            ) => self.apply_inbox_page(append, conversations, total, counts, now),
+            (
+                Tag::Row { key },
+                Ok(Response::Conversation { conversation }),
+            ) => self.apply_row(key, conversation, now),
+            (
+                Tag::MessagesNewest { key },
+                Ok(Response::Messages {
+                    conversation,
+                    messages,
+                    last_read,
+                    older,
+                    newer,
+                }),
+            ) => {
+                if conversation != key {
+                    return false;
+                }
+                self.apply_newest(key, messages, last_read, older, newer, now)
+            }
+            (
+                Tag::MessagesOlder { key },
+                Ok(Response::Messages {
+                    conversation,
+                    messages,
+                    last_read,
+                    older,
+                    newer,
+                }),
+            ) => {
+                if conversation != key {
+                    return false;
+                }
+                self.apply_older(key, messages, last_read, older, newer, now)
+            }
+            (Tag::Watch { conversation }, Ok(Response::Watching { typists, .. })) => {
+                let active = active_typists(typists, now);
+                if let Some(open) = &mut self.open {
+                    if Some(&open.key) == conversation.as_ref() && open.typists != active {
+                        open.typists = active;
+                        return true;
+                    }
+                }
+                false
+            }
+            (Tag::MarkRead { .. }, Ok(Response::Ok)) => {
+                self.read.in_flight = None;
+                self.maybe_mark_read(now);
+                false
+            }
+            (tag, Ok(Response::Error { code, detail })) => {
+                let words = error_words(action_of(&tag), code, &detail);
+                self.fail_tag(&tag, true);
+                self.notice = Some(words);
+                true
+            }
+            (tag, Err(err)) => self.answer_failed(tag, err),
+            (Tag::Status, Ok(_)) => {
+                self.connection = Connection::Failed(Stopped::OtherVersion);
+                true
+            }
+            (_, Ok(_)) => {
+                self.connection = Connection::Failed(Stopped::OtherVersion);
+                true
+            }
+        }
+    }
+
+    fn answer_failed(&mut self, tag: Tag, err: ClientError) -> bool {
+        let gone = matches!(err, ClientError::Gone);
+        self.fail_tag(&tag, gone);
+        if gone {
+            return false;
+        }
+        self.notice = Some(err.words(action_of(&tag)));
+        true
+    }
+
+    fn fail_tag(&mut self, tag: &Tag, _gone: bool) {
+        match tag {
+            Tag::Inbox { append, .. } => {
+                if *append {
+                    self.inbox.loading_more = false;
+                } else {
+                    self.inbox.loading = false;
+                }
+            }
+            Tag::MessagesNewest { key } => {
+                if let Some(open) = &mut self.open {
+                    if open.key == *key {
+                        open.loading_newest = false;
+                        open.refresh_newest = false;
+                    }
+                }
+            }
+            Tag::MessagesOlder { key } => {
+                if let Some(open) = &mut self.open {
+                    if open.key == *key {
+                        open.loading_older = false;
+                    }
+                }
+            }
+            Tag::Row { .. } | Tag::Status | Tag::Watch { .. } => {}
+            Tag::MarkRead { .. } => {
+                if let Some((key, id)) = self.read.in_flight.take() {
+                    if self.read.last_sent.get(&key) == Some(&id) {
+                        self.read.last_sent.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_inbox_page(
+        &mut self,
+        append: bool,
+        conversations: Vec<Conversation>,
+        total: u32,
+        counts: InboxCounts,
+        now: Instant,
+    ) -> bool {
+        self.inbox.total = total;
+        self.inbox.counts = counts;
+        if append {
+            self.inbox.loading_more = false;
+            for row in conversations {
+                if !self.inbox.rows.iter().any(|known| known.key == row.key) {
+                    self.inbox.rows.push(row);
+                }
+            }
+        } else {
+            self.inbox.loading = false;
+            self.inbox.loaded = true;
+            let selected = self
+                .inbox
+                .rows
+                .get(self.inbox.selected)
+                .map(|row| row.key.clone());
+            self.inbox.rows = conversations;
+            self.inbox.selected = selected
+                .and_then(|key| self.inbox.rows.iter().position(|row| row.key == key))
+                .unwrap_or(0);
+            self.inbox.scroll = 0;
+        }
+        self.clamp_inbox_scroll();
+        if let Some(open) = &mut self.open {
+            if let Some(row) = self
+                .inbox
+                .rows
+                .iter()
+                .find(|row| row.key == open.key)
+            {
+                open.row = row.clone();
+            }
+        }
+        self.mark_watch_dirty(now);
+        self.maybe_load_inbox_more();
+        true
+    }
+
+    fn apply_row(&mut self, key: Key, conversation: Conversation, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some(row) = self
+            .inbox
+            .rows
+            .iter_mut()
+            .find(|row| row.key == key)
+        {
+            *row = conversation.clone();
+            changed = true;
+        } else if self.inbox.loaded {
+            self.load_inbox_first();
+            changed = true;
+        }
+        if let Some(open) = &mut self.open {
+            if open.key == key {
+                open.row = conversation;
+                changed = true;
+            }
+        }
+        if changed {
+            self.clamp_inbox_scroll();
+            self.mark_watch_dirty(now);
+        }
+        changed
+    }
+
+    fn apply_newest(
+        &mut self,
+        key: Key,
+        page: Vec<Message>,
+        last_read: Option<String>,
+        older: bool,
+        newer: bool,
+        now: Instant,
+    ) -> bool {
+        let (width, height) = self.message_dims().unwrap_or((1, 1));
+        let old_total = self.open.as_ref().filter(|open| open.key == key).map_or(0, |open| {
+            messages::line_count(open, width)
+        });
+        let ask_again = {
+            let Some(open) = &mut self.open else {
+                return false;
+            };
+            if open.key != key {
+                return false;
+            }
+            let was_loaded = open.loaded;
+            let mut by_id: HashMap<String, Message> = open
+                .messages
+                .drain(..)
+                .map(|message| (message.id.clone(), message))
+                .collect();
+            for message in page {
+                by_id.insert(message.id.clone(), message);
+            }
+            let mut merged: Vec<Message> = by_id.into_values().collect();
+            merged.sort_by_key(Message::rank);
+            let new_total = messages::layout(&merged, width).lines.len();
+            if was_loaded && open.offset_from_bottom > 0 && new_total > old_total {
+                open.offset_from_bottom += new_total - old_total;
+            }
+            open.messages = merged;
+            open.last_read = last_read;
+            open.loaded = true;
+            if !was_loaded {
+                open.offset_from_bottom = 0;
+                open.older = older;
+                open.newer = newer;
+            } else {
+                open.newer = open.newer || newer;
+            }
+            open.loading_newest = false;
+            let ask_again = open.refresh_newest;
+            open.refresh_newest = false;
+            let total = messages::line_count(open, width);
+            open.offset_from_bottom = open
+                .offset_from_bottom
+                .min(total.saturating_sub(height));
+            if ask_again {
+                open.loading_newest = true;
+            }
+            ask_again
+        };
+        if ask_again {
+            self.ask(
+                Tag::MessagesNewest { key: key.clone() },
+                Request::Messages {
+                    conversation: key,
+                    page: Page::Newest,
+                    limit: PAGE_LIMIT,
+                },
+            );
+        }
+        self.maybe_load_older();
+        self.maybe_mark_read(now);
+        true
+    }
+
+    fn apply_older(
+        &mut self,
+        key: Key,
+        page: Vec<Message>,
+        last_read: Option<String>,
+        older: bool,
+        newer: bool,
+        now: Instant,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(open) = &mut self.open {
+            if open.key != key {
+                return false;
+            }
+            let mut by_id: HashMap<String, Message> = open
+                .messages
+                .drain(..)
+                .map(|message| (message.id.clone(), message))
+                .collect();
+            for message in page {
+                by_id.insert(message.id.clone(), message);
+            }
+            let mut merged: Vec<Message> = by_id.into_values().collect();
+            merged.sort_by_key(Message::rank);
+            open.messages = merged;
+            if let Some(last_read) = last_read {
+                open.last_read = Some(last_read);
+            }
+            open.older = older;
+            open.newer = open.newer || newer;
+            open.loading_older = false;
+            changed = true;
+        }
+        if changed {
+            self.maybe_mark_read(now);
+        }
+        changed
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+fn active_typists(typists: Vec<Typist>, now: Instant) -> Vec<ActiveTypist> {
+    let now_unix = unix_now();
+    typists
+        .into_iter()
+        .filter_map(|typist| {
+            let left = typist.until.saturating_sub(now_unix);
+            (left > 0).then(|| ActiveTypist {
+                until: now + Duration::from_secs(left as u64),
+                typist,
+            })
+        })
+        .collect()
+}
+
+fn action_of(tag: &Tag) -> &'static str {
+    match tag {
+        Tag::Status => "check the connection",
+        Tag::Inbox { .. } => "load conversations",
+        Tag::Row { .. } => "load that conversation",
+        Tag::MessagesNewest { .. } => "load messages",
+        Tag::MessagesOlder { .. } => "load earlier messages",
+        Tag::Watch { .. } => "watch the open chats",
+        Tag::MarkRead { .. } => "mark that read",
+    }
+}
+
+pub fn error_words(action: &str, code: ErrorCode, detail: &str) -> String {
+    match code {
+        ErrorCode::TooLarge => "That was too much to load at once. Try a smaller part.".to_owned(),
+        ErrorCode::Unsupported if detail.is_empty() => {
+            "Parts of tinyclient are different versions. Quit and reopen tinyclient.".to_owned()
+        }
+        ErrorCode::Offline if !detail.is_empty() => detail.to_owned(),
+        _ if !detail.is_empty() => detail.to_owned(),
+        _ => format!("Couldn't {action}. Try again."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use protocol::{ConversationKind, Network};
+
+    fn key_event(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn conversation(title: &str) -> Conversation {
+        let account = protocol::AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        Conversation::new(
+            Key::new(&account, title),
+            ConversationKind::Direct,
+            title,
+        )
+    }
+
+    #[test]
+    fn mark_read_needs_focus_open_and_a_visible_message() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let row = conversation("Yusuf");
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row.clone(), now);
+        let key = row.key.clone();
+        app.on_answer(
+            Tag::MessagesNewest { key: key.clone() },
+            Ok(Response::Messages {
+                conversation: key.clone(),
+                messages: vec![Message::plain("m1", "Yusuf", "hello", 1, false)],
+                last_read: None,
+                older: false,
+                newer: false,
+            }),
+            now,
+        );
+        // Focus unknown until the terminal tells us: never send MarkRead.
+        app.update(
+            Msg::Focus(false),
+            now,
+        );
+        assert!(app.drain_requests().iter().all(|ask| !matches!(ask.tag, Tag::MarkRead { .. })));
+
+        app.update(Msg::Focus(true), now);
+        let requests = app.drain_requests();
+        assert!(requests.iter().any(|ask| matches!(&ask.tag, Tag::MarkRead { key: k, message_id } if *k == key && message_id == "m1")));
+
+        // The answer is in flight; the same message is not sent again.
+        app.on_answer(
+            Tag::MarkRead { key: key.clone(), message_id: "m1".into() },
+            Ok(Response::Ok),
+            now,
+        );
+        assert!(app.drain_requests().is_empty());
+
+        // Losing focus stops new reads.
+        app.update(Msg::Focus(false), now);
+        assert!(app.drain_requests().iter().all(|ask| !matches!(ask.tag, Tag::MarkRead { .. })));
+    }
+
+    #[test]
+    fn a_newer_message_is_read_only_while_focused() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let row = conversation("Yusuf");
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row.clone(), now);
+        let key = row.key.clone();
+        app.apply_newest(
+            key.clone(),
+            vec![Message::plain("m1", "Yusuf", "hello", 1, false)],
+            None,
+            false,
+            false,
+            now,
+        );
+        app.update(Msg::Focus(true), now);
+        let _ = app.drain_requests();
+        app.on_answer(
+            Tag::MarkRead { key: key.clone(), message_id: "m1".into() },
+            Ok(Response::Ok),
+            now,
+        );
+        let _ = app.drain_requests();
+        // New live message while focused and at the bottom: read it.
+        app.apply_newest(
+            key.clone(),
+            vec![
+                Message::plain("m1", "Yusuf", "hello", 1, false),
+                Message::plain("m2", "Yusuf", "live", 2, false),
+            ],
+            None,
+            false,
+            false,
+            now,
+        );
+        app.maybe_mark_read(now);
+        assert!(app
+            .drain_requests()
+            .iter()
+            .any(|ask| matches!(&ask.tag, Tag::MarkRead { message_id, .. } if message_id == "m2")));
+    }
+
+    #[test]
+    fn scrolling_up_to_the_top_asks_for_an_older_page() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let row = conversation("General");
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row.clone(), now);
+        let key = row.key.clone();
+        let page: Vec<Message> = (0..40)
+            .map(|n| Message::plain(n.to_string(), "Ada", format!("line {n}"), n as i64, false))
+            .collect();
+        app.apply_newest(key.clone(), page, None, true, false, now);
+        let _ = app.drain_requests();
+        app.scroll_messages_top(now);
+        let requests = app.drain_requests();
+        assert!(requests.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Messages { conversation, page: Page::Before { id }, .. }
+                if *conversation == key && id == "0"
+        )));
+    }
+
+    #[test]
+    fn a_restart_or_reset_reloads_the_inbox_and_open_conversation() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let row = conversation("General");
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row.clone(), now);
+        let _ = app.drain_requests();
+        app.connection = Connection::Live { started: 1 };
+        app.started = 1;
+        app.apply_status_data(
+            StatusData {
+                networks: Vec::new(),
+                accounts: Vec::new(),
+                keychain: Keychain::default(),
+                started: 2,
+            },
+            now,
+        );
+        let requests = app.drain_requests();
+        assert!(requests.iter().any(|ask| matches!(ask.request, Request::Inbox { offset: 0, .. })));
+        assert!(requests.iter().any(|ask| matches!(ask.request, Request::Messages { page: Page::Newest, .. })));
+    }
+
+    #[test]
+    fn keys_move_the_inbox_selection_and_open() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.inbox.rows = vec![conversation("A"), conversation("B")];
+        app.inbox.loaded = true;
+        app.update(
+            Msg::Key(key_event(KeyCode::Char('j'), KeyModifiers::NONE)),
+            now,
+        );
+        assert_eq!(app.inbox.selected, 1);
+        app.update(
+            Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)),
+            now,
+        );
+        assert!(app.open.is_some());
+        app.update(
+            Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)),
+            now,
+        );
+        assert!(app.open.is_none());
+    }
+}

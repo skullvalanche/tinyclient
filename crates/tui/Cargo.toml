@@ -1,0 +1,23 @@
+[package]
+name = "tinyclient-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tinyclient-tui"
+path = "src/main.rs"
+
+[dependencies]
+protocol.workspace = true
+# Terminal widgets, buffer diffing and the crossterm 0.29 backend. Defaults off keeps the
+# optional termwiz/termina backends and calendar widget out of the lock; only crossterm is used.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+# Raw mode, alternate screen, key/focus/resize events and synchronized output.
+crossterm = "0.29.0"
+# Grapheme clusters, so wrapping and width never split a character a terminal draws as one cell.
+unicode-segmentation = "1.14.0"
+# Display width for wrapping and truncating rows the way ratatui's cells count columns.
+unicode-width = "0.2.3"

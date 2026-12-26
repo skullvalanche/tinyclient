@@ -1,0 +1,322 @@
+//! Drawing: the layout and the panes. Panes read `App` and draw; they never touch the socket.
+//!
+//! Phase 1 draws the three-column layout from `docs/tui-design.md`: networks on the left, the
+//! inbox in the middle, one read-only conversation on the right, with the status line along the
+//! bottom. Each pane lives in its own file so Phase 2 tasks can grow it without touching the
+//! others.
+
+pub mod composer;
+pub mod messages;
+pub mod picker;
+pub mod search;
+pub mod settings;
+pub mod sidebar;
+pub mod signin;
+
+use crate::app::{App, Connection, FocusState};
+use crate::keys::{KeyContext, ScrollStep};
+use crate::text;
+use protocol::{Compose, Keychain};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+
+/// The smallest terminal that can show all three columns and the status line.
+pub const MIN_WIDTH: u16 = 48;
+pub const MIN_HEIGHT: u16 = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Panes {
+    pub networks: Rect,
+    pub conversations: Rect,
+    pub messages: Rect,
+    pub composer: Rect,
+    pub status: Rect,
+    pub too_small: bool,
+}
+
+/// The pane rectangles for a terminal of this size. Used both for drawing and for knowing how
+/// many lines and rows are on screen (paging, watching, MarkRead).
+pub fn panes(width: u16, height: u16) -> Panes {
+    let full = Rect::new(0, 0, width, height);
+    if width < MIN_WIDTH || height < MIN_HEIGHT {
+        return Panes {
+            networks: full,
+            conversations: full,
+            messages: full,
+            composer: full,
+            status: full,
+            too_small: true,
+        };
+    }
+    let status = Rect::new(0, height - 1, width, 1);
+    let body = Rect::new(0, 0, width, height - 1);
+    let networks_w = if width >= 72 { 14 } else { 10 };
+    let conversations_w = if width >= 72 {
+        32
+    } else if width >= 58 {
+        24
+    } else {
+        18
+    };
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(networks_w),
+            Constraint::Length(conversations_w),
+            Constraint::Min(20),
+        ])
+        .split(body);
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(3)])
+        .split(columns[2]);
+    Panes {
+        networks: columns[0],
+        conversations: columns[1],
+        messages: right[0],
+        composer: right[1],
+        status,
+        too_small: false,
+    }
+}
+
+/// The inside of a pane's border.
+pub fn inner(rect: Rect) -> Rect {
+    if rect.width < 2 || rect.height < 2 {
+        Rect::new(rect.x, rect.y, 0, 0)
+    } else {
+        Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2)
+    }
+}
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let panes = panes(area.width, area.height);
+    if panes.too_small {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "terminal too small (need {} x {})",
+                MIN_WIDTH, MIN_HEIGHT
+            )),
+            area,
+        );
+        return;
+    }
+    sidebar::draw_networks(frame, app, panes.networks);
+    sidebar::draw_inbox(frame, app, panes.conversations);
+    messages::draw(frame, app, panes.messages);
+    composer::draw(frame, app, panes.composer);
+    draw_status(frame, app, panes.status);
+}
+
+fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+    let (left, left_style) = connection_words(app);
+    let right = right_words(app);
+    let mut spans = vec![Span::styled(left, left_style)];
+    if !right.0.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(right.0, right.1));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().fg(Color::Gray)),
+        area,
+    );
+}
+
+fn connection_words(app: &App) -> (String, Style) {
+    if let Some(notice) = &app.notice {
+        return (
+            text::truncate(notice, usize::from(app.width).max(1)),
+            Style::default().fg(Color::LightRed),
+        );
+    }
+    let words = match &app.connection {
+        Connection::Starting => "Starting…".to_owned(),
+        Connection::Reconnecting => "Reconnecting…".to_owned(),
+        Connection::Failed(why) => why.words().to_owned(),
+        Connection::Live { .. } => keychain_words(&app.keychain).unwrap_or_else(|| "Connected".to_owned()),
+    };
+    let style = match &app.connection {
+        Connection::Failed(_) => Style::default().fg(Color::LightRed),
+        Connection::Reconnecting | Connection::Starting => Style::default().fg(Color::Yellow),
+        Connection::Live { .. } if app.focus == FocusState::Unfocused => {
+            Style::default().fg(Color::DarkGray)
+        }
+        Connection::Live { .. } => Style::default().fg(Color::Gray),
+    };
+    (words, style)
+}
+
+fn keychain_words(keychain: &Keychain) -> Option<String> {
+    if keychain.reading {
+        if keychain.waiting.is_some() {
+            return Some(if cfg!(target_os = "macos") {
+                "Waiting for permission to read your sign-in from the keychain.".to_owned()
+            } else if cfg!(windows) {
+                "Still reading your sign-in from Credential Manager.".to_owned()
+            } else {
+                "Waiting for permission to read your sign-in from the system keyring.".to_owned()
+            });
+        }
+        return Some("Reading your sign-ins…".to_owned());
+    }
+    if !keychain.denied.is_empty() {
+        return Some(if cfg!(target_os = "macos") {
+            "tinyclient can't read your sign-in from the keychain. You are still signed in.".to_owned()
+        } else if cfg!(windows) {
+            "tinyclient can't read your sign-in from Credential Manager. You are still signed in.".to_owned()
+        } else {
+            "tinyclient can't read your sign-in from the system keyring. You are still signed in.".to_owned()
+        });
+    }
+    None
+}
+
+fn right_words(app: &App) -> (String, Style) {
+    if let Some(line) = typing_line(app) {
+        return (line, Style::default().fg(Color::Cyan));
+    }
+    let hint = match app.key_context() {
+        KeyContext::Inbox => "j/k move  Enter open  r retry  q quit",
+        KeyContext::Conversation => "j/k scroll  PgUp/PgDn page  Esc back  q quit",
+    };
+    (hint.to_owned(), Style::default().fg(Color::DarkGray))
+}
+
+fn typing_line(app: &App) -> Option<String> {
+    let open = app.open.as_ref()?;
+    let typists: Vec<_> = open.typists.iter().map(|t| &t.typist).collect();
+    if typists.is_empty() {
+        return None;
+    }
+    let activity = |activity| match activity {
+        Compose::Typing => "typing…",
+        Compose::RecordingVoice => "recording a voice message…",
+        Compose::RecordingVideo => "recording a video message…",
+        Compose::UploadingPhoto => "uploading a photo…",
+        Compose::UploadingVideo => "uploading a video…",
+        Compose::UploadingAudio => "uploading audio…",
+        Compose::UploadingFile => "uploading a file…",
+        Compose::ChoosingSticker => "choosing a sticker…",
+        Compose::PlayingGame => "playing a game…",
+        Compose::Speaking => "speaking in a call…",
+        Compose::Cancel => "typing…",
+    };
+    let what = activity(typists[0].activity);
+    match typists.len() {
+        1 => Some(format!("{} is {what}", typists[0].name)),
+        2 => Some(format!("{} and {} are {what}", typists[0].name, typists[1].name)),
+        n => Some(format!(
+            "{} and {} others are {}",
+            typists[0].name,
+            n - 1,
+            what.trim_end_matches('…')
+        )),
+    }
+}
+
+/// Exposed so a caller can describe a selection step in the same words as the key map.
+pub fn step_lines(step: ScrollStep, viewport: usize) -> usize {
+    match step {
+        ScrollStep::Line => 1,
+        ScrollStep::HalfPage => (viewport / 2).max(1),
+        ScrollStep::Page => viewport.saturating_sub(1).max(1),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Connection, OpenConversation};
+    use protocol::{Conversation, ConversationKind, Key, Message, Network};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        let width = usize::from(buffer.area.width);
+        buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn sample_app() -> App {
+        let account = protocol::AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        let row = Conversation::new(
+            Key::new(&account, "c1"),
+            ConversationKind::Direct,
+            "Yusuf Demirci",
+        );
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open = Some(OpenConversation {
+            key: row.key.clone(),
+            row,
+            messages: vec![
+                Message::plain("m1", "Yusuf", "hello from the test", 1, false),
+                Message::plain("m2", "Robin", "hi back", 2, true),
+            ],
+            last_read: None,
+            older: false,
+            newer: false,
+            loaded: true,
+            loading_newest: false,
+            refresh_newest: false,
+            loading_older: false,
+            offset_from_bottom: 0,
+            typists: Vec::new(),
+        });
+        app
+    }
+
+    #[test]
+    fn layout_puts_each_pane_in_its_place() {
+        let panes = panes(80, 24);
+        assert!(!panes.too_small);
+        assert_eq!(panes.status, Rect::new(0, 23, 80, 1));
+        assert_eq!(panes.networks.x, 0);
+        assert_eq!(panes.conversations.x, panes.networks.right());
+        assert_eq!(panes.messages.x, panes.conversations.right());
+        assert_eq!(panes.messages.right(), 80);
+        assert_eq!(panes.composer.y, panes.messages.bottom());
+        assert_eq!(panes.composer.right(), 80);
+        assert_eq!(panes.messages.height + panes.composer.height, 23);
+    }
+
+    #[test]
+    fn a_rendered_frame_shows_networks_inbox_messages_composer_and_status() {
+        let app = sample_app();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("Networks"), "{screen}");
+        assert!(screen.contains("Inbox"), "{screen}");
+        assert!(screen.contains("Yusuf Demirci"), "{screen}");
+        assert!(screen.contains("hello from the test"), "{screen}");
+        assert!(screen.contains("hi back"), "{screen}");
+        assert!(screen.contains("Composer"), "{screen}");
+        assert!(screen.contains("Read-only in Phase 1"), "{screen}");
+        assert!(screen.contains("Connected"), "{screen}");
+    }
+
+    #[test]
+    fn too_small_terminals_say_so() {
+        let app = App::new(30, 8);
+        let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("terminal too small"), "{screen}");
+    }
+}
