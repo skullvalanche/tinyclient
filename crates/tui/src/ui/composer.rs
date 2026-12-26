@@ -1,29 +1,2328 @@
-//! The composer area below the messages.
+//! The composer: multiline editing, sending, replying, editing and deleting messages, mention
+//! and `:emoji:` completion, drafts, typing notices and failed-send retry/discard.
 //!
-//! Phase 1 is read-only, so this pane only says so. Phase 2 task B puts the multiline editor,
-//! reply, mention and `:emoji:` completion here and sends `Send`, `Retry`, `Discard`, `Typing`,
-//! `SetDraft`, `Edit` and `Delete`.
+//! The editing model is copied from `tinyclient/src/gui/composer/edit.rs`; formatting, mentions
+//! and the emoji table are copied beside it with their source files named in each header.
 
-use crate::app::App;
+#[allow(dead_code)]
+mod edit;
+#[allow(dead_code)]
+mod emoji;
+#[allow(dead_code)]
+mod format;
+#[allow(dead_code)]
+mod mention;
+#[allow(dead_code)]
+mod table;
+
+use crate::app::{App, OpenConversation, Tag};
+use crate::keys::ComposerAction;
+use crate::text;
+use crate::ui;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use edit::{Editor, Motion, Rows};
+use protocol::{
+    Compose, ConversationKind, DeleteScope, Key, Link, Message, Network, Outgoing,
+    Request, SendState,
+};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use unicode_segmentation::UnicodeSegmentation;
+
+/// A draft goes to chatd once the keys have been still this long.
+const DRAFT_QUIET: Duration = Duration::from_millis(500);
+const COMPLETION_ROWS: usize = 8;
+const SNIPPET_CHARS: usize = 80;
+
+/// Where a reply is aimed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyTarget {
+    pub id: String,
+    pub sender: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DraftParts {
+    text: String,
+    tokens: Vec<mention::Token>,
+    reply: Option<ReplyTarget>,
+}
+
+#[derive(Debug)]
+struct Editing {
+    message_id: String,
+    original_field: String,
+    original_tokens: Vec<mention::Token>,
+    stash: DraftParts,
+    pending: bool,
+}
+
+#[derive(Debug)]
+struct PendingSend {
+    client_id: String,
+    field: String,
+    reply_to: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EmojiTrigger {
+    start: usize,
+    query: String,
+}
+
+#[derive(Debug)]
+struct MentionRow {
+    kind: mention::Kind,
+    name: String,
+    handle: String,
+    id: String,
+}
+
+impl MentionRow {
+    fn label(&self) -> String {
+        match self.kind {
+            mention::Kind::Channel => format!("#{}", self.name),
+            _ => format!("@{}", self.name),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Completion {
+    Emoji {
+        trigger: EmojiTrigger,
+        cells: Vec<emoji::Cell>,
+        selected: usize,
+    },
+    Mention {
+        trigger: mention::Trigger,
+        rows: Vec<MentionRow>,
+        selected: usize,
+    },
+}
+
+impl Completion {
+    fn step(&mut self, down: bool) {
+        match self {
+            Completion::Emoji { cells, selected, .. } => {
+                if !cells.is_empty() {
+                    *selected = if down {
+                        (*selected + 1) % cells.len()
+                    } else {
+                        (*selected + cells.len() - 1) % cells.len()
+                    };
+                }
+            }
+            Completion::Mention { rows, selected, .. } => {
+                if !rows.is_empty() {
+                    *selected = if down {
+                        (*selected + 1) % rows.len()
+                    } else {
+                        (*selected + rows.len() - 1) % rows.len()
+                    };
+                }
+            }
+        }
+    }
+
+}
+
+#[derive(Debug)]
+enum Confirm {
+    Delete {
+        conversation: Key,
+        message_id: String,
+        label: String,
+    },
+    Discard {
+        conversation: Key,
+        client_id: String,
+        label: String,
+    },
+}
+
+#[derive(Debug)]
+struct Entry {
+    editor: Editor,
+    tokens: Vec<mention::Token>,
+    reply: Option<ReplyTarget>,
+    edit: Option<Editing>,
+    saved_draft: String,
+    draft_due: Option<Instant>,
+    last_typing: Option<Instant>,
+    pending_send: Option<PendingSend>,
+    completion: Option<Completion>,
+    dismissed_emoji: Option<usize>,
+    dismissed_mention: Option<usize>,
+}
+
+impl Entry {
+    fn new(text: &str, saved: String) -> Entry {
+        let mut editor = Editor::new(true);
+        editor.set_text(text);
+        Entry {
+            editor,
+            tokens: Vec::new(),
+            reply: None,
+            edit: None,
+            saved_draft: saved,
+            draft_due: None,
+            last_typing: None,
+            pending_send: None,
+            completion: None,
+            dismissed_emoji: None,
+            dismissed_mention: None,
+        }
+    }
+}
+
+/// Composer state for every conversation visited, kept apart by conversation key so a half-typed
+/// message can never move to another conversation.
+pub struct Composer {
+    entries: HashMap<Key, Entry>,
+    active: Option<Key>,
+    pub focused: bool,
+    selected_message: Option<String>,
+    confirm: Option<Confirm>,
+}
+
+impl Composer {
+    pub fn new() -> Composer {
+        Composer {
+            entries: HashMap::new(),
+            active: None,
+            focused: false,
+            selected_message: None,
+            confirm: None,
+        }
+    }
+
+    pub(crate) fn is_focused_for(&self, key: &Key) -> bool {
+        self.focused && self.active.as_ref() == Some(key)
+    }
+
+    pub(crate) fn has_confirm(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    fn ensure_entry(&mut self, key: &Key, stored: &str) -> &mut Entry {
+        if !self.entries.contains_key(key) {
+            let text = draft_text(stored);
+            self.entries
+                .insert(key.clone(), Entry::new(&text, text.clone()));
+        }
+        self.entries.get_mut(key).expect("entry just ensured")
+    }
+
+    fn park_due(&mut self, now: Instant) {
+        if let Some(key) = self.active.clone() {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                if entry.edit.is_none()
+                    && draft_text(entry.editor.text()) != entry.saved_draft
+                {
+                    entry.draft_due = Some(now);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn open(&mut self, key: Key, stored: &str, now: Instant) {
+        if self.active.as_ref() != Some(&key) {
+            self.park_due(now);
+        }
+        self.ensure_entry(&key, stored);
+        self.active = Some(key);
+        self.focused = false;
+        self.selected_message = None;
+        self.confirm = None;
+    }
+
+    pub(crate) fn leave(&mut self, now: Instant) {
+        self.park_due(now);
+        self.active = None;
+        self.focused = false;
+        self.selected_message = None;
+        self.confirm = None;
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.draft_due)
+            .min()
+    }
+
+    pub(crate) fn take_due(&mut self, now: Instant) -> Vec<(Key, String)> {
+        let mut out = Vec::new();
+        for (key, entry) in &mut self.entries {
+            if entry.edit.is_some() {
+                entry.draft_due = None;
+                continue;
+            }
+            if entry.draft_due.is_none_or(|at| at > now) {
+                continue;
+            }
+            entry.draft_due = None;
+            let text = draft_text(entry.editor.text());
+            if text != entry.saved_draft {
+                entry.saved_draft = text.clone();
+                out.push((key.clone(), text));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn adopt_stored_draft(&mut self, key: &Key, stored: &str) {
+        if self.active.as_ref() != Some(key) {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if entry.edit.is_some()
+            || !entry.editor.text().is_empty()
+            || !entry.saved_draft.is_empty()
+            || !entry.tokens.is_empty()
+            || entry.reply.is_some()
+        {
+            return;
+        }
+        let text = draft_text(stored);
+        if !text.is_empty() {
+            entry.editor.set_text(&text);
+            entry.saved_draft = text;
+        }
+    }
+}
+
+/// Visual rows of a draft at the composer width, using the same grapheme and column measurements
+/// as the rest of the TUI.
+struct WrappedRows {
+    rows: Vec<Range<usize>>,
+    text: String,
+}
+
+impl WrappedRows {
+    fn new(text: &str, width: usize) -> WrappedRows {
+        let width = width.max(1);
+        let mut rows = Vec::new();
+        let mut line_start = 0usize;
+        for line in text.split('\n') {
+            let line_end = line_start + line.len();
+            let mut row_start = line_start;
+            let mut used = 0usize;
+            for (ix, grapheme) in line.grapheme_indices(true) {
+                let w = text::display_width(grapheme).max(1);
+                if used > 0 && used + w > width {
+                    rows.push(row_start..line_start + ix);
+                    row_start = line_start + ix;
+                    used = 0;
+                }
+                used += w;
+            }
+            rows.push(row_start..line_end);
+            line_start = line_end + 1;
+        }
+        if rows.is_empty() {
+            rows.push(0..0);
+        }
+        WrappedRows {
+            rows,
+            text: text.to_owned(),
+        }
+    }
+}
+
+impl Rows for WrappedRows {
+    fn count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn range(&self, row: usize) -> Range<usize> {
+        self.rows[row].clone()
+    }
+
+    fn x_of(&self, row: usize, offset: usize) -> f32 {
+        let range = self.range(row);
+        let end = offset.clamp(range.start, range.end);
+        self.text[range.start..end]
+            .graphemes(true)
+            .map(text::display_width)
+            .sum::<usize>() as f32
+    }
+
+    fn offset_at(&self, row: usize, x: f32) -> usize {
+        let range = self.range(row);
+        let column = x.max(0.).round() as usize;
+        let mut used = 0usize;
+        for (ix, grapheme) in self.text[range.clone()].grapheme_indices(true) {
+            let w = text::display_width(grapheme).max(1);
+            if used + w > column {
+                return range.start + ix;
+            }
+            used += w;
+        }
+        range.end
+    }
+}
+
+fn draft_text(field: &str) -> String {
+    if field.trim().is_empty() {
+        return String::new();
+    }
+    field.chars().take(protocol::DRAFT_LIMIT).collect()
+}
+
+fn typing_interval(network: Network) -> Duration {
+    Duration::from_secs(match network {
+        Network::Discord
+        | Network::Signal
+        | Network::Messages
+        | Network::Tiny
+        | Network::Mattermost => 8,
+        Network::Teams => 6,
+        Network::Slack | Network::Telegram => 4,
+    })
+}
+
+/// A client id for a send: digits only, at most 25, and never repeated in this process.
+pub(crate) fn next_client_id() -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_micros() as u64);
+    let next = |last: u64| micros.max(last.saturating_add(1));
+    let previous = LAST
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            Some(next(last))
+        })
+        .unwrap_or(0);
+    let value = next(previous).to_string();
+    if value.len() > 25 {
+        value[value.len() - 25..].to_owned()
+    } else {
+        value
+    }
+}
+
+fn emoji_trigger(text: &str, caret: usize) -> Option<EmojiTrigger> {
+    let before = text.get(..caret)?;
+    let word_start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_alphanumeric() || matches!(ch, '_' | '+' | '-'))
+        .last()
+        .map_or(caret, |(ix, _)| ix);
+    let start = word_start.checked_sub(1)?;
+    if before.as_bytes().get(start) != Some(&b':') {
+        return None;
+    }
+    let query = &before[word_start..];
+    let lead = before[..start].chars().next_back();
+    if lead.is_some_and(|ch| !ch.is_whitespace() && !matches!(ch, '(' | '[' | '"' | '\'')) {
+        return None;
+    }
+    (query.chars().count() >= 2 && !query.starts_with(|ch: char| ch.is_ascii_digit()))
+        .then(|| EmojiTrigger {
+            start,
+            query: query.to_owned(),
+        })
+}
+
+fn account_label(app: &App, key: &Key) -> String {
+    let network = key.network.label();
+    let account = app
+        .accounts
+        .iter()
+        .find(|account| account.key == key.account())
+        .map(|account| {
+            let name = account.name.trim();
+            if !name.is_empty() {
+                name.to_owned()
+            } else if !account.me.trim().is_empty() {
+                account.me.trim().to_owned()
+            } else {
+                account.key.account.clone()
+            }
+        })
+        .unwrap_or_else(|| key.account.clone());
+    format!("{network} · {account}")
+}
+
+fn snippet_of(message: &Message) -> String {
+    let raw = if message.deleted {
+        "[deleted]"
+    } else if message.text.trim().is_empty() {
+        if message.attachments.is_empty() {
+            ""
+        } else {
+            "[attachment]"
+        }
+    } else {
+        message.text.as_str()
+    };
+    let flat: String = raw
+        .chars()
+        .map(|ch| if matches!(ch, '\n' | '\r' | '\t') { ' ' } else { ch })
+        .collect();
+    let count = flat.chars().count();
+    let mut out: String = flat.chars().take(SNIPPET_CHARS).collect();
+    if count > SNIPPET_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+fn selected_message<'a>(
+    open: &'a OpenConversation,
+    selected: &Option<String>,
+) -> Option<&'a Message> {
+    if open.messages.is_empty() {
+        return None;
+    }
+    if let Some(id) = selected {
+        if let Some(message) = open.messages.iter().find(|message| message.id == *id) {
+            return Some(message);
+        }
+    }
+    open.messages.last()
+}
+
+fn wire_and_spans(
+    field: &str,
+    tokens: &[mention::Token],
+    can: &protocol::Capabilities,
+) -> (String, Vec<protocol::Span>) {
+    let wired = mention::wire(field, tokens, can.mention_format);
+    let wired = wired.trim().to_owned();
+    let structured = can.mention_spans
+        || (can.mention_format == protocol::MentionFormat::Plain
+            && can.custom_emoji != protocol::EmojiScope::None);
+    if !structured || tokens.is_empty() {
+        return (wired, Vec::new());
+    }
+    let lead = field.len() - field.trim_start().len();
+    let mut shifted = Vec::new();
+    for token in tokens {
+        if field.get(token.range.clone()) != Some(token.label.as_str()) {
+            continue;
+        }
+        if token.range.start < lead {
+            continue;
+        }
+        let start = token.range.start - lead;
+        let end = token.range.end - lead;
+        if wired.get(start..end) == Some(token.label.as_str()) {
+            shifted.push(mention::Token {
+                range: start..end,
+                ..token.clone()
+            });
+        }
+    }
+    let spans = mention::spans(&wired, &shifted, structured);
+    (wired, spans)
+}
+
+impl App {
+    fn ensure_composer_key(&mut self, now: Instant) -> Option<Key> {
+        let (key, stored) = {
+            let open = self.open.as_ref()?;
+            (open.key.clone(), open.row.draft.clone())
+        };
+        if self.composer.active.as_ref() != Some(&key) {
+            self.composer.open(key.clone(), &stored, now);
+            self.flush_composer_drafts(now);
+        }
+        Some(key)
+    }
+
+    fn composer_width(&self) -> usize {
+        let panes = ui::panes(self.width, self.height);
+        let inner = ui::inner(panes.composer);
+        usize::from(inner.width).max(1)
+    }
+
+    fn capabilities_for(&self, key: &Key) -> protocol::Capabilities {
+        self.accounts
+            .iter()
+            .find(|account| account.key == key.account())
+            .map(|account| account.can)
+            .unwrap_or_default()
+    }
+
+    fn account_link(&self, key: &Key) -> Link {
+        self.accounts
+            .iter()
+            .find(|account| account.key == key.account())
+            .map_or(Link::SignedOut, |account| account.link)
+    }
+
+    pub(crate) fn selected_message(&self) -> Option<&Message> {
+        let open = self.open.as_ref()?;
+        selected_message(open, &self.composer.selected_message)
+    }
+
+    pub(crate) fn flush_composer_drafts(&mut self, now: Instant) {
+        let due = self.composer.take_due(now);
+        for (conversation, text) in due {
+            self.ask(
+                Tag::Draft {
+                    conversation: conversation.clone(),
+                },
+                Request::SetDraft {
+                    conversation,
+                    text,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn focus_composer(&mut self, now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key(now) else {
+            return false;
+        };
+        self.composer.focused = true;
+        self.recompute_completion(&key);
+        true
+    }
+
+    pub(crate) fn on_paste(&mut self, pasted: String, now: Instant) -> bool {
+        if self.composer.confirm.is_some() || !self.composer.focused {
+            return false;
+        }
+        let Some(key) = self.ensure_composer_key(now) else {
+            return false;
+        };
+        let old_text = match self.composer.entries.get(&key) {
+            Some(entry) => entry.editor.text().to_owned(),
+            None => return false,
+        };
+        {
+            let Some(entry) = self.composer.entries.get_mut(&key) else {
+                return false;
+            };
+            entry.editor.insert(&pasted);
+            let new_text = entry.editor.text().to_owned();
+            if new_text != old_text {
+                mention::shift(&mut entry.tokens, &old_text, &new_text);
+                if entry.edit.is_none() {
+                    entry.draft_due = Some(now + DRAFT_QUIET);
+                }
+            }
+        }
+        self.recompute_completion(&key);
+        self.send_typing_if_due(&key, now);
+        true
+    }
+
+    pub(crate) fn on_confirm_key(&mut self, key: KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        let Some(confirm) = self.composer.confirm.take() else {
+            return false;
+        };
+        if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+            && key.code == KeyCode::Char('c')
+        {
+            self.composer.confirm = Some(confirm);
+            return false;
+        }
+        let confirm_yes = matches!(
+            key.code,
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter
+        );
+        if !confirm_yes {
+            return true;
+        }
+        match confirm {
+            Confirm::Delete {
+                conversation,
+                message_id,
+                ..
+            } => {
+                self.ask(
+                    Tag::Delete {
+                        conversation: conversation.clone(),
+                        message_id: message_id.clone(),
+                    },
+                    Request::Delete {
+                        conversation,
+                        message_id,
+                        scope: DeleteScope::Everyone,
+                    },
+                );
+            }
+            Confirm::Discard {
+                conversation,
+                client_id,
+                ..
+            } => {
+                self.ask(
+                    Tag::Discard {
+                        conversation: conversation.clone(),
+                        client_id: client_id.clone(),
+                    },
+                    Request::Discard {
+                        conversation,
+                        client_id,
+                    },
+                );
+            }
+        }
+        true
+    }
+
+    pub(crate) fn step_selected_message(&mut self, delta: isize) -> bool {
+        let Some(open) = &self.open else {
+            return false;
+        };
+        if open.messages.is_empty() {
+            return false;
+        }
+        let current = selected_message(open, &self.composer.selected_message)
+            .and_then(|message| open.messages.iter().position(|m| m.id == message.id))
+            .unwrap_or(open.messages.len() - 1);
+        let next = if delta >= 0 {
+            current.saturating_add(delta as usize).min(open.messages.len() - 1)
+        } else {
+            current.saturating_sub(delta.unsigned_abs())
+        };
+        self.composer.selected_message = Some(open.messages[next].id.clone());
+        true
+    }
+
+    pub(crate) fn begin_reply(&mut self, now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key(now) else {
+            return false;
+        };
+        let Some(message) = self.selected_message().cloned() else {
+            self.notice = Some("Select a message to reply to.".to_owned());
+            return true;
+        };
+        if message.deleted {
+            self.notice = Some("That message was deleted.".to_owned());
+            return true;
+        }
+        let mut dirty = false;
+        if let Some(entry) = self.composer.entries.get_mut(&key) {
+            if entry.edit.is_some() {
+                self.notice = Some("Finish editing before replying.".to_owned());
+                return true;
+            }
+            entry.reply = Some(ReplyTarget {
+                id: message.id.clone(),
+                sender: message.shown_sender().to_owned(),
+                snippet: snippet_of(&message),
+            });
+            entry.completion = None;
+            dirty = true;
+        }
+        self.composer.focused = true;
+        self.notice = None;
+        self.recompute_completion(&key);
+        dirty
+    }
+
+    pub(crate) fn begin_edit(&mut self, now: Instant) -> bool {
+        self.flush_composer_drafts(now);
+        let Some(key) = self.ensure_composer_key(now) else {
+            return false;
+        };
+        let Some(message) = self.selected_message().cloned() else {
+            self.notice = Some("Select one of your own sent messages to edit.".to_owned());
+            return true;
+        };
+        if !message.outgoing
+            || message.deleted
+            || message.state != SendState::Sent
+            || message.kind != protocol::MessageKind::Normal
+        {
+            self.notice = Some("Select one of your own sent messages to edit.".to_owned());
+            return true;
+        }
+        let (source, tokens) = mention::source(&message);
+        let mut dirty = false;
+        if let Some(entry) = self.composer.entries.get_mut(&key) {
+            if entry.pending_send.is_some() || entry.edit.as_ref().is_some_and(|edit| edit.pending) {
+                return false;
+            }
+            if entry.edit.is_some() {
+                self.notice = Some("Finish the current edit first.".to_owned());
+                return true;
+            }
+            let stash = DraftParts {
+                text: entry.editor.text().to_owned(),
+                tokens: entry.tokens.clone(),
+                reply: entry.reply.clone(),
+            };
+            entry.edit = Some(Editing {
+                message_id: message.id.clone(),
+                original_field: source.clone(),
+                original_tokens: tokens.clone(),
+                stash,
+                pending: false,
+            });
+            entry.editor.set_text(&source);
+            entry.tokens = tokens;
+            entry.reply = None;
+            entry.draft_due = None;
+            entry.completion = None;
+            entry.dismissed_emoji = None;
+            entry.dismissed_mention = None;
+            dirty = true;
+        }
+        self.composer.focused = true;
+        self.notice = None;
+        dirty
+    }
+
+    pub(crate) fn ask_delete_selected(&mut self, now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key(now) else {
+            return false;
+        };
+        let Some(message) = self.selected_message().cloned() else {
+            self.notice = Some("Select a message first.".to_owned());
+            return true;
+        };
+        self.composer.confirm = Some(if message.state == SendState::Sent {
+            if !message.outgoing {
+                self.notice = Some("Only your own messages can be deleted.".to_owned());
+                return true;
+            }
+            Confirm::Delete {
+                conversation: key,
+                message_id: message.id.clone(),
+                label: format!(
+                    "Delete message from {}: {}",
+                    message.shown_sender(),
+                    snippet_of(&message)
+                ),
+            }
+        } else {
+            let client_id = message
+                .client_id
+                .clone()
+                .unwrap_or_else(|| message.id.clone());
+            Confirm::Discard {
+                conversation: key,
+                client_id,
+                label: format!(
+                    "Discard unsent message to {}: {}",
+                    message.shown_sender(),
+                    snippet_of(&message)
+                ),
+            }
+        });
+        true
+    }
+
+    pub(crate) fn retry_failed_send(&mut self, now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key(now) else {
+            return false;
+        };
+        let failed = self
+            .selected_message()
+            .filter(|message| matches!(message.state, SendState::Failed { .. }))
+            .cloned()
+            .or_else(|| {
+                self.open.as_ref().and_then(|open| {
+                    open.messages
+                        .iter()
+                        .rev()
+                        .find(|message| matches!(message.state, SendState::Failed { .. }))
+                        .cloned()
+                })
+            });
+        let Some(message) = failed else {
+            self.notice = Some("Select a failed message to retry.".to_owned());
+            return true;
+        };
+        let client_id = message
+            .client_id
+            .clone()
+            .unwrap_or_else(|| message.id.clone());
+        self.notice = None;
+        self.ask(
+            Tag::Retry {
+                conversation: key.clone(),
+                client_id: client_id.clone(),
+            },
+            Request::Retry {
+                conversation: key,
+                client_id,
+            },
+        );
+        true
+    }
+
+    pub(crate) fn on_composer_action(&mut self, action: ComposerAction, now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key(now) else {
+            return false;
+        };
+        if !self.composer.focused {
+            return false;
+        }
+        match action {
+            ComposerAction::Cancel => return self.cancel_composer(&key, now),
+            ComposerAction::Send => {
+                if self.accept_completion(&key, now) {
+                    return true;
+                }
+                return self.send_composer(now);
+            }
+            ComposerAction::CompleteAccept => return self.accept_completion(&key, now),
+            ComposerAction::CompletePrev => {
+                return if let Some(entry) = self.composer.entries.get_mut(&key) {
+                    if let Some(completion) = &mut entry.completion {
+                        completion.step(false);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+            }
+            _ => {}
+        }
+        if matches!(
+            action,
+            ComposerAction::Up
+                | ComposerAction::Down
+                | ComposerAction::SelectUp
+                | ComposerAction::SelectDown
+        ) {
+            if let Some(entry) = self.composer.entries.get_mut(&key) {
+                if let Some(completion) = &mut entry.completion {
+                    let down = matches!(
+                        action,
+                        ComposerAction::Down | ComposerAction::SelectDown
+                    );
+                    completion.step(down);
+                    return true;
+                }
+            }
+        }
+        let old_text = match self.composer.entries.get(&key) {
+            Some(entry) => entry.editor.text().to_owned(),
+            None => return false,
+        };
+        let width = self.composer_width();
+        let rows = WrappedRows::new(&old_text, width);
+        let mut dirty = false;
+        let mut text_changed = false;
+        {
+            let Some(entry) = self.composer.entries.get_mut(&key) else {
+                return false;
+            };
+            match action {
+                ComposerAction::Insert(ch) => {
+                    entry.editor.insert(&ch.to_string());
+                    dirty = true;
+                }
+                ComposerAction::Newline => {
+                    dirty = entry.editor.newline();
+                }
+                ComposerAction::Backspace => {
+                    dirty = entry.editor.delete(Motion::Left, &rows);
+                }
+                ComposerAction::Delete => {
+                    dirty = entry.editor.delete(Motion::Right, &rows);
+                }
+                ComposerAction::DeleteWordLeft => {
+                    dirty = entry.editor.delete(Motion::WordLeft, &rows);
+                }
+                ComposerAction::DeleteWordRight => {
+                    dirty = entry.editor.delete(Motion::WordRight, &rows);
+                }
+                ComposerAction::DeleteLineStart => {
+                    dirty = entry.editor.delete(Motion::LineStart, &rows);
+                }
+                ComposerAction::DeleteLineEnd => {
+                    dirty = entry.editor.delete_to_line_end();
+                }
+                ComposerAction::Undo => {
+                    dirty = entry.editor.undo();
+                }
+                ComposerAction::Redo => {
+                    dirty = entry.editor.redo();
+                }
+                ComposerAction::SelectAll => {
+                    entry.editor.select_all();
+                    dirty = true;
+                }
+                ComposerAction::Left => {
+                    entry.editor.go(Motion::Left, false, &rows);
+                    dirty = true;
+                }
+                ComposerAction::Right => {
+                    entry.editor.go(Motion::Right, false, &rows);
+                    dirty = true;
+                }
+                ComposerAction::Up => {
+                    entry.editor.go(Motion::Up, false, &rows);
+                    dirty = true;
+                }
+                ComposerAction::Down => {
+                    entry.editor.go(Motion::Down, false, &rows);
+                    dirty = true;
+                }
+                ComposerAction::WordLeft => {
+                    entry.editor.go(Motion::WordLeft, false, &rows);
+                    dirty = true;
+                }
+                ComposerAction::WordRight => {
+                    entry.editor.go(Motion::WordRight, false, &rows);
+                    dirty = true;
+                }
+                ComposerAction::LineStart => {
+                    entry.editor.go(Motion::LineStart, false, &rows);
+                    dirty = true;
+                }
+                ComposerAction::LineEnd => {
+                    entry.editor.go(Motion::LineEnd, false, &rows);
+                    dirty = true;
+                }
+                ComposerAction::DocStart => {
+                    entry.editor.go(Motion::DocStart, false, &rows);
+                    dirty = true;
+                }
+                ComposerAction::DocEnd => {
+                    entry.editor.go(Motion::DocEnd, false, &rows);
+                    dirty = true;
+                }
+                ComposerAction::SelectLeft => {
+                    entry.editor.go(Motion::Left, true, &rows);
+                    dirty = true;
+                }
+                ComposerAction::SelectRight => {
+                    entry.editor.go(Motion::Right, true, &rows);
+                    dirty = true;
+                }
+                ComposerAction::SelectUp => {
+                    entry.editor.go(Motion::Up, true, &rows);
+                    dirty = true;
+                }
+                ComposerAction::SelectDown => {
+                    entry.editor.go(Motion::Down, true, &rows);
+                    dirty = true;
+                }
+                ComposerAction::SelectWordLeft => {
+                    entry.editor.go(Motion::WordLeft, true, &rows);
+                    dirty = true;
+                }
+                ComposerAction::SelectWordRight => {
+                    entry.editor.go(Motion::WordRight, true, &rows);
+                    dirty = true;
+                }
+                ComposerAction::SelectLineStart => {
+                    entry.editor.go(Motion::LineStart, true, &rows);
+                    dirty = true;
+                }
+                ComposerAction::SelectLineEnd => {
+                    entry.editor.go(Motion::LineEnd, true, &rows);
+                    dirty = true;
+                }
+                ComposerAction::SelectDocStart => {
+                    entry.editor.go(Motion::DocStart, true, &rows);
+                    dirty = true;
+                }
+                ComposerAction::SelectDocEnd => {
+                    entry.editor.go(Motion::DocEnd, true, &rows);
+                    dirty = true;
+                }
+                ComposerAction::Cancel
+                | ComposerAction::Send
+                | ComposerAction::CompleteAccept
+                | ComposerAction::CompletePrev => {}
+            }
+            let new_text = entry.editor.text().to_owned();
+            if new_text != old_text {
+                mention::shift(&mut entry.tokens, &old_text, &new_text);
+                text_changed = true;
+                if entry.edit.is_none() {
+                    entry.draft_due = Some(now + DRAFT_QUIET);
+                }
+            }
+        }
+        self.recompute_completion(&key);
+        if text_changed {
+            self.send_typing_if_due(&key, now);
+        }
+        dirty || text_changed
+    }
+
+    fn cancel_composer(&mut self, key: &Key, now: Instant) -> bool {
+        let mut unfocus = false;
+        let mut dirty = false;
+        if let Some(entry) = self.composer.entries.get_mut(key) {
+            if let Some(completion) = entry.completion.take() {
+                match completion {
+                    Completion::Emoji { trigger, .. } => {
+                        entry.dismissed_emoji = Some(trigger.start);
+                    }
+                    Completion::Mention { trigger, .. } => {
+                        entry.dismissed_mention = Some(trigger.start);
+                    }
+                }
+                return true;
+            }
+            if let Some(edit) = entry.edit.take() {
+                entry.editor.set_text(&edit.stash.text);
+                entry.tokens = edit.stash.tokens;
+                entry.reply = edit.stash.reply;
+                entry.completion = None;
+                entry.dismissed_emoji = None;
+                entry.dismissed_mention = None;
+                if draft_text(entry.editor.text()) != entry.saved_draft {
+                    entry.draft_due = Some(now);
+                } else {
+                    entry.draft_due = None;
+                }
+                dirty = true;
+            } else if entry.reply.take().is_some() {
+                dirty = true;
+            } else {
+                unfocus = true;
+                dirty = true;
+            }
+        }
+        if unfocus {
+            self.composer.focused = false;
+        } else if dirty {
+            self.recompute_completion(key);
+        }
+        dirty
+    }
+
+    fn send_typing_if_due(&mut self, key: &Key, now: Instant) {
+        if self.account_link(key) != Link::Connected {
+            return;
+        }
+        let interval = typing_interval(key.network);
+        let send = {
+            let Some(entry) = self.composer.entries.get_mut(key) else {
+                return;
+            };
+            if entry.edit.is_some()
+                || entry.editor.text().trim().is_empty()
+                || entry
+                    .last_typing
+                    .is_some_and(|at| now.saturating_duration_since(at) < interval)
+            {
+                return;
+            }
+            entry.last_typing = Some(now);
+            true
+        };
+        if send {
+            self.ask(
+                Tag::Typing {
+                    conversation: key.clone(),
+                },
+                Request::Typing {
+                    conversation: key.clone(),
+                    activity: Compose::Typing,
+                },
+            );
+        }
+    }
+
+    fn mention_rows(&self, trigger: &mention::Trigger) -> Vec<MentionRow> {
+        let Some(open) = &self.open else {
+            return Vec::new();
+        };
+        let mut rows: Vec<MentionRow> = Vec::new();
+        let mut add = |row: MentionRow| {
+            if !row.name.is_empty()
+                && !rows
+                    .iter()
+                    .any(|known| known.kind == row.kind && known.name == row.name)
+            {
+                rows.push(row);
+            }
+        };
+        match trigger.kind {
+            mention::Kind::Person => {
+                if open.row.kind == ConversationKind::Direct && !open.row.title.trim().is_empty() {
+                    let name = open.row.title.trim().to_owned();
+                    let id = open
+                        .row
+                        .peer
+                        .clone()
+                        .unwrap_or_else(|| name.clone());
+                    add(MentionRow {
+                        kind: mention::Kind::Person,
+                        name,
+                        handle: String::new(),
+                        id,
+                    });
+                }
+                for message in &open.messages {
+                    if message.outgoing {
+                        continue;
+                    }
+                    let name = message.sender.name.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let id = if message.sender.id.is_empty() {
+                        name.to_owned()
+                    } else {
+                        message.sender.id.clone()
+                    };
+                    add(MentionRow {
+                        kind: mention::Kind::Person,
+                        name: name.to_owned(),
+                        handle: String::new(),
+                        id,
+                    });
+                }
+                for typist in &open.typists {
+                    if typist.typist.name.trim().is_empty() {
+                        continue;
+                    }
+                    let name = typist.typist.name.trim().to_owned();
+                    let id = if typist.typist.id.is_empty() {
+                        name.clone()
+                    } else {
+                        typist.typist.id.clone()
+                    };
+                    add(MentionRow {
+                        kind: mention::Kind::Person,
+                        name,
+                        handle: String::new(),
+                        id,
+                    });
+                }
+            }
+            mention::Kind::Channel => {
+                let account = open.key.account();
+                for row in &self.inbox.rows {
+                    if row.key.account() != account
+                        || row.kind.is_direct()
+                        || row.kind == ConversationKind::Thread
+                    {
+                        continue;
+                    }
+                    let name = row.title.trim_start_matches('#').trim().to_owned();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    add(MentionRow {
+                        kind: mention::Kind::Channel,
+                        name,
+                        handle: row.space_title.clone(),
+                        id: row.key.id.clone(),
+                    });
+                }
+            }
+            mention::Kind::Role | mention::Kind::Emoji => {}
+        }
+        let mut scored: Vec<(u8, MentionRow)> = rows
+            .into_iter()
+            .filter_map(|row| {
+                mention::rank(&row.name, &row.handle, &trigger.query).map(|score| (score, row))
+            })
+            .collect();
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        scored
+            .into_iter()
+            .take(COMPLETION_ROWS)
+            .map(|(_, row)| row)
+            .collect()
+    }
+
+    fn recompute_completion(&mut self, key: &Key) {
+        let (text, caret, tokens, dismissed_emoji, dismissed_mention) =
+            match self.composer.entries.get(key) {
+                Some(entry) => (
+                    entry.editor.text().to_owned(),
+                    entry.editor.cursor(),
+                    entry.tokens.clone(),
+                    entry.dismissed_emoji,
+                    entry.dismissed_mention,
+                ),
+                None => return,
+            };
+        let emoji_found = emoji_trigger(&text, caret);
+        let mention_found = mention::trigger(&text, caret, &tokens);
+        let mut completion = None;
+        if let Some(trigger) = emoji_found.clone() {
+            if dismissed_emoji != Some(trigger.start) {
+                let cells = emoji::search(&trigger.query, &[], &[], COMPLETION_ROWS);
+                if !cells.is_empty() {
+                    completion = Some(Completion::Emoji {
+                        trigger,
+                        cells,
+                        selected: 0,
+                    });
+                }
+            }
+        }
+        if completion.is_none() {
+            if let Some(trigger) = mention_found.clone() {
+                if dismissed_mention != Some(trigger.start) {
+                    let rows = self.mention_rows(&trigger);
+                    if !rows.is_empty() {
+                        completion = Some(Completion::Mention {
+                            trigger,
+                            rows,
+                            selected: 0,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(entry) = self.composer.entries.get_mut(key) {
+            if emoji_found.is_none() {
+                entry.dismissed_emoji = None;
+            }
+            if mention_found.is_none() {
+                entry.dismissed_mention = None;
+            }
+            entry.completion = completion;
+        }
+    }
+
+    fn accept_completion(&mut self, key: &Key, now: Instant) -> bool {
+        let old_text = match self.composer.entries.get(key) {
+            Some(entry) => entry.editor.text().to_owned(),
+            None => return false,
+        };
+        let caret = match self.composer.entries.get(key) {
+            Some(entry) => entry.editor.cursor(),
+            None => return false,
+        };
+        let applied = {
+            let Some(entry) = self.composer.entries.get_mut(key) else {
+                return false;
+            };
+            let Some(completion) = entry.completion.take() else {
+                return false;
+            };
+            match completion {
+                Completion::Emoji {
+                    trigger,
+                    cells,
+                    selected,
+                } => {
+                    let Some(cell) = cells.get(selected) else {
+                        return false;
+                    };
+                    let glyph = emoji::text_of(cell, 0, &[]);
+                    let end = caret.min(old_text.len()).max(trigger.start);
+                    entry.editor.replace(trigger.start..end, &glyph);
+                    let new_text = entry.editor.text().to_owned();
+                    mention::shift(&mut entry.tokens, &old_text, &new_text);
+                    true
+                }
+                Completion::Mention {
+                    trigger,
+                    rows,
+                    selected,
+                } => {
+                    let Some(row) = rows.get(selected) else {
+                        return false;
+                    };
+                    let label = row.label();
+                    let insert = format!("{label} ");
+                    let end = caret.min(old_text.len()).max(trigger.start);
+                    entry.editor.replace(trigger.start..end, &insert);
+                    let new_text = entry.editor.text().to_owned();
+                    mention::shift(&mut entry.tokens, &old_text, &new_text);
+                    entry.tokens.push(mention::Token {
+                        range: trigger.start..trigger.start + label.len(),
+                        label,
+                        kind: row.kind,
+                        id: row.id.clone(),
+                    });
+                    true
+                }
+            }
+        };
+        if !applied {
+            return false;
+        }
+        if let Some(entry) = self.composer.entries.get_mut(key) {
+            if entry.edit.is_none() {
+                entry.draft_due = Some(now + DRAFT_QUIET);
+            }
+        }
+        self.recompute_completion(key);
+        self.send_typing_if_due(key, now);
+        true
+    }
+
+    fn send_composer(&mut self, now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key(now) else {
+            return false;
+        };
+        let (is_editing, pending, field, reply, tokens) = match self.composer.entries.get(&key) {
+            Some(entry) => (
+                entry.edit.is_some(),
+                entry.pending_send.is_some(),
+                entry.editor.text().to_owned(),
+                entry.reply.clone(),
+                entry.tokens.clone(),
+            ),
+            None => return false,
+        };
+        if pending {
+            return false;
+        }
+        if is_editing {
+            return self.save_edit(now);
+        }
+        if field.trim().is_empty() {
+            return false;
+        }
+        let can = self.capabilities_for(&key);
+        let (wire, spans) = wire_and_spans(&field, &tokens, &can);
+        if wire.is_empty() {
+            return false;
+        }
+        let reply_to = reply.map(|reply| reply.id);
+        let client_id = next_client_id();
+        let with = Outgoing {
+            spans,
+            ..Outgoing::default()
+        };
+        if let Some(entry) = self.composer.entries.get_mut(&key) {
+            entry.pending_send = Some(PendingSend {
+                client_id: client_id.clone(),
+                field: field.clone(),
+                reply_to: reply_to.clone(),
+            });
+            entry.completion = None;
+        }
+        self.notice = None;
+        self.ask(
+            Tag::Send {
+                conversation: key.clone(),
+                client_id: client_id.clone(),
+            },
+            Request::Send {
+                conversation: key,
+                client_id,
+                text: wire,
+                reply_to,
+                with,
+            },
+        );
+        true
+    }
+
+    fn save_edit(&mut self, now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key(now) else {
+            return false;
+        };
+        let (pending, edit) = match self.composer.entries.get(&key) {
+            Some(entry) => match &entry.edit {
+                Some(edit) => (edit.pending, Some(edit)),
+                None => return false,
+            },
+            None => return false,
+        };
+        if pending || edit.is_none() {
+            return false;
+        }
+        let edit = edit.expect("checked");
+        let field = match self.composer.entries.get(&key) {
+            Some(entry) => entry.editor.text().to_owned(),
+            None => return false,
+        };
+        if field.trim().is_empty() {
+            self.notice =
+                Some("A message cannot be edited to nothing. Delete it instead.".to_owned());
+            return true;
+        }
+        let tokens = match self.composer.entries.get(&key) {
+            Some(entry) => entry.tokens.clone(),
+            None => return false,
+        };
+        if field == edit.original_field && tokens == edit.original_tokens {
+            if let Some(entry) = self.composer.entries.get_mut(&key) {
+                restore_edit(entry, now);
+            }
+            return true;
+        }
+        let can = self.capabilities_for(&key);
+        let wired = mention::wire(&field, &tokens, can.mention_format);
+        let structured = can.mention_spans
+            || (can.mention_format == protocol::MentionFormat::Plain
+                && can.custom_emoji != protocol::EmojiScope::None);
+        let spans = mention::spans(&wired, &tokens, structured);
+        let message_id = edit.message_id.clone();
+        if let Some(entry) = self.composer.entries.get_mut(&key) {
+            if let Some(edit) = &mut entry.edit {
+                edit.pending = true;
+            }
+        }
+        self.notice = None;
+        self.ask(
+            Tag::Edit {
+                conversation: key.clone(),
+                message_id: message_id.clone(),
+            },
+            Request::Edit {
+                conversation: key,
+                message_id,
+                text: wired,
+                spans,
+                suppress_embeds: false,
+                keep_attachments: None,
+            },
+        );
+        true
+    }
+
+    pub(crate) fn composer_send_succeeded(
+        &mut self,
+        conversation: &Key,
+        client_id: &str,
+        _now: Instant,
+    ) -> bool {
+        let mut cleared = false;
+        if let Some(entry) = self.composer.entries.get_mut(conversation) {
+            let matches = entry
+                .pending_send
+                .as_ref()
+                .is_some_and(|pending| pending.client_id == client_id);
+            if matches {
+                let pending = entry.pending_send.take().expect("checked");
+                if entry.edit.is_none() && entry.editor.text() == pending.field {
+                    entry.editor.set_text("");
+                    entry.tokens.clear();
+                    entry.reply = None;
+                    entry.completion = None;
+                    entry.dismissed_emoji = None;
+                    entry.dismissed_mention = None;
+                    entry.saved_draft.clear();
+                    entry.draft_due = None;
+                    entry.last_typing = None;
+                    cleared = true;
+                } else if entry.reply.as_ref().map(|reply| reply.id.clone()) == pending.reply_to {
+                    entry.reply = None;
+                }
+            }
+        }
+        if cleared {
+            self.ask(
+                Tag::Draft {
+                    conversation: conversation.clone(),
+                },
+                Request::SetDraft {
+                    conversation: conversation.clone(),
+                    text: String::new(),
+                },
+            );
+            self.ask(
+                Tag::Typing {
+                    conversation: conversation.clone(),
+                },
+                Request::Typing {
+                    conversation: conversation.clone(),
+                    activity: Compose::Cancel,
+                },
+            );
+        }
+        cleared
+    }
+
+    pub(crate) fn composer_send_failed(&mut self, conversation: &Key, client_id: &str) {
+        if let Some(entry) = self.composer.entries.get_mut(conversation) {
+            if entry
+                .pending_send
+                .as_ref()
+                .is_some_and(|pending| pending.client_id == client_id)
+            {
+                entry.pending_send = None;
+            }
+        }
+    }
+
+    pub(crate) fn composer_edit_succeeded(
+        &mut self,
+        conversation: &Key,
+        message_id: &str,
+        now: Instant,
+    ) -> bool {
+        let Some(entry) = self.composer.entries.get_mut(conversation) else {
+            return false;
+        };
+        let matches = entry.edit.as_ref().is_some_and(|edit| {
+            edit.pending && edit.message_id == message_id
+        });
+        if !matches {
+            return false;
+        }
+        restore_edit(entry, now);
+        true
+    }
+
+    pub(crate) fn composer_edit_failed(&mut self, conversation: &Key, message_id: &str) {
+        if let Some(entry) = self.composer.entries.get_mut(conversation) {
+            if let Some(edit) = &mut entry.edit {
+                if edit.message_id == message_id {
+                    edit.pending = false;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn composer_discard_succeeded(&mut self, conversation: &Key) -> bool {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.key == *conversation)
+        {
+            self.ask(
+                Tag::Row {
+                    key: conversation.clone(),
+                },
+                Request::Conversation {
+                    conversation: conversation.clone(),
+                },
+            );
+        }
+        false
+    }
+
+    pub(crate) fn composer_delete_succeeded(&mut self, conversation: &Key, message_id: &str) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.key == *conversation)
+            && self.composer.selected_message.as_deref() == Some(message_id)
+        {
+            self.composer.selected_message = None;
+        }
+    }
+}
+
+fn restore_edit(entry: &mut Entry, now: Instant) {
+    if let Some(edit) = entry.edit.take() {
+        entry.editor.set_text(&edit.stash.text);
+        entry.tokens = edit.stash.tokens;
+        entry.reply = edit.stash.reply;
+        entry.completion = None;
+        entry.dismissed_emoji = None;
+        entry.dismissed_mention = None;
+        if draft_text(entry.editor.text()) != entry.saved_draft {
+            entry.draft_due = Some(now);
+        } else {
+            entry.draft_due = None;
+        }
+    }
+}
+
+pub fn status_hint() -> &'static str {
+    "Enter send  Shift/Option+Enter newline  Esc done  Ctrl+C quit"
+}
+
+fn draw_block(app: &App, area: Rect) -> (Block<'static>, Option<Key>) {
+    let Some(open) = app.open.as_ref() else {
+        return (Block::bordered().title(" Composer "), None);
+    };
+    let conversation = if open.row.title.trim().is_empty() {
+        "(untitled)"
+    } else {
+        open.row.title.as_str()
+    };
+    let title = text::truncate(
+        &format!(" Composer · {conversation} "),
+        usize::from(area.width).saturating_sub(2).max(1),
+    );
+    let account = text::truncate(
+        &format!(" Sending as {} ", account_label(app, &open.key)),
+        usize::from(area.width).saturating_sub(2).max(1),
+    );
+    (
+        Block::bordered().title(title).title_bottom(account),
+        Some(open.key.clone()),
+    )
+}
 
 pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(" Composer ");
+    let (block, key) = draw_block(app, area);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let words = if app.open.is_some() {
-        "Read-only in Phase 1. Sending arrives in Phase 2."
-    } else {
-        "Choose a conversation, then read it."
+    let width = usize::from(inner.width);
+    let Some(open) = app.open.as_ref() else {
+        frame.render_widget(
+            Paragraph::new(text::truncate(
+                "Choose a conversation, then read it.",
+                width,
+            ))
+            .style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
     };
-    frame.render_widget(
-        Paragraph::new(words).style(Style::default().fg(Color::DarkGray)),
-        inner,
-    );
+    let Some(key) = key else {
+        return;
+    };
+    if let Some(confirm) = &app.composer.confirm {
+        draw_confirm(frame, confirm, inner);
+        return;
+    }
+    let Some(entry) = app.composer.entries.get(&key) else {
+        frame.render_widget(
+            Paragraph::new(text::truncate(
+                "Press i or Enter to write a message.",
+                width,
+            ))
+            .style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    };
+    let focused = app.composer.is_focused_for(&key);
+    if !focused {
+        draw_unfocused(frame, app, open, entry, inner);
+        return;
+    }
+    draw_focused(frame, open, entry, key, inner, area);
+}
+
+fn draw_confirm(frame: &mut Frame, confirm: &Confirm, inner: Rect) {
+    let width = usize::from(inner.width);
+    let (question, label) = match confirm {
+        Confirm::Delete { label, .. } => {
+            ("Delete this message for everyone?", label.as_str())
+        }
+        Confirm::Discard { label, .. } => (
+            "Discard this unsent message?",
+            label.as_str(),
+        ),
+    };
+    let lines = vec![
+        Line::from(Span::styled(
+            text::truncate(question, width),
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            text::truncate(label, width),
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(Span::styled(
+            text::truncate("Press y or Enter to confirm, n or Esc to cancel.", width),
+            Style::default().fg(Color::Gray),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_unfocused(
+    frame: &mut Frame,
+    app: &App,
+    open: &OpenConversation,
+    entry: &Entry,
+    inner: Rect,
+) {
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(message) = selected_message(open, &app.composer.selected_message) {
+        let state = match &message.state {
+            SendState::Sent if message.edited => " (edited)".to_owned(),
+            SendState::Sent => String::new(),
+            SendState::Pending => " (sending)".to_owned(),
+            SendState::Failed { reason } => format!(" (failed: {reason})"),
+        };
+        let failed = matches!(message.state, SendState::Failed { .. });
+        let head = format!(
+            "Selected: {} — {}{}",
+            message.shown_sender(),
+            snippet_of(message),
+            state
+        );
+        lines.push(Line::from(Span::styled(
+            text::truncate(&head, width),
+            Style::default()
+                .fg(if failed {
+                    Color::LightRed
+                } else {
+                    Color::Gray
+                })
+                .add_modifier(if failed {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        )));
+        if lines.len() < height {
+            let hint = if failed {
+                "t retry · x discard · [ ] select · i/Enter write · Esc back"
+            } else if message.outgoing && message.state == SendState::Sent && !message.deleted {
+                "i/Enter write · R reply · e edit · x delete · [ ] select · Esc back"
+            } else {
+                "i/Enter write · R reply · [ ] select · Esc back"
+            };
+            lines.push(Line::from(Span::styled(
+                text::truncate(hint, width),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            text::truncate("No messages yet.", width),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    let draft = entry.editor.text();
+    if lines.len() < height && !draft.trim().is_empty() {
+        let first = draft.lines().next().unwrap_or("");
+        lines.push(Line::from(Span::styled(
+            text::truncate(&format!("Draft: {first}"), width),
+            Style::default().fg(Color::Cyan),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn latest_failed(open: &OpenConversation) -> Option<&Message> {
+    open.messages
+        .iter()
+        .rev()
+        .find(|message| matches!(message.state, SendState::Failed { .. }))
+}
+
+fn draw_focused(
+    frame: &mut Frame,
+    open: &OpenConversation,
+    entry: &Entry,
+    key: Key,
+    inner: Rect,
+    area: Rect,
+) {
+    let width = usize::from(inner.width);
+    let rows = WrappedRows::new(entry.editor.text(), width);
+    let cursor = entry.editor.cursor();
+    let cursor_row = rows.row_of(cursor);
+    let mut top = inner.y;
+    let mut left = inner.height;
+    if left > 0 {
+        if let Some(edit) = &entry.edit {
+            let label = if edit.pending {
+                "Saving edit…".to_owned()
+            } else {
+                "Editing message — Enter to save, Esc to cancel".to_owned()
+            };
+            frame.render_widget(
+                Paragraph::new(text::truncate(&label, width))
+                    .style(Style::default().fg(Color::Yellow)),
+                Rect::new(inner.x, top, inner.width, 1),
+            );
+            top += 1;
+            left -= 1;
+        } else if let Some(reply) = &entry.reply {
+            let label = format!("Replying to {}: {}", reply.sender, reply.snippet);
+            frame.render_widget(
+                Paragraph::new(text::truncate(&label, width))
+                    .style(Style::default().fg(Color::Cyan)),
+                Rect::new(inner.x, top, inner.width, 1),
+            );
+            top += 1;
+            left -= 1;
+        } else if let Some(failed) = latest_failed(open) {
+            let SendState::Failed { reason } = &failed.state else {
+                unreachable!();
+            };
+            let label = format!(
+                "Failed send: {} — Esc then t retry, x discard",
+                reason
+            );
+            frame.render_widget(
+                Paragraph::new(text::truncate(&label, width))
+                    .style(Style::default().fg(Color::LightRed)),
+                Rect::new(inner.x, top, inner.width, 1),
+            );
+            top += 1;
+            left -= 1;
+        }
+    }
+    if left == 0 {
+        return;
+    }
+    let height = usize::from(left);
+    let start = if cursor_row >= height {
+        cursor_row + 1 - height
+    } else {
+        0
+    };
+    let empty = entry.editor.text().is_empty() && entry.edit.is_none();
+    if empty {
+        let placeholder = if entry.reply.is_some() {
+            "Write a reply…".to_owned()
+        } else if start == 0 {
+            format!("Message {}", open.row.title)
+        } else {
+            String::new()
+        };
+        if !placeholder.is_empty() {
+            frame.render_widget(
+                Paragraph::new(text::truncate(&placeholder, width))
+                    .style(Style::default().fg(Color::DarkGray)),
+                Rect::new(inner.x, top, inner.width, 1),
+            );
+        }
+    } else {
+        let end = (start + height).min(rows.count());
+        for (offset, row) in (start..end).enumerate() {
+            let range = rows.range(row);
+            let line_text = &entry.editor.text()[range];
+            let y = top + offset as u16;
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::raw(line_text.to_owned()))),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+        }
+    }
+    if cursor_row >= start && cursor_row < start + height {
+        let col = rows.x_of(cursor_row, cursor).round() as u16;
+        let row = top + (cursor_row - start) as u16;
+        frame.set_cursor_position((
+            inner.x + col.min(inner.width.saturating_sub(1)),
+            row.min(inner.y + inner.height.saturating_sub(1)),
+        ));
+    }
+    if let Some(completion) = &entry.completion {
+        draw_completion(frame, completion, key, area);
+    }
+}
+
+fn draw_completion(frame: &mut Frame, completion: &Completion, _key: Key, area: Rect) {
+    let entries: Vec<(String, bool)> = match completion {
+        Completion::Emoji {
+            cells, selected, ..
+        } => cells
+            .iter()
+            .enumerate()
+            .map(|(ix, cell)| {
+                (
+                    format!(
+                        "{}  {}",
+                        emoji::text_of(cell, 0, &[]),
+                        emoji::name_of(cell, &[])
+                    ),
+                    ix == *selected,
+                )
+            })
+            .collect(),
+        Completion::Mention { rows, selected, .. } => rows
+            .iter()
+            .enumerate()
+            .map(|(ix, row)| {
+                (
+                    if row.handle.is_empty() {
+                        row.label()
+                    } else {
+                        format!("{}  {}", row.label(), row.handle)
+                    },
+                    ix == *selected,
+                )
+            })
+            .collect(),
+    };
+    if entries.is_empty() || area.y < 3 {
+        return;
+    }
+    let width = area.width.max(10);
+    let max_rows = usize::from(area.y.saturating_sub(3)).max(1);
+    let shown: Vec<(String, bool)> = entries.into_iter().take(max_rows.min(8)).collect();
+    let height = (shown.len() as u16 + 2).min(area.y);
+    if height < 3 {
+        return;
+    }
+    let popup = Rect::new(area.x, area.y - height, width, height);
+    let block = Block::bordered().title(" Completions ");
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    let lines: Vec<Line<'static>> = shown
+        .into_iter()
+        .map(|(label, selected)| {
+            let style = if selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(
+                text::truncate(&label, usize::from(inner.width)),
+                style,
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Connection, FocusState, Msg};
+    use crossterm::event::KeyModifiers;
+    use protocol::{AccountKey, AccountStatus, Conversation, ConversationKind, Message, Network};
+    use std::time::Instant;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn account(network: Network) -> AccountStatus {
+        AccountStatus {
+            key: AccountKey {
+                network,
+                account: "1".into(),
+            },
+            name: "Work".into(),
+            link: Link::Connected,
+            detail: String::new(),
+            me: String::new(),
+            attention: 0,
+            unread: false,
+            reconnecting: false,
+            required: String::new(),
+            ended_soon_after_sign_in: false,
+            avatar: None,
+            presence: protocol::Presence::Unknown,
+            status: String::new(),
+            status_emoji: String::new(),
+            status_until: None,
+            can: protocol::Capabilities::default(),
+            send_as: Vec::new(),
+        }
+    }
+
+    fn open_app(title: &str) -> (App, Key) {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = FocusState::Focused;
+        app.accounts = vec![account(Network::Discord)];
+        let key = Key::new(&app.accounts[0].key, "c1");
+        let mut row = Conversation::new(key.clone(), ConversationKind::Direct, title);
+        row.draft = String::new();
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row, now);
+        let _ = app.drain_requests();
+        (app, key)
+    }
+
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers, now: Instant) -> bool {
+        app.update(Msg::Key(key(code, modifiers)), now)
+    }
+
+    #[test]
+    fn client_ids_are_digits_and_never_repeat() {
+        let a = next_client_id();
+        let b = next_client_id();
+        assert_ne!(a, b);
+        for id in [a, b] {
+            assert!(!id.is_empty() && id.len() <= 25);
+            assert!(id.bytes().all(|b| b.is_ascii_digit()));
+        }
+    }
+
+    #[test]
+    fn composer_focus_types_digits_composed_chars_q_j_and_enter_sends() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        assert!(press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now));
+        assert_eq!(app.key_context(), crate::keys::KeyContext::Composer);
+        for ch in ['1', '¡', 'q', 'j', ' ', 'h', 'i'] {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE, now);
+        }
+        assert_eq!(app.inbox.network, None);
+        assert!(!app.quit);
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert_eq!(entry.editor.text(), "1¡qj hi");
+        let typing_only = app.drain_requests();
+        assert!(typing_only.iter().all(|ask| !matches!(
+            ask.request,
+            Request::Send { .. } | Request::Edit { .. } | Request::Delete { .. }
+        )));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Send { conversation, text, .. }
+                if conversation == &key && text == "1¡qj hi"
+        )));
+    }
+
+    #[test]
+    fn shift_and_option_enter_add_lines_and_paste_never_sends() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Enter, KeyModifiers::SHIFT, now);
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT, now);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE, now);
+        assert_eq!(
+            app.composer.entries.get(&key).unwrap().editor.text(),
+            "a\nb\nc"
+        );
+        assert!(app.drain_requests().iter().all(|ask| !matches!(ask.request, Request::Send { .. })));
+        assert!(app.update(Msg::Paste("line one\nline two\n".into()), now));
+        assert_eq!(
+            app.composer.entries.get(&key).unwrap().editor.text(),
+            "a\nb\ncline one\nline two\n"
+        );
+        assert!(app.drain_requests().iter().all(|ask| !matches!(ask.request, Request::Send { .. })));
+    }
+
+    #[test]
+    fn drafts_stay_with_their_conversation_when_switching() {
+        let now = Instant::now();
+        let (mut app, key_a) = open_app("A");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE, now);
+        let key_b = Key::new(&app.accounts[0].key, "c2");
+        let row_b = Conversation::new(key_b.clone(), ConversationKind::Direct, "B");
+        app.open_conversation(row_b, now);
+        assert_eq!(app.composer.entries.get(&key_b).unwrap().editor.text(), "");
+        assert_eq!(app.composer.entries.get(&key_a).unwrap().editor.text(), "hi");
+        let requests = app.drain_requests();
+        assert!(requests.iter().any(|ask| matches!(
+            &ask.request,
+            Request::SetDraft { conversation, text } if conversation == &key_a && text == "hi"
+        )));
+    }
+
+    #[test]
+    fn delete_asks_for_confirmation_before_sending_request() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        let row = app.open.as_ref().unwrap().row.clone();
+        let mut mine = Message::plain("m1", "Me", "hello", 1, true);
+        mine.client_id = Some("m1".into());
+        app.apply_newest(key.clone(), vec![mine], None, false, false, now);
+        let _ = app.drain_requests();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE, now);
+        assert!(app.composer.confirm.is_some());
+        assert!(app.drain_requests().iter().all(|ask| !matches!(ask.request, Request::Delete { .. })));
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Delete { conversation, message_id, .. }
+                if conversation == &key && message_id == "m1"
+        )));
+        let _ = row;
+    }
+
+    #[test]
+    fn reply_and_edit_reach_requests_and_failed_sends_retry_and_discard() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        let mut other = Message::plain("m0", "Ada", "hi", 1, false);
+        other.sender.id = "ada".into();
+        let mut mine = Message::plain("m1", "Me", "hello", 2, true);
+        mine.client_id = Some("m1".into());
+        let mut failed = Message::plain("bad", "Me", "oops", 3, true);
+        failed.state = SendState::Failed {
+            reason: "offline".into(),
+        };
+        failed.client_id = Some("bad".into());
+        app.apply_newest(key.clone(), vec![other, mine.clone(), failed], None, false, false, now);
+        let _ = app.drain_requests();
+
+        // Reply to the newest (failed) message, then send with reply_to.
+        press(&mut app, KeyCode::Char('R'), KeyModifiers::NONE, now);
+        assert!(app.composer.focused);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        let send = asks
+            .iter()
+            .find_map(|ask| match (&ask.tag, &ask.request) {
+                (
+                    Tag::Send { client_id, .. },
+                    Request::Send {
+                        reply_to, text, ..
+                    },
+                ) => Some((client_id.clone(), reply_to.clone(), text.clone())),
+                _ => None,
+            })
+            .expect("send request");
+        assert_eq!(send.1.as_deref(), Some("bad"));
+        assert_eq!(send.2, "y");
+        app.composer_send_succeeded(&key, &send.0, now);
+        assert!(app
+            .composer
+            .entries
+            .get(&key)
+            .unwrap()
+            .editor
+            .text()
+            .is_empty());
+
+        // Escape back to the conversation, select the sent message and edit it.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char('['), KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE, now);
+        assert!(app.composer.focused);
+        assert_eq!(
+            app.composer.entries.get(&key).unwrap().editor.text(),
+            "hello"
+        );
+        let _ = app.drain_requests();
+        press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Edit { conversation, message_id, text, .. }
+                if conversation == &key && message_id == "m1" && text == "hello!"
+        )));
+        app.composer_edit_succeeded(&key, "m1", now);
+
+        // Back in the conversation, select the failed send, retry then discard it.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char(']'), KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char('t'), KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Retry { conversation, client_id }
+                if conversation == &key && client_id == "bad"
+        )));
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Discard { conversation, client_id }
+                if conversation == &key && client_id == "bad"
+        )));
+    }
+
+    #[test]
+    fn emoji_completion_accepts_with_tab_and_escape_dismisses() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        assert!(app.update(Msg::Paste("ship it :tad".into()), now));
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert!(matches!(entry.completion, Some(Completion::Emoji { .. })));
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE, now);
+        assert!(app
+            .composer
+            .entries
+            .get(&key)
+            .unwrap()
+            .editor
+            .text()
+            .starts_with("ship it 🎉"));
+    }
+
+    #[test]
+    fn mention_completion_uses_people_in_the_conversation() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        let mut ada = Message::plain("m0", "Ada Lovelace", "hi", 1, false);
+        ada.sender.id = "ada".into();
+        app.apply_newest(key.clone(), vec![ada], None, false, false, now);
+        let _ = app.drain_requests();
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        assert!(app.update(Msg::Paste("hi @ad".into()), now));
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert!(matches!(entry.completion, Some(Completion::Mention { .. })));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        assert_eq!(
+            app.composer.entries.get(&key).unwrap().editor.text(),
+            "hi @Ada Lovelace "
+        );
+        // Enter accepted the completion; a second Enter sends the mention as a token.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Send { text, .. } if text == "hi @Ada Lovelace"
+        )));
+    }
+
+    #[test]
+    fn draft_debounce_saves_and_a_stored_draft_comes_back_on_open() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        assert!(press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now));
+        assert!(app.update(Msg::Paste("half typed".into()), now));
+        assert!(app.drain_requests().iter().all(|ask| !matches!(ask.request, Request::SetDraft { .. })));
+        assert!(app.next_deadline().is_some());
+        app.on_timer(now + DRAFT_QUIET);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::SetDraft { conversation, text }
+                if conversation == &key && text == "half typed"
+        )));
+
+        let key_b = Key::new(&app.accounts[0].key, "c2");
+        let mut row_b = Conversation::new(key_b.clone(), ConversationKind::Direct, "B");
+        row_b.draft = "stored draft".into();
+        app.open_conversation(row_b, now);
+        let _ = app.drain_requests();
+        assert_eq!(
+            app.composer.entries.get(&key_b).unwrap().editor.text(),
+            "stored draft"
+        );
+    }
+
+    #[test]
+    fn delete_can_be_cancelled_without_a_request() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        let mine = Message::plain("m1", "Me", "hello", 1, true);
+        app.apply_newest(key.clone(), vec![mine], None, false, false, now);
+        let _ = app.drain_requests();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE, now);
+        assert!(app.composer.confirm.is_some());
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE, now);
+        assert!(app.composer.confirm.is_none());
+        assert!(app.drain_requests().iter().all(|ask| !matches!(ask.request, Request::Delete { .. })));
+    }
+
+    #[test]
+    fn the_composer_title_names_the_conversation_and_account() {
+        let (app, _) = open_app("General");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = usize::from(buffer.area.width);
+        let screen: String = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("General"), "{screen}");
+        assert!(screen.contains("Discord · Work"), "{screen}");
+    }
 }

@@ -157,6 +157,11 @@ fn spawn_input(tx: mpsc::Sender<Msg>) {
                         break;
                     }
                 }
+                Ok(Event::Paste(text)) => {
+                    if tx.send(Msg::Paste(text)).is_err() {
+                        break;
+                    }
+                }
                 Ok(_) => {}
                 Err(_) => break,
             }

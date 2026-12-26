@@ -71,7 +71,7 @@ pub fn panes(width: u16, height: u16) -> Panes {
         .split(body);
     let right = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(3)])
+        .constraints([Constraint::Min(4), Constraint::Length(6)])
         .split(columns[2]);
     Panes {
         networks: columns[0],
@@ -184,8 +184,9 @@ fn right_words(app: &App) -> (String, Style) {
             "j/k move  Enter open  n home  f folders  s spaces  Option+1-9 filter  Option+0 all  r retry  q quit"
         }
         KeyContext::Conversation => {
-            "j/k scroll  PgUp/PgDn  Option+1-9 filter  Option+0 all  Esc back  q quit"
+            "j/k scroll  PgUp/PgDn  Option+1-9 filter  Option+0 all  i write  R reply  e edit  x delete  Esc back  q quit"
         }
+        KeyContext::Composer => composer::status_hint(),
     };
     (hint.to_owned(), Style::default().fg(Color::DarkGray))
 }
@@ -311,7 +312,7 @@ mod tests {
         assert!(screen.contains("hello from the test"), "{screen}");
         assert!(screen.contains("hi back"), "{screen}");
         assert!(screen.contains("Composer"), "{screen}");
-        assert!(screen.contains("Read-only in Phase 1"), "{screen}");
+        assert!(screen.contains("Sending as"), "{screen}");
         assert!(screen.contains("Connected"), "{screen}");
         assert!(screen.contains("Option+1-9 filter"), "{screen}");
         assert!(screen.contains("Option+0 all"), "{screen}");

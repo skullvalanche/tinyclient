@@ -9,6 +9,7 @@
 use crate::client::ClientError;
 use crate::keys::{self, KeyAction, KeyContext, ScrollStep};
 use crate::ui;
+use crate::ui::composer::Composer;
 use crate::ui::messages;
 use crossterm::event::{KeyEvent, KeyEventKind};
 use protocol::{
@@ -114,6 +115,13 @@ pub enum Tag {
         epoch: u64,
     },
     NavCollapse { space: Key, group: String },
+    Send { conversation: Key, client_id: String },
+    Retry { conversation: Key, client_id: String },
+    Discard { conversation: Key, client_id: String },
+    Draft { conversation: Key },
+    Typing { conversation: Key },
+    Edit { conversation: Key, message_id: String },
+    Delete { conversation: Key, message_id: String },
 }
 
 /// Every kind of input reaches `App::update` as one of these.
@@ -133,6 +141,7 @@ pub enum Msg {
         tag: Tag,
         result: Result<Box<Response>, ClientError>,
     },
+    Paste(String),
 }
 
 /// One request the app wants sent to chatd.
@@ -218,6 +227,7 @@ pub struct App {
     pub inbox: InboxState,
     pub nav: crate::ui::sidebar::NavState,
     pub open: Option<OpenConversation>,
+    pub composer: Composer,
     /// A one-line message from a refusal or a failed request, cleared on the next keypress.
     pub notice: Option<String>,
     pub quit: bool,
@@ -242,6 +252,7 @@ impl App {
             inbox: InboxState::default(),
             nav: crate::ui::sidebar::NavState::default(),
             open: None,
+            composer: Composer::new(),
             notice: None,
             quit: false,
             restart_client: false,
@@ -253,8 +264,12 @@ impl App {
     }
 
     pub fn key_context(&self) -> KeyContext {
-        if self.open.is_some() {
-            KeyContext::Conversation
+        if let Some(open) = &self.open {
+            if self.composer.is_focused_for(&open.key) {
+                KeyContext::Composer
+            } else {
+                KeyContext::Conversation
+            }
         } else {
             KeyContext::Inbox
         }
@@ -412,6 +427,9 @@ impl App {
         if let Some(due) = self.watch.due {
             consider(due);
         }
+        if let Some(at) = self.composer.next_deadline() {
+            consider(at);
+        }
         deadline
     }
 
@@ -436,6 +454,13 @@ impl App {
         if self.watch.due.is_some_and(|due| due <= now) {
             self.send_watch(now);
         }
+        if self
+            .composer
+            .next_deadline()
+            .is_some_and(|due| due <= now)
+        {
+            self.flush_composer_drafts(now);
+        }
         dirty
     }
 
@@ -457,6 +482,7 @@ impl App {
                 self.watch.forget();
                 true
             }
+            Msg::Paste(text) => self.on_paste(text, now),
             Msg::Answer { tag, result } => match result {
                 Ok(response) => self.on_answer(tag, Ok(*response), now),
                 Err(err) => self.on_answer(tag, Err(err), now),
@@ -473,6 +499,9 @@ impl App {
                 dirty = true;
             }
             self.touch_input(now);
+            if self.composer.has_confirm() {
+                return self.on_confirm_key(key) || dirty;
+            }
         }
         let context = self.key_context();
         let action = keys::map(key, context);
@@ -484,6 +513,7 @@ impl App {
         }
         match action {
             KeyAction::Quit => {
+                self.flush_composer_drafts(now);
                 self.quit = true;
                 true
             }
@@ -499,6 +529,8 @@ impl App {
             }
             KeyAction::Back => {
                 if self.open.take().is_some() {
+                    self.composer.leave(now);
+                    self.flush_composer_drafts(now);
                     let _ = self.read.in_flight.take();
                     self.mark_watch_dirty(now);
                     true
@@ -593,6 +625,14 @@ impl App {
             }
             KeyAction::ScrollTop => self.scroll_messages_top(now) || dirty,
             KeyAction::ScrollBottom => self.scroll_messages_bottom(now) || dirty,
+            KeyAction::FocusComposer => self.focus_composer(now) || dirty,
+            KeyAction::Composer(action) => self.on_composer_action(action, now) || dirty,
+            KeyAction::SelectMessagePrev => self.step_selected_message(-1) || dirty,
+            KeyAction::SelectMessageNext => self.step_selected_message(1) || dirty,
+            KeyAction::Reply => self.begin_reply(now) || dirty,
+            KeyAction::EditSelected => self.begin_edit(now) || dirty,
+            KeyAction::DeleteSelected => self.ask_delete_selected(now) || dirty,
+            KeyAction::RetryFailed => self.retry_failed_send(now) || dirty,
             KeyAction::None => dirty,
         }
     }
@@ -877,6 +917,9 @@ impl App {
 
     pub(crate) fn open_conversation(&mut self, row: Conversation, now: Instant) {
         let key = row.key.clone();
+        let stored_draft = row.draft.clone();
+        self.composer.open(key.clone(), &stored_draft, now);
+        self.flush_composer_drafts(now);
         self.open = Some(OpenConversation {
             key: key.clone(),
             row,
@@ -1241,6 +1284,37 @@ impl App {
                 self.maybe_mark_read(now);
                 false
             }
+            (
+                Tag::Send {
+                    conversation,
+                    client_id,
+                },
+                Ok(Response::Sent { .. } | Response::Ok),
+            ) => self.composer_send_succeeded(&conversation, &client_id, now),
+            (Tag::Retry { .. }, Ok(Response::Sent { .. } | Response::Ok)) => false,
+            (Tag::Discard { conversation, .. }, Ok(Response::Ok)) => {
+                self.composer_discard_succeeded(&conversation)
+            }
+            (
+                Tag::Edit {
+                    conversation,
+                    message_id,
+                },
+                Ok(Response::Ok),
+            ) => self.composer_edit_succeeded(&conversation, &message_id, now),
+            (
+                Tag::Delete {
+                    conversation,
+                    message_id,
+                },
+                Ok(Response::Ok),
+            ) => {
+                self.composer_delete_succeeded(&conversation, &message_id);
+                false
+            }
+            (Tag::Draft { .. }, Ok(Response::Ok)) | (Tag::Typing { .. }, Ok(Response::Ok)) => {
+                false
+            }
             (tag, Ok(Response::Error { code, detail })) => {
                 let words = error_words(action_of(&tag), code, &detail);
                 self.fail_tag(&tag, true);
@@ -1301,6 +1375,19 @@ impl App {
             | Tag::NavThreads { .. }
             | Tag::NavTopics { .. }
             | Tag::NavCollapse { .. } => self.nav_fail(tag),
+            Tag::Send {
+                conversation,
+                client_id,
+            }
+            | Tag::Retry {
+                conversation,
+                client_id,
+            } => self.composer_send_failed(conversation, client_id),
+            Tag::Edit {
+                conversation,
+                message_id,
+            } => self.composer_edit_failed(conversation, message_id),
+            Tag::Discard { .. } | Tag::Draft { .. } | Tag::Typing { .. } | Tag::Delete { .. } => {}
             Tag::MarkRead { .. } => {
                 if let Some((key, id)) = self.read.in_flight.take() {
                     if self.read.last_sent.get(&key) == Some(&id) {
@@ -1360,6 +1447,7 @@ impl App {
 
     fn apply_row(&mut self, key: Key, conversation: Conversation, now: Instant) -> bool {
         let mut changed = false;
+        let mut stored_draft = None;
         let in_filter = self
             .inbox
             .network
@@ -1379,11 +1467,15 @@ impl App {
         if let Some(open) = &mut self.open {
             if open.key == key {
                 open.row = conversation.clone();
+                stored_draft = Some(open.row.draft.clone());
                 changed = true;
             }
         }
         if self.nav_apply_row(&key, &conversation) {
             changed = true;
+        }
+        if let Some(draft) = stored_draft {
+            self.composer.adopt_stored_draft(&key, &draft);
         }
         if changed {
             self.clamp_inbox_scroll();
@@ -1392,7 +1484,7 @@ impl App {
         changed
     }
 
-    fn apply_newest(
+    pub(crate) fn apply_newest(
         &mut self,
         key: Key,
         page: Vec<Message>,
@@ -1541,6 +1633,13 @@ fn action_of(tag: &Tag) -> &'static str {
         Tag::NavThreads { .. } => "load threads",
         Tag::NavTopics { .. } => "load forum topics",
         Tag::NavCollapse { .. } => "update that group",
+        Tag::Send { .. } => "send that message",
+        Tag::Retry { .. } => "send that message again",
+        Tag::Discard { .. } => "discard that message",
+        Tag::Draft { .. } => "save the draft",
+        Tag::Typing { .. } => "show that you are typing",
+        Tag::Edit { .. } => "save that edit",
+        Tag::Delete { .. } => "delete that message",
     }
 }
 
