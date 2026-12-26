@@ -49,6 +49,10 @@ pub struct MessageLayout {
     pub line_reactions: Vec<Vec<crate::ui::picker::ReactionChip>>,
     /// The line is a clickable "↪ N replies in thread" row.
     pub line_thread: Vec<bool>,
+    /// Link runs on each line, in display columns, for mouse clicks.
+    pub line_links: Vec<Vec<text::LineLink>>,
+    /// The attachment index on each line of an attachment's file row or image box.
+    pub line_attachments: Vec<Option<usize>>,
 }
 
 /// What `layout_with` needs besides the messages and width.
@@ -161,6 +165,7 @@ fn push_line(
     line: Line<'static>,
     emojis: Vec<text::EmojiSlot>,
     emoji_files: Vec<MediaFile>,
+    links: Vec<text::LineLink>,
     message: Option<usize>,
 ) {
     out.lines.push(line);
@@ -169,10 +174,12 @@ fn push_line(
     out.line_emoji_files.push(emoji_files);
     out.line_reactions.push(Vec::new());
     out.line_thread.push(false);
+    out.line_links.push(links);
+    out.line_attachments.push(None);
 }
 
 fn push_blank(out: &mut MessageLayout) {
-    push_line(out, Line::default(), Vec::new(), Vec::new(), None);
+    push_line(out, Line::default(), Vec::new(), Vec::new(), Vec::new(), None);
 }
 
 /// Lays out the messages of one conversation at `width` columns, oldest first, using `now` for
@@ -236,6 +243,7 @@ pub fn layout_with_root(
                 )),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 None,
             );
             last_day = Some(day_key);
@@ -247,6 +255,7 @@ pub fn layout_with_root(
             push_line(
                 &mut out,
                 continuation_time_line(message),
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Some(index),
@@ -261,7 +270,7 @@ pub fn layout_with_root(
                     .into_iter()
                     .map(|span| Span::styled(span.content.into_owned(), system_style))
                     .collect();
-                push_line(&mut out, Line::from(spans), Vec::new(), Vec::new(), Some(index));
+                push_line(&mut out, Line::from(spans), Vec::new(), Vec::new(), body.links, Some(index));
             }
             previous = Some(message);
             continue;
@@ -271,11 +280,12 @@ pub fn layout_with_root(
             if !new_day && !out.lines.is_empty() {
                 push_blank(&mut out);
             }
-            push_line(&mut out, name_line(message), Vec::new(), Vec::new(), Some(index));
+            push_line(&mut out, name_line(message), Vec::new(), Vec::new(), Vec::new(), Some(index));
         } else {
             push_line(
                 &mut out,
                 continuation_time_line(message),
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Some(index),
@@ -283,15 +293,15 @@ pub fn layout_with_root(
         }
 
         if let Some(reply) = message.reply_to.as_ref().filter(|_| !message.deleted) {
-            push_line(&mut out, quote_line(reply, width), Vec::new(), Vec::new(), Some(index));
+            push_line(&mut out, quote_line(reply, width), Vec::new(), Vec::new(), Vec::new(), Some(index));
         }
 
         let body = text::rich_lines(message, width, now, opts.show_spoilers, &emoji_ready);
         for line in body {
-            push_line(&mut out, line.line, line.emojis, line.emoji_files, Some(index));
+            push_line(&mut out, line.line, line.emojis, line.emoji_files, line.links, Some(index));
         }
         if !message.deleted {
-            for attachment in &message.attachments {
+            for (attachment_index, attachment) in message.attachments.iter().enumerate() {
                 let rows = media::attachment_rows(
                     attachment,
                     width,
@@ -311,15 +321,19 @@ pub fn layout_with_root(
                         animated_gif: plan.animated_gif,
                     });
                 }
+                let before = out.lines.len();
                 for line in rows.lines {
-                    push_line(&mut out, line, Vec::new(), Vec::new(), Some(index));
+                    push_line(&mut out, line, Vec::new(), Vec::new(), Vec::new(), Some(index));
+                }
+                for slot in &mut out.line_attachments[before..] {
+                    *slot = Some(attachment_index);
                 }
             }
         }
         if let Some((line, chips)) =
             crate::ui::picker::reaction_line_with_chips(&message.reactions, width)
         {
-            push_line(&mut out, line, Vec::new(), Vec::new(), Some(index));
+            push_line(&mut out, line, Vec::new(), Vec::new(), Vec::new(), Some(index));
             if let Some(last) = out.line_reactions.last_mut() {
                 *last = chips;
             }
@@ -329,7 +343,7 @@ pub fn layout_with_root(
             .as_ref()
             .filter(|thread| thread.replies > 0 && !in_thread)
         {
-            push_line(&mut out, thread_line(thread, width), Vec::new(), Vec::new(), Some(index));
+            push_line(&mut out, thread_line(thread, width), Vec::new(), Vec::new(), Vec::new(), Some(index));
             if let Some(last) = out.line_thread.last_mut() {
                 *last = true;
             }
@@ -531,6 +545,16 @@ pub enum MessageClick {
     },
     /// Open the thread whose reply line was clicked.
     Thread(String),
+    /// Open a clicked link or file row/image.
+    Open {
+        message_id: String,
+        item: crate::open::OpenItem,
+    },
+    /// A clicked link or file refused by the open guards, with words to show.
+    Refused {
+        message_id: String,
+        words: String,
+    },
 }
 
 fn rect_has(rect: Rect, col: u16, row: u16) -> bool {
@@ -581,11 +605,11 @@ pub fn click_target_pane(
         return Some(MessageClick::Spoiler);
     }
     let messages = display_messages(pane);
+    let message_index = laid.line_messages.get(line_index).copied().flatten()?;
+    let message = messages.get(message_index)?;
     if let Some(chips) = laid.line_reactions.get(line_index) {
         for chip in chips {
             if col_index >= chip.start && col_index < chip.end {
-                let message_index = laid.line_messages.get(line_index).copied().flatten()?;
-                let message = messages.get(message_index)?;
                 return Some(MessageClick::Reaction {
                     message_id: message.id.clone(),
                     reaction: chip.reaction.clone(),
@@ -593,13 +617,52 @@ pub fn click_target_pane(
             }
         }
     }
-    let message_index = laid.line_messages.get(line_index).copied().flatten()?;
-    let message = messages.get(message_index)?;
-    if message.kind == MessageKind::System || message.deleted {
+    if message.deleted || message.call.is_some() {
         return None;
     }
     if laid.line_thread.get(line_index).copied().unwrap_or(false) {
         return Some(MessageClick::Thread(message.id.clone()));
+    }
+    if let Some(link) = laid
+        .line_links
+        .get(line_index)
+        .and_then(|links| links.iter().find(|link| col_index >= link.start && col_index < link.end))
+    {
+        return Some(match crate::open::span_link_item(&link.url, &link.label) {
+            Ok(item) => MessageClick::Open {
+                message_id: message.id.clone(),
+                item: crate::open::OpenItem::Link(item),
+            },
+            Err(words) => MessageClick::Refused {
+                message_id: message.id.clone(),
+                words,
+            },
+        });
+    }
+    if message.kind == MessageKind::System {
+        return None;
+    }
+    if let Some(attachment_index) = laid.line_attachments.get(line_index).copied().flatten() {
+        let Some(attachment) = message.attachments.get(attachment_index) else {
+            return Some(MessageClick::Select(message.id.clone()));
+        };
+        if attachment.spoiler && !app.show_spoilers {
+            return Some(MessageClick::Select(message.id.clone()));
+        }
+        if crate::open::out_of_scope(attachment) {
+            return Some(MessageClick::Refused {
+                message_id: message.id.clone(),
+                words: "Audio and video are not opened here.".to_owned(),
+            });
+        }
+        let item = crate::open::OpenItem::File(crate::open::file_target(
+            &pane.key.account(),
+            attachment,
+        ));
+        return Some(MessageClick::Open {
+            message_id: message.id.clone(),
+            item,
+        });
     }
     Some(MessageClick::Select(message.id.clone()))
 }

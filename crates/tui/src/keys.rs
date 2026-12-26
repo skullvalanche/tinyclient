@@ -107,6 +107,7 @@ pub enum KeyAction {
     OpenComposerPicker,
     OpenThread,
     SwitchPane,
+    OpenLinkOrFile,
 }
 
 fn digit_number(digit: u8) -> KeyAction {
@@ -221,6 +222,7 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::Char('+') | KeyCode::Char('=') => KeyAction::OpenReactions,
             KeyCode::Char('s') => KeyAction::ToggleSpoilers,
             KeyCode::Char('T') => KeyAction::OpenThread,
+            KeyCode::Char('o') => KeyAction::OpenLinkOrFile,
             _ => KeyAction::None,
         },
         KeyContext::Composer => map_composer(key),
@@ -532,6 +534,18 @@ mod tests {
         );
         assert_eq!(
             map(key(KeyCode::Enter, KeyModifiers::NONE), KeyContext::Picker),
+            KeyAction::None
+        );
+    }
+
+    #[test]
+    fn o_opens_a_messages_link_or_file_in_a_conversation() {
+        assert_eq!(
+            map(key(KeyCode::Char('o'), KeyModifiers::NONE), KeyContext::Conversation),
+            KeyAction::OpenLinkOrFile
+        );
+        assert_eq!(
+            map(key(KeyCode::Char('o'), KeyModifiers::NONE), KeyContext::Inbox),
             KeyAction::None
         );
     }

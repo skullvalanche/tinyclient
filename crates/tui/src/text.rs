@@ -483,6 +483,16 @@ pub struct EmojiSlot {
     pub file: MediaFile,
 }
 
+/// A link run on one laid-out line, in display columns, for mouse hit-testing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineLink {
+    pub start: usize,
+    pub end: usize,
+    pub url: String,
+    /// The link's visible words, kept whole across wrapping for the masked-link guard.
+    pub label: String,
+}
+
 /// One terminal line of a message body and the custom emoji images sitting on it.
 #[derive(Debug, Clone, Default)]
 pub struct BodyLine {
@@ -491,6 +501,14 @@ pub struct BodyLine {
     /// Every custom emoji named on this line, whether or not its image is ready yet, so media
     /// fetching can ask for what is on screen while the `:name:` fallback is still drawn.
     pub emoji_files: Vec<MediaFile>,
+    /// Clickable link ranges on this line, hidden spoilers excluded.
+    pub links: Vec<LineLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkMeta {
+    url: String,
+    label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -500,6 +518,7 @@ struct Atom {
     style: TuiStyle,
     emoji: Option<MediaFile>,
     hint: Option<MediaFile>,
+    link: Option<LinkMeta>,
     space: bool,
     newline: bool,
 }
@@ -511,6 +530,7 @@ struct LineAtom {
     style: TuiStyle,
     emoji: Option<MediaFile>,
     hint: Option<MediaFile>,
+    link: Option<LinkMeta>,
 }
 
 fn hidden_style() -> TuiStyle {
@@ -575,6 +595,20 @@ fn run_style(run: &Run, base: TuiStyle, show_spoilers: bool) -> TuiStyle {
     style
 }
 
+fn inline_link_label(inline: &Inline, url: &str) -> String {
+    let words: String = inline
+        .ranges()
+        .filter(|(_, run)| run.link.as_deref() == Some(url))
+        .map(|(range, _)| &inline.text[range])
+        .collect();
+    let trimmed = words.trim();
+    if trimmed.is_empty() {
+        url.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn inline_atoms(
     inline: &Inline,
     base: TuiStyle,
@@ -586,6 +620,14 @@ fn inline_atoms(
         let Some(text) = inline.text.get(range) else { continue };
         let hidden = run.spoiler.is_some() && !show_spoilers;
         let style = run_style(run, base, show_spoilers);
+        let link = if hidden {
+            None
+        } else {
+            run.link.as_ref().map(|url| LinkMeta {
+                url: url.clone(),
+                label: inline_link_label(inline, url),
+            })
+        };
         if let Some(file) = &run.emoji {
             if emoji_ready(file) {
                 if hidden {
@@ -595,6 +637,7 @@ fn inline_atoms(
                         style: hidden_style(),
                         emoji: None,
                         hint: None,
+                        link: None,
                         space: false,
                         newline: false,
                     });
@@ -605,6 +648,7 @@ fn inline_atoms(
                         style,
                         emoji: Some(file.clone()),
                         hint: None,
+                        link: None,
                         space: false,
                         newline: false,
                     });
@@ -620,6 +664,7 @@ fn inline_atoms(
                     style,
                     emoji: None,
                     hint: None,
+                    link: None,
                     space: false,
                     newline: true,
                 });
@@ -635,6 +680,7 @@ fn inline_atoms(
                     style,
                     emoji: None,
                     hint: None,
+                    link: link.clone(),
                     space: true,
                     newline: false,
                 });
@@ -649,6 +695,7 @@ fn inline_atoms(
                         style: hidden_style(),
                         emoji: None,
                         hint: None,
+                        link: None,
                         space: true,
                         newline: false,
                     });
@@ -660,6 +707,7 @@ fn inline_atoms(
                         style: hidden_style(),
                         emoji: None,
                         hint: None,
+                        link: None,
                         space: false,
                         newline: false,
                     });
@@ -673,6 +721,7 @@ fn inline_atoms(
                 style,
                 emoji: None,
                 hint: if hidden { None } else { run.emoji.clone() },
+                link: link.clone(),
                 space,
                 newline: false,
             });
@@ -688,6 +737,7 @@ fn push_atom(line: &mut Vec<LineAtom>, atom: &Atom) {
             && atom.emoji.is_none()
             && last.hint.is_none()
             && atom.hint.is_none()
+            && last.link == atom.link
             && last.style == atom.style
         {
             last.text.push_str(&atom.text);
@@ -701,6 +751,7 @@ fn push_atom(line: &mut Vec<LineAtom>, atom: &Atom) {
         style: atom.style,
         emoji: atom.emoji.clone(),
         hint: atom.hint.clone(),
+        link: atom.link.clone(),
     });
 }
 
@@ -714,8 +765,32 @@ fn finish_line(atoms: &[LineAtom]) -> BodyLine {
     let mut spans: Vec<TuiSpan<'static>> = Vec::new();
     let mut emojis = Vec::new();
     let mut emoji_files = Vec::new();
+    let mut links: Vec<LineLink> = Vec::new();
     let mut col = 0usize;
     for atom in atoms {
+        if let Some(meta) = &atom.link {
+            if atom.width > 0 {
+                if let Some(last) = links.last_mut() {
+                    if last.end == col && last.url == meta.url && last.label == meta.label {
+                        last.end += atom.width;
+                    } else {
+                        links.push(LineLink {
+                            start: col,
+                            end: col + atom.width,
+                            url: meta.url.clone(),
+                            label: meta.label.clone(),
+                        });
+                    }
+                } else {
+                    links.push(LineLink {
+                        start: col,
+                        end: col + atom.width,
+                        url: meta.url.clone(),
+                        label: meta.label.clone(),
+                    });
+                }
+            }
+        }
         if let Some(file) = &atom.emoji {
             spans.push(TuiSpan::styled(atom.text.clone(), atom.style));
             emojis.push(EmojiSlot { col, file: file.clone() });
@@ -738,7 +813,7 @@ fn finish_line(atoms: &[LineAtom]) -> BodyLine {
         }
         col += atom.width;
     }
-    BodyLine { line: Line::from(spans), emojis, emoji_files }
+    BodyLine { line: Line::from(spans), emojis, emoji_files, links }
 }
 
 fn wrap_atoms(atoms: &[Atom], width: usize, base: TuiStyle) -> Vec<BodyLine> {
@@ -754,19 +829,22 @@ fn wrap_atoms(atoms: &[Atom], width: usize, base: TuiStyle) -> Vec<BodyLine> {
         }
         let paragraph = &atoms[start..end];
         start = end + 1;
-        // Split into words, remembering the style of the whitespace before each word.
-        let mut words: Vec<(Vec<&Atom>, usize, TuiStyle)> = Vec::new();
+        // Split into words, remembering the style and link of the whitespace before each word.
+        let mut words: Vec<(Vec<&Atom>, usize, TuiStyle, Option<LinkMeta>)> = Vec::new();
         let mut current: Vec<&Atom> = Vec::new();
         let mut current_w = 0usize;
         let mut sep_style = base;
+        let mut sep_link: Option<LinkMeta> = None;
         for atom in paragraph {
             if atom.space {
                 if !current.is_empty() {
-                    words.push((std::mem::take(&mut current), current_w, sep_style));
+                    words.push((std::mem::take(&mut current), current_w, sep_style, sep_link.clone()));
                     current_w = 0;
                     sep_style = atom.style;
+                    sep_link = atom.link.clone();
                 } else {
                     sep_style = atom.style;
+                    sep_link = atom.link.clone();
                 }
             } else {
                 current.push(atom);
@@ -774,7 +852,7 @@ fn wrap_atoms(atoms: &[Atom], width: usize, base: TuiStyle) -> Vec<BodyLine> {
             }
         }
         if !current.is_empty() {
-            words.push((current, current_w, sep_style));
+            words.push((current, current_w, sep_style, sep_link.clone()));
         }
         if words.is_empty() {
             out.push(BodyLine::default());
@@ -786,7 +864,7 @@ fn wrap_atoms(atoms: &[Atom], width: usize, base: TuiStyle) -> Vec<BodyLine> {
             out.push(finish_line(line));
             line.clear();
         };
-        for (word, word_w, sep) in words {
+        for (word, word_w, sep, sep_link) in words {
             if word_w <= width {
                 if !line.is_empty() {
                     if line_w + 1 + word_w > width {
@@ -799,6 +877,7 @@ fn wrap_atoms(atoms: &[Atom], width: usize, base: TuiStyle) -> Vec<BodyLine> {
                             style: sep,
                             emoji: None,
                             hint: None,
+                            link: sep_link.clone(),
                         });
                         line_w += 1;
                     }
@@ -862,6 +941,15 @@ fn with_prefix(prefix: &str, style: TuiStyle, body: BodyLine) -> BodyLine {
             .map(|slot| EmojiSlot { col: slot.col + shift, file: slot.file })
             .collect(),
         emoji_files: body.emoji_files,
+        links: body
+            .links
+            .into_iter()
+            .map(|link| LineLink {
+                start: link.start + shift,
+                end: link.end + shift,
+                ..link
+            })
+            .collect(),
     }
 }
 
@@ -890,6 +978,7 @@ fn code_lines(text: &str, width: usize, style: TuiStyle) -> Vec<BodyLine> {
                 style,
                 emoji: None,
                 hint: None,
+                link: None,
             });
             line_w += w;
         }
@@ -918,6 +1007,7 @@ pub fn rich_lines(
             )),
             emojis: Vec::new(),
             emoji_files: Vec::new(),
+            links: Vec::new(),
         }];
     }
     if message.text.is_empty() || width == 0 {
@@ -995,6 +1085,7 @@ pub fn rich_lines(
                         line: Line::from(TuiSpan::styled(prefix, prefix_style)),
                         emojis: Vec::new(),
                         emoji_files: Vec::new(),
+                        links: Vec::new(),
                     });
                 } else {
                     for (ix, line) in lines.into_iter().enumerate() {
@@ -1017,6 +1108,7 @@ pub fn rich_lines(
                         )),
                         emojis: Vec::new(),
                         emoji_files: Vec::new(),
+                        links: Vec::new(),
                     });
                 }
                 out.extend(code_lines(&text, width, style));

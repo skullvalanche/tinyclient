@@ -9,6 +9,7 @@
 use crate::client::ClientError;
 use crate::keys::{self, KeyAction, KeyContext, ScrollStep};
 use crate::media::{self, MediaState};
+use crate::open;
 use crate::ui;
 use crate::ui::composer::Composer;
 use crate::ui::messages;
@@ -18,7 +19,7 @@ use crossterm::event::{
 };
 use protocol::{
     AccountKey, CatalogKind, Capabilities, Change, Conversation, ConversationKind, ErrorCode,
-    InboxCounts, InboxFilter, Key, Keychain, Message, Network, NetworkStatus, Page, Request,
+    InboxCounts, InboxFilter, Key, Keychain, MediaFile, Message, Network, NetworkStatus, Page, Request,
     Response, SendState, ThreadSummary, Typist, Watching, AccountStatus, PAGE_LIMIT,
 };
 use std::collections::HashMap;
@@ -270,6 +271,22 @@ struct ColumnDrag {
     moved: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PendingOpen {
+    target: open::FileTarget,
+}
+
+fn default_launcher() -> Box<dyn open::Launcher> {
+    #[cfg(test)]
+    {
+        Box::new(open::NullLauncher)
+    }
+    #[cfg(not(test))]
+    {
+        Box::new(open::SystemLauncher)
+    }
+}
+
 pub struct App {
     pub connection: Connection,
     pub networks: Vec<NetworkStatus>,
@@ -293,11 +310,17 @@ pub struct App {
     pub search: search::Palette,
     /// A one-line message from a refusal or a failed request, cleared on the next keypress.
     pub notice: Option<String>,
+    /// A short non-error status line, such as a file being fetched or opened.
+    pub status_note: Option<String>,
     /// Reactions, message selection and the emoji, sticker and GIF picker.
     pub picker: ui::picker::PickerState,
     pub quit: bool,
     pub media: MediaState,
     pub show_spoilers: bool,
+    pub open_chooser: Option<open::Chooser>,
+    launcher: Box<dyn open::Launcher>,
+    open_dir: std::path::PathBuf,
+    pending_open: HashMap<(AccountKey, String), PendingOpen>,
     restart_client: bool,
     outbox: Vec<Ask>,
     watch: WatchState,
@@ -328,10 +351,15 @@ impl App {
             composer: Composer::new(),
             search: search::Palette::default(),
             notice: None,
+            status_note: None,
             picker: ui::picker::PickerState::default(),
             quit: false,
             media: MediaState::default(),
             show_spoilers: false,
+            open_chooser: None,
+            launcher: default_launcher(),
+            open_dir: protocol::support_dir().join("tui-open"),
+            pending_open: HashMap::new(),
             restart_client: false,
             outbox: Vec::new(),
             watch: WatchState::default(),
@@ -345,6 +373,16 @@ impl App {
         let mut app = App::new(width, height);
         app.columns = columns;
         app
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_launcher(&mut self, launcher: Box<dyn open::Launcher>) {
+        self.launcher = launcher;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_open_dir(&mut self, dir: std::path::PathBuf) {
+        self.open_dir = dir;
     }
 
     /// Hands the current widths to the loop to write off the drawing thread after a drag or reset.
@@ -601,7 +639,7 @@ impl App {
         let rows = crate::ui::sidebar::watched_rows(self);
         // Covering the message pane with the palette or picker means the conversation is not
         // readable, the same truth that gates MarkRead.
-        let readable = !self.picker.is_open() && !self.search.open;
+        let readable = !self.picker.is_open() && !self.search.open && self.open_chooser.is_none();
         let focused = self.focus == FocusState::Focused && readable;
         Watching {
             conversation: self.active_key(),
@@ -694,7 +732,7 @@ impl App {
 
     /// Applies one message. Returns whether anything visible may have changed.
     pub fn update(&mut self, msg: Msg, now: Instant) -> bool {
-        let covered_before = self.picker.is_open() || self.search.open;
+        let covered_before = self.picker.is_open() || self.search.open || self.open_chooser.is_some();
         let dirty = match msg {
             Msg::Key(key) => self.on_key(key, now),
             Msg::Focus(focused) => self.on_focus(focused, now),
@@ -719,7 +757,8 @@ impl App {
                 Err(err) => self.on_answer(tag, Err(err), now),
             },
         };
-        if covered_before != (self.picker.is_open() || self.search.open)
+        if covered_before
+            != (self.picker.is_open() || self.search.open || self.open_chooser.is_some())
             && self.open.is_some()
         {
             self.mark_watch_dirty(now);
@@ -735,6 +774,9 @@ impl App {
         let mut dirty = false;
         if key.kind == KeyEventKind::Press {
             if self.notice.take().is_some() {
+                dirty = true;
+            }
+            if self.status_note.take().is_some() {
                 dirty = true;
             }
             self.touch_input(now);
@@ -776,6 +818,9 @@ impl App {
         }
         if self.search.open {
             return search::handle_key(self, key, now) || dirty;
+        }
+        if self.open_chooser.is_some() {
+            return self.on_open_chooser_key(key, now) || dirty;
         }
         let context = self.key_context();
         let action = keys::map(key, context);
@@ -916,6 +961,7 @@ impl App {
             KeyAction::OpenPalette => search::open(self) || dirty,
             KeyAction::OpenComposerPicker => self.open_composer_picker() || self.notice.is_some() || dirty,
             KeyAction::OpenThread => self.open_thread_for_selected(now) || dirty,
+            KeyAction::OpenLinkOrFile => self.open_selected_message_target(now) || dirty,
             KeyAction::SwitchPane => {
                 if self.thread.is_some() {
                     let next = match self.effective_focus_pane() {
@@ -1041,7 +1087,7 @@ impl App {
     }
 
     fn on_mouse_click(&mut self, col: u16, row: u16, now: Instant) -> bool {
-        let mut dirty = self.notice.take().is_some();
+        let mut dirty = self.notice.take().is_some() || self.status_note.take().is_some();
         self.touch_input(now);
         if self.search.open {
             return search::mouse_click(self, col, row, now) || dirty;
@@ -1068,6 +1114,17 @@ impl App {
                 dirty = true;
             }
             return dirty || outcome.dirty;
+        }
+        if self.open_chooser.is_some() {
+            let chosen = self.open_chooser.as_ref().and_then(|chooser| {
+                ui::open::item_at(chooser, self.width, self.height, col, row)
+                    .and_then(|index| chooser.items.get(index).cloned())
+            });
+            if let Some(item) = chosen {
+                self.open_chooser = None;
+                return self.activate_open_item(item, true, now) || dirty;
+            }
+            return dirty;
         }
         let panes = ui::panes_for(self);
         if panes.too_small {
@@ -1144,6 +1201,20 @@ impl App {
                     });
                     return self.open_thread_for_message(root, now) || dirty;
                 }
+                Some(ui::messages::MessageClick::Open { message_id, item }) => {
+                    let Some(open) = &self.open else { return dirty };
+                    let key = open.key.clone();
+                    let changed = self.picker.select_message(&key, message_id);
+                    return self.activate_open_item(item, false, now) || changed || dirty;
+                }
+                Some(ui::messages::MessageClick::Refused { message_id, words }) => {
+                    if let Some(open) = &self.open {
+                        let key = open.key.clone();
+                        self.picker.select_message(&key, message_id);
+                    }
+                    self.notice = Some(words);
+                    return true;
+                }
                 None => return dirty,
             }
         }
@@ -1174,6 +1245,15 @@ impl App {
                     let changed = self.picker.select_message(&key, message_id);
                     return changed || dirty;
                 }
+                Some(ui::messages::MessageClick::Open { message_id, item }) => {
+                    let changed = self.picker.select_message(&key, message_id);
+                    return self.activate_open_item(item, false, now) || changed || dirty;
+                }
+                Some(ui::messages::MessageClick::Refused { message_id, words }) => {
+                    self.picker.select_message(&key, message_id);
+                    self.notice = Some(words);
+                    return true;
+                }
                 Some(ui::messages::MessageClick::Thread(_)) | None => return dirty,
             }
         }
@@ -1197,7 +1277,7 @@ impl App {
     fn on_mouse_wheel(&mut self, col: u16, row: u16, delta: isize, now: Instant) -> bool {
         const WHEEL_LINES: usize = 3;
         const WHEEL_ROWS: isize = 3;
-        let mut dirty = self.notice.take().is_some();
+        let mut dirty = self.notice.take().is_some() || self.status_note.take().is_some();
         self.touch_input(now);
         if self.search.open {
             return search::mouse_wheel(self, col, row, delta) || dirty;
@@ -1220,6 +1300,9 @@ impl App {
                 dirty = true;
             }
             return dirty || outcome.dirty;
+        }
+        if self.open_chooser.is_some() {
+            return dirty;
         }
         let panes = ui::panes_for(self);
         if panes.too_small {
@@ -1396,7 +1479,11 @@ impl App {
                 }
                 changed
             }
-            Change::Media { account, file } => self.media.observe(&account, &file),
+            Change::Media { account, file } => {
+                let changed = self.media.observe(&account, &file);
+                let settled = self.settle_pending_open(&account, &file);
+                changed || settled
+            }
             Change::Typing {
                 conversation,
                 typists,
@@ -1962,7 +2049,7 @@ impl App {
         }
         // The palette and the picker cover the message panes, so what is "on screen" is not
         // readable and must not be marked read.
-        if self.picker.is_open() || self.search.open {
+        if self.picker.is_open() || self.search.open || self.open_chooser.is_some() {
             return;
         }
         let target = self.effective_focus_pane();
@@ -2350,10 +2437,25 @@ impl App {
                 self.notice = Some(words);
                 true
             }
-            (Tag::Fetch { account, .. }, Ok(Response::Media { files })) => {
+            (Tag::Fetch { account, ids }, Ok(Response::Media { files })) => {
                 let mut changed = false;
                 for file in &files {
                     changed |= self.media.observe(&account, file);
+                    changed |= self.settle_pending_open(&account, file);
+                }
+                for id in &ids {
+                    if !files.iter().any(|file| file.id == *id) {
+                        if let Some(pending) =
+                            self.pending_open.remove(&(account.clone(), id.clone()))
+                        {
+                            self.status_note = None;
+                            self.notice = Some(format!(
+                                "Couldn't fetch {}: The download could not start.",
+                                pending.target.name
+                            ));
+                            changed = true;
+                        }
+                    }
                 }
                 changed
             }
@@ -2405,6 +2507,11 @@ impl App {
                     self.picker.forget_rules(conversation);
                 }
                 self.fail_tag(&tag, true);
+                let words = if let Tag::Fetch { account, ids } = &tag {
+                    self.pending_fetch_failed(account, ids, &words).unwrap_or(words)
+                } else {
+                    words
+                };
                 self.notice = Some(words);
                 true
             }
@@ -2430,11 +2537,16 @@ impl App {
             self.picker.forget_rules(conversation);
         }
         let silent = matches!(&tag, Tag::Reactions { .. });
+        let pending_words = if let Tag::Fetch { account, ids } = &tag {
+            self.pending_fetch_failed(account, ids, &words)
+        } else {
+            None
+        };
         self.fail_tag(&tag, gone);
         if gone || silent {
             return false;
         }
-        self.notice = Some(words);
+        self.notice = Some(pending_words.unwrap_or(words));
         true
     }
 
@@ -2895,6 +3007,244 @@ impl App {
         self.remap_message_references(&key, &outcome);
         self.maybe_mark_read(now);
         true
+    }
+
+    fn on_open_chooser_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return true;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+            self.open_chooser = None;
+            let _ = search::open(self);
+            return true;
+        }
+        let Some(chooser) = self.open_chooser.as_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.open_chooser = None;
+                true
+            }
+            KeyCode::Up | KeyCode::Char('k') => chooser.move_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => chooser.move_by(1),
+            KeyCode::PageUp => chooser.move_by(-5),
+            KeyCode::PageDown => chooser.move_by(5),
+            KeyCode::Enter => {
+                let item = chooser.current().cloned();
+                if let Some(item) = item {
+                    self.open_chooser = None;
+                    self.activate_open_item(item, true, now)
+                } else {
+                    self.open_chooser = None;
+                    true
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn open_selected_message_target(&mut self, now: Instant) -> bool {
+        let Some(pane) = self.active_pane() else {
+            self.status_note = None;
+            self.notice = Some("Open a conversation first.".to_owned());
+            return true;
+        };
+        let account = pane.key.account();
+        let Some(message) = self.selected_message().cloned() else {
+            self.status_note = None;
+            self.notice = Some("Select a message first.".to_owned());
+            return true;
+        };
+        let items = open::items_for_message(&message, &account, self.show_spoilers);
+        if items.is_empty() {
+            let revealed = if self.show_spoilers {
+                Vec::new()
+            } else {
+                open::items_for_message(&message, &account, true)
+            };
+            self.status_note = None;
+            self.notice = Some(if !revealed.is_empty() {
+                "Reveal the spoiler before opening it.".to_owned()
+            } else if message.call.is_some() {
+                "Calls are not opened here.".to_owned()
+            } else if message
+                .attachments
+                .iter()
+                .any(|attachment| !attachment.spoiler && open::out_of_scope(attachment))
+            {
+                "Audio and video are not opened here.".to_owned()
+            } else {
+                "This message has no link or file to open.".to_owned()
+            });
+            return true;
+        }
+        if items.len() == 1 {
+            let item = items.into_iter().next().unwrap_or_else(|| unreachable!());
+            if let open::OpenItem::Link(link) = &item {
+                if link.confirm {
+                    self.notice = None;
+                    self.status_note = None;
+                    self.open_chooser = Some(open::Chooser::new(vec![item]));
+                    return true;
+                }
+            }
+            return self.activate_open_item(item, false, now);
+        }
+        self.notice = None;
+        self.status_note = None;
+        self.open_chooser = Some(open::Chooser::new(items));
+        true
+    }
+
+    fn activate_open_item(&mut self, item: open::OpenItem, from_chooser: bool, now: Instant) -> bool {
+        match item {
+            open::OpenItem::Link(link) => {
+                if !from_chooser && link.confirm {
+                    self.notice = None;
+                    self.status_note = None;
+                    self.open_chooser = Some(open::Chooser::new(vec![open::OpenItem::Link(link)]));
+                    return true;
+                }
+                match open::launch_url(&mut *self.launcher, &link.target) {
+                    Ok(()) => {
+                        self.notice = None;
+                        self.status_note = Some(format!("Opened {}", link.target));
+                    }
+                    Err(err) => {
+                        self.status_note = None;
+                        self.notice = Some(err);
+                    }
+                }
+                true
+            }
+            open::OpenItem::File(target) => self.open_file_target(target, now),
+        }
+    }
+
+    fn open_file_target(&mut self, target: open::FileTarget, _now: Instant) -> bool {
+        match target.safety {
+            open::FileSafety::Safe => {}
+            open::FileSafety::Dangerous => {
+                self.status_note = None;
+                self.notice = Some(format!("Not opened: {} can run code.", target.name));
+                return true;
+            }
+            open::FileSafety::Unknown => {
+                self.status_note = None;
+                self.notice = Some(format!(
+                    "Not opened: {} is not a known safe file type.",
+                    target.name
+                ));
+                return true;
+            }
+        }
+        let effective = self.media.effective(&target.account, &target.file);
+        if let Some(path) = effective
+            .path
+            .clone()
+            .or_else(|| target.file.path.clone())
+            .filter(|path| !path.is_empty())
+        {
+            return self.launch_file_target(&target, &path, false);
+        }
+        let key = (target.account.clone(), target.file.id.clone());
+        if self.pending_open.contains_key(&key) {
+            self.notice = None;
+            self.status_note = Some(format!("Fetching {}…", target.name));
+            return true;
+        }
+        let retry = effective.failed.is_some() || target.file.failed.is_some();
+        self.pending_open
+            .insert(key, PendingOpen { target: target.clone() });
+        self.notice = None;
+        self.status_note = Some(format!("Fetching {}…", target.name));
+        let ids = vec![target.file.id.clone()];
+        self.ask(
+            Tag::Fetch {
+                account: target.account.clone(),
+                ids: ids.clone(),
+            },
+            Request::Fetch {
+                account: target.account,
+                ids,
+                size: None,
+                retry,
+                span: None,
+            },
+        );
+        true
+    }
+
+    fn launch_file_target(&mut self, target: &open::FileTarget, path: &str, fetched: bool) -> bool {
+        match open::launch_file(&mut *self.launcher, &self.open_dir, path, &target.disk_name) {
+            Ok(_) => {
+                self.notice = None;
+                self.status_note = Some(format!(
+                    "{} {}",
+                    if fetched { "Fetched and opened" } else { "Opened" },
+                    target.name
+                ));
+            }
+            Err(err) => {
+                self.status_note = None;
+                self.notice = Some(format!("Couldn't open {}: {err}", target.name));
+            }
+        }
+        true
+    }
+
+    fn settle_pending_open(&mut self, account: &AccountKey, file: &MediaFile) -> bool {
+        let key = (account.clone(), file.id.clone());
+        let Some(target) = self.pending_open.get(&key).map(|pending| pending.target.clone()) else {
+            return false;
+        };
+        let effective = self.media.effective(account, file);
+        if let Some(path) = effective
+            .path
+            .clone()
+            .or_else(|| file.path.clone())
+            .filter(|path| !path.is_empty())
+        {
+            self.pending_open.remove(&key);
+            return self.launch_file_target(&target, &path, true);
+        }
+        if let Some(reason) = effective
+            .failed
+            .clone()
+            .or_else(|| file.failed.clone())
+            .filter(|reason| !reason.is_empty())
+        {
+            self.pending_open.remove(&key);
+            self.status_note = None;
+            self.notice = Some(format!("Couldn't fetch {}: {reason}", target.name));
+            return true;
+        }
+        false
+    }
+
+    fn pending_fetch_failed(
+        &mut self,
+        account: &AccountKey,
+        ids: &[String],
+        words: &str,
+    ) -> Option<String> {
+        let mut first = None;
+        for id in ids {
+            if let Some(pending) = self
+                .pending_open
+                .remove(&(account.clone(), id.clone()))
+            {
+                if first.is_none() {
+                    first = Some(format!("Couldn't fetch {}: {words}", pending.target.name));
+                }
+            }
+        }
+        first
     }
 }
 
@@ -5478,4 +5828,593 @@ mod tests {
         assert!(screen.contains("Thread composer"), "{screen}");
     }
 
+
+    struct RecordingLauncher {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl open::Launcher for RecordingLauncher {
+        fn open(&mut self, argument: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(argument.to_owned());
+            Ok(())
+        }
+    }
+
+    fn record_launcher(app: &mut App) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.set_launcher(Box::new(RecordingLauncher { calls: calls.clone() }));
+        calls
+    }
+
+    fn recorded(calls: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        calls.lock().unwrap().clone()
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinyclient-tui-app-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn source_file(dir: &std::path::Path, name: &str, bytes: &[u8]) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn linked_message(text: &str, part: &str, url: &str) -> Message {
+        let mut message = Message::plain("m1", "Ada", text, 10, false);
+        let start = text.find(part).unwrap();
+        message.spans = vec![protocol::Span {
+            start: start as u32,
+            end: (start + part.len()) as u32,
+            style: protocol::Style::Link { url: url.into() },
+        }];
+        message
+    }
+
+    fn file_with_path(id: &str, kind: protocol::MediaKind, path: &str) -> MediaFile {
+        let mut file = MediaFile::new(id, kind);
+        file.path = Some(path.to_owned());
+        file
+    }
+
+    fn screen_of_app(app: &App) -> String {
+        screen_of(app, app.width, app.height)
+    }
+
+    fn link_cell(app: &App) -> (u16, u16) {
+        let panes = ui::panes_for(app);
+        let inner = ui::inner(panes.messages);
+        let pane = app.open.as_ref().unwrap();
+        let opts = messages::LayoutOptions {
+            show_spoilers: app.show_spoilers,
+            media: Some(&app.media),
+            account: Some(pane.key.account()),
+        };
+        let laid = messages::layout_pane_with(pane, usize::from(inner.width), unix_now(), &opts);
+        let height = usize::from(inner.height);
+        let total = laid.lines.len();
+        let offset = pane.offset_from_bottom.min(total.saturating_sub(height));
+        let end = total.saturating_sub(offset);
+        let start = end.saturating_sub(height);
+        let line_index = (start..end)
+            .find(|line| laid.line_links.get(*line).is_some_and(|links| !links.is_empty()))
+            .expect("a link line on screen");
+        let link = &laid.line_links[line_index][0];
+        (
+            inner.x + link.start as u16,
+            inner.y + (line_index - start) as u16,
+        )
+    }
+
+    fn attachment_cell(app: &App, attachment_index: usize) -> (u16, u16) {
+        let panes = ui::panes_for(app);
+        let inner = ui::inner(panes.messages);
+        let pane = app.open.as_ref().unwrap();
+        let opts = messages::LayoutOptions {
+            show_spoilers: app.show_spoilers,
+            media: Some(&app.media),
+            account: Some(pane.key.account()),
+        };
+        let laid = messages::layout_pane_with(pane, usize::from(inner.width), unix_now(), &opts);
+        let height = usize::from(inner.height);
+        let total = laid.lines.len();
+        let offset = pane.offset_from_bottom.min(total.saturating_sub(height));
+        let end = total.saturating_sub(offset);
+        let start = end.saturating_sub(height);
+        let line_index = (start..end)
+            .find(|line| {
+                laid.line_attachments.get(*line).copied().flatten() == Some(attachment_index)
+            })
+            .expect("an attachment line on screen");
+        (inner.x + 2, inner.y + (line_index - start) as u16)
+    }
+
+    #[test]
+    fn o_opens_a_single_link_and_a_thread_uses_its_own_selected_message() {
+        let now = Instant::now();
+        let (mut app, key, _) = mouse_app(vec![linked_message(
+            "read https://example.com/a now",
+            "https://example.com/a",
+            "https://example.com/a",
+        )]);
+        let calls = record_launcher(&mut app);
+        assert!(recorded(&calls).is_empty(), "nothing opens on its own");
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        assert_eq!(recorded(&calls), vec!["https://example.com/a".to_owned()]);
+        assert_eq!(app.status_note.as_deref(), Some("Opened https://example.com/a"));
+        assert!(!key.id.is_empty());
+
+        // Thread pane: `o` opens the thread's selected message, not the parent's.
+        let (mut app, now, _row, _parent) =
+            thread_app(Network::Slack, ConversationKind::Channel, Capabilities::default());
+        let calls = record_launcher(&mut app);
+        let mut root = Message::plain("root", "Ada", "parent https://parent.example/x", 1, false);
+        root.spans = vec![protocol::Span {
+            start: 7,
+            end: 32,
+            style: protocol::Style::Link { url: "https://parent.example/x".into() },
+        }];
+        root.thread = Some(thread_summary("th-1", 1));
+        let reply = linked_message("reply https://thread.example/y", "https://thread.example/y", "https://thread.example/y");
+        let mut reply = reply;
+        reply.id = "r1".into();
+        let _thread_key = open_thread_with(&mut app, root, vec![reply], now);
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        assert_eq!(recorded(&calls), vec!["https://thread.example/y".to_owned()]);
+    }
+
+    #[test]
+    fn a_masked_link_or_several_targets_opens_the_chooser_before_opening() {
+        let now = Instant::now();
+        let masked = linked_message("[docs](https://evil.example/y)", "docs", "https://evil.example/y");
+        let (mut app, _key, _) = mouse_app(vec![masked]);
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        assert!(recorded(&calls).is_empty(), "a masked link needs the chooser");
+        assert!(app.open_chooser.is_some());
+        let screen = screen_of_app(&app);
+        assert!(screen.contains("https://evil.example/y"), "{screen}");
+        assert!(screen.contains("docs"), "{screen}");
+        // Escape cancels without opening.
+        app.update(Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)), now);
+        assert!(app.open_chooser.is_none());
+        assert!(recorded(&calls).is_empty());
+        // The key then Enter opens the confirmed destination.
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert_eq!(recorded(&calls), vec!["https://evil.example/y".to_owned()]);
+        assert!(app.open_chooser.is_none());
+
+        // Two links show both real destinations and open the one chosen.
+        let first = linked_message(
+            "one https://a.example/x two https://b.example/y",
+            "https://a.example/x",
+            "https://a.example/x",
+        );
+        let mut two = first;
+        two.spans.push(protocol::Span {
+            start: 30,
+            end: 47,
+            style: protocol::Style::Link { url: "https://b.example/y".into() },
+        });
+        let (mut app, _key, _) = mouse_app(vec![two]);
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        assert!(recorded(&calls).is_empty());
+        let screen = screen_of_app(&app);
+        assert!(screen.contains("https://a.example/x"), "{screen}");
+        assert!(screen.contains("https://b.example/y"), "{screen}");
+        app.update(Msg::Key(key_event(KeyCode::Down, KeyModifiers::NONE)), now);
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert_eq!(recorded(&calls), vec!["https://b.example/y".to_owned()]);
+    }
+
+    #[test]
+    fn clicking_a_link_or_a_file_row_opens_that_one() {
+        let now = Instant::now();
+        let dir = scratch_dir("click");
+        let open_dir = dir.join("opened");
+        let (mut app, _key, _) = mouse_app(vec![linked_message(
+            "read https://example.com/a now",
+            "https://example.com/a",
+            "https://example.com/a",
+        )]);
+        app.set_open_dir(open_dir.clone());
+        let calls = record_launcher(&mut app);
+        let (col, row) = link_cell(&app);
+        app.update(click_msg(col, row), now);
+        assert_eq!(recorded(&calls), vec!["https://example.com/a".to_owned()]);
+
+        let source = source_file(&dir, "cache-report", b"report bytes");
+        let mut message = Message::plain("m1", "Ada", "file attached", 10, false);
+        let mut file = file_with_path("f1", protocol::MediaKind::File, &source);
+        file.bytes = 12;
+        message.attachments = vec![protocol::Attachment::new("report.pdf", file)];
+        let (mut app, _key, _) = mouse_app(vec![message]);
+        app.set_open_dir(open_dir.clone());
+        let calls = record_launcher(&mut app);
+        let (col, row) = attachment_cell(&app, 0);
+        app.update(click_msg(col, row), now);
+        let calls = recorded(&calls);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with('/'), "{calls:?}");
+        assert!(calls[0].ends_with("/report.pdf"), "{calls:?}");
+        assert!(std::path::Path::new(&calls[0]).is_file());
+        assert_eq!(std::fs::read(&calls[0]).unwrap(), b"report bytes");
+        assert_eq!(app.status_note.as_deref(), Some("Opened report.pdf"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clicking_or_opening_a_masked_link_shows_the_real_destination_before_opening() {
+        let now = Instant::now();
+        let masked = linked_message("[docs](https://evil.example/y)", "docs", "https://evil.example/y");
+        let (mut app, _key, _) = mouse_app(vec![masked]);
+        let calls = record_launcher(&mut app);
+        let (col, row) = link_cell(&app);
+        app.update(click_msg(col, row), now);
+        assert!(recorded(&calls).is_empty(), "masked click goes through the chooser");
+        assert!(app.open_chooser.is_some());
+        assert!(screen_of_app(&app).contains("https://evil.example/y"));
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert_eq!(recorded(&calls), vec!["https://evil.example/y".to_owned()]);
+    }
+
+    #[test]
+    fn dangerous_unknown_and_option_like_files_are_guarded() {
+        let now = Instant::now();
+        let dir = scratch_dir("guards");
+        let open_dir = dir.join("opened");
+        let source = source_file(&dir, "cache", b"data");
+
+        for (name, words) in [
+            ("setup.command", "can run code"),
+            ("installer.pkg", "can run code"),
+            ("shortcut.webloc", "can run code"),
+            ("mystery.xyz", "not a known safe file type"),
+            ("noextension", "not a known safe file type"),
+        ] {
+            let mut message = Message::plain("m1", "Ada", "attached", 10, false);
+            let file = file_with_path("f1", protocol::MediaKind::File, &source);
+            message.attachments = vec![protocol::Attachment::new(name, file)];
+            let (mut app, _key, _) = mouse_app(vec![message]);
+            app.set_open_dir(open_dir.clone());
+            let calls = record_launcher(&mut app);
+            app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+            assert!(recorded(&calls).is_empty(), "{name}");
+            assert!(
+                app.notice.as_deref().is_some_and(|notice| notice.contains(words)),
+                "{name}: {:?}",
+                app.notice
+            );
+            assert!(app.drain_requests().is_empty(), "{name} should not fetch");
+        }
+
+        // An option-like file name still goes to /usr/bin/open as an absolute path.
+        let mut message = Message::plain("m1", "Ada", "attached", 10, false);
+        let file = file_with_path("f1", protocol::MediaKind::File, &source);
+        message.attachments = vec![protocol::Attachment::new("-rf.pdf", file)];
+        let (mut app, _key, _) = mouse_app(vec![message]);
+        app.set_open_dir(open_dir.clone());
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        let calls = recorded(&calls);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].starts_with('/'), "{calls:?}");
+        assert!(!calls[0].starts_with('-'), "{calls:?}");
+        assert!(calls[0].ends_with("/-rf.pdf"), "{calls:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn audio_and_video_attachments_and_calls_are_not_opened() {
+        let now = Instant::now();
+        let mut message = Message::plain("m1", "Ada", "voice and clip", 10, false);
+        message.attachments = vec![
+            protocol::Attachment::new("voice.ogg", MediaFile::new("a", protocol::MediaKind::Audio)),
+            protocol::Attachment::new("clip.mp4", MediaFile::new("v", protocol::MediaKind::Video)),
+        ];
+        let (mut app, _key, _) = mouse_app(vec![message]);
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        assert!(recorded(&calls).is_empty());
+        assert_eq!(app.notice.as_deref(), Some("Audio and video are not opened here."));
+        assert!(app.drain_requests().is_empty());
+
+        let mut call = Message::plain("m2", "Ada", "call https://meeting.example/x", 11, false);
+        call.kind = protocol::MessageKind::System;
+        call.call = Some(protocol::CallNote {
+            outcome: protocol::CallOutcome::Ended,
+            caller_id: String::new(),
+            seconds: Some(12),
+            participants: Vec::new(),
+            video: true,
+            call_id: None,
+        });
+        call.spans = vec![protocol::Span {
+            start: 5,
+            end: 30,
+            style: protocol::Style::Link { url: "https://meeting.example/x".into() },
+        }];
+        let (mut app, _key, _) = mouse_app(vec![call]);
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        assert!(recorded(&calls).is_empty());
+        assert_eq!(app.notice.as_deref(), Some("Calls are not opened here."));
+    }
+
+    #[test]
+    fn spoilers_are_not_opened_until_revealed_and_bad_schemes_are_refused() {
+        let now = Instant::now();
+        let text = "secret https://secret.example/x";
+        let mut message = Message::plain("m1", "Ada", text, 10, false);
+        let start = text.find("https://secret.example/x").unwrap() as u32;
+        let end = start + "https://secret.example/x".len() as u32;
+        message.spans = vec![
+            protocol::Span {
+                start,
+                end,
+                style: protocol::Style::Link { url: "https://secret.example/x".into() },
+            },
+            protocol::Span { start, end, style: protocol::Style::Spoiler },
+        ];
+        let (mut app, _key, _) = mouse_app(vec![message]);
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        assert!(recorded(&calls).is_empty());
+        assert_eq!(app.notice.as_deref(), Some("Reveal the spoiler before opening it."));
+        app.update(Msg::Key(key_event(KeyCode::Char('s'), KeyModifiers::NONE)), now);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        assert_eq!(recorded(&calls), vec!["https://secret.example/x".to_owned()]);
+
+        let bad = linked_message("bad file:///etc/passwd here", "file:///etc/passwd", "file:///etc/passwd");
+        let (mut app, _key, _) = mouse_app(vec![bad]);
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        assert!(recorded(&calls).is_empty());
+        assert_eq!(app.notice.as_deref(), Some("This message has no link or file to open."));
+        let (col, row) = link_cell(&app);
+        app.update(click_msg(col, row), now);
+        assert!(recorded(&calls).is_empty());
+        assert!(app.notice.as_deref().is_some_and(|words| words.contains("Only http")));
+    }
+
+    #[test]
+    fn files_not_on_disk_are_fetched_first_then_opened_and_failures_are_shown() {
+        let now = Instant::now();
+        let dir = scratch_dir("fetch");
+        let open_dir = dir.join("opened");
+        let source = source_file(&dir, "cache-report", b"fetched report");
+
+        let mut message = Message::plain("m1", "Ada", "attached", 10, false);
+        message.attachments = vec![protocol::Attachment::new(
+            "report.pdf",
+            MediaFile::new("f1", protocol::MediaKind::File),
+        )];
+        let (mut app, _key, _) = mouse_app(vec![message]);
+        app.set_open_dir(open_dir.clone());
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        assert!(recorded(&calls).is_empty());
+        assert_eq!(app.status_note.as_deref(), Some("Fetching report.pdf…"));
+        let asks = app.drain_requests();
+        let fetch = asks
+            .iter()
+            .find(|ask| matches!(&ask.tag, Tag::Fetch { ids, .. } if ids == &vec!["f1".to_owned()]))
+            .expect("Fetch asked");
+        assert!(matches!(
+            &fetch.request,
+            Request::Fetch { ids, size: None, .. } if ids == &vec!["f1".to_owned()]
+        ));
+        let tag = fetch.tag.clone();
+        app.update(
+            Msg::Answer {
+                tag,
+                result: Ok(Box::new(Response::Media {
+                    files: vec![file_with_path("f1", protocol::MediaKind::File, &source)],
+                })),
+            },
+            now,
+        );
+        let calls = recorded(&calls);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with('/') && calls[0].ends_with("/report.pdf"), "{calls:?}");
+        assert_eq!(std::fs::read(&calls[0]).unwrap(), b"fetched report");
+        assert_eq!(app.status_note.as_deref(), Some("Fetched and opened report.pdf"));
+
+        // A failed fetch shows the reason and never opens.
+        let mut message = Message::plain("m1", "Ada", "attached", 10, false);
+        message.attachments = vec![protocol::Attachment::new(
+            "broken.pdf",
+            MediaFile::new("f2", protocol::MediaKind::File),
+        )];
+        let (mut app, key, _) = mouse_app(vec![message]);
+        app.set_open_dir(open_dir.clone());
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        let asks = app.drain_requests();
+        let fetch = asks
+            .iter()
+            .find(|ask| matches!(&ask.tag, Tag::Fetch { .. }))
+            .expect("Fetch asked");
+        let tag = fetch.tag.clone();
+        let account = key.account();
+        let mut failed = MediaFile::new("f2", protocol::MediaKind::File);
+        failed.failed = Some("No permission".into());
+        app.update(
+            Msg::Answer {
+                tag,
+                result: Ok(Box::new(Response::Media { files: vec![failed] })),
+            },
+            now,
+        );
+        assert!(recorded(&calls).is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Couldn't fetch broken.pdf") && notice.contains("No permission")),
+            "{:?}",
+            app.notice
+        );
+        assert_eq!(account.network, key.network);
+
+        // A fetch error answer is reported too.
+        let mut message = Message::plain("m1", "Ada", "attached", 10, false);
+        message.attachments = vec![protocol::Attachment::new(
+            "offline.pdf",
+            MediaFile::new("f3", protocol::MediaKind::File),
+        )];
+        let (mut app, _key, _) = mouse_app(vec![message]);
+        app.set_open_dir(open_dir.clone());
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        let asks = app.drain_requests();
+        let fetch = asks
+            .iter()
+            .find(|ask| matches!(&ask.tag, Tag::Fetch { .. }))
+            .expect("Fetch asked");
+        let tag = fetch.tag.clone();
+        app.update(
+            Msg::Answer {
+                tag,
+                result: Err(ClientError::Slow),
+            },
+            now,
+        );
+        assert!(recorded(&calls).is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Couldn't fetch offline.pdf")),
+            "{:?}",
+            app.notice
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_fetched_file_that_changes_on_disk_opens_when_the_change_lands() {
+        let now = Instant::now();
+        let dir = scratch_dir("change");
+        let open_dir = dir.join("opened");
+        let source = source_file(&dir, "cache", b"late bytes");
+        let mut message = Message::plain("m1", "Ada", "attached", 10, false);
+        message.attachments = vec![protocol::Attachment::new(
+            "late.pdf",
+            MediaFile::new("f1", protocol::MediaKind::File),
+        )];
+        let (mut app, key, _) = mouse_app(vec![message]);
+        app.set_open_dir(open_dir.clone());
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        let asks = app.drain_requests();
+        let fetch = asks
+            .iter()
+            .find(|ask| matches!(&ask.tag, Tag::Fetch { .. }))
+            .expect("Fetch asked");
+        let tag = fetch.tag.clone();
+        app.update(
+            Msg::Answer {
+                tag,
+                result: Ok(Box::new(Response::Media {
+                    files: vec![MediaFile::new("f1", protocol::MediaKind::File)],
+                })),
+            },
+            now,
+        );
+        assert!(recorded(&calls).is_empty(), "still waiting for the path");
+        let account = key.account();
+        app.update(
+            Msg::Changes {
+                reset: false,
+                changes: vec![protocol::Change::Media {
+                    account,
+                    file: file_with_path("f1", protocol::MediaKind::File, &source),
+                }],
+            },
+            now,
+        );
+        let calls = recorded(&calls);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].ends_with("/late.pdf"), "{calls:?}");
+        assert_eq!(std::fs::read(&calls[0]).unwrap(), b"late bytes");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clicking_a_chooser_row_opens_it_and_chooser_blocks_other_pane_clicks() {
+        let now = Instant::now();
+        let dir = scratch_dir("chooser-click");
+        let open_dir = dir.join("opened");
+        let source = source_file(&dir, "cache", b"file");
+        let mut message = linked_message(
+            "see https://a.example/x",
+            "https://a.example/x",
+            "https://a.example/x",
+        );
+        let file = file_with_path("f1", protocol::MediaKind::File, &source);
+        message.attachments = vec![protocol::Attachment::new("report.pdf", file)];
+        let (mut app, _key, _) = mouse_app(vec![message]);
+        app.set_open_dir(open_dir.clone());
+        let calls = record_launcher(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Char('o'), KeyModifiers::NONE)), now);
+        assert!(app.open_chooser.is_some());
+        let chooser = app.open_chooser.as_ref().unwrap();
+        let geo = ui::open::geometry(app.width, app.height, chooser.items.len()).unwrap();
+        app.update(click_msg(geo.list.x + 2, geo.list.y + 1), now);
+        let calls = recorded(&calls);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].ends_with("/report.pdf"), "{calls:?}");
+        assert!(app.open_chooser.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clicking_an_image_box_opens_its_original_file() {
+        let now = Instant::now();
+        let dir = scratch_dir("image-click");
+        let open_dir = dir.join("opened");
+        let source = source_file(&dir, "cache-image", b"\x89PNG\r\n\x1a\n");
+        let mut message = Message::plain("m1", "Ada", "a picture", 10, false);
+        let mut file = file_with_path("img1", protocol::MediaKind::Image, &source);
+        file.width = 400;
+        file.height = 200;
+        message.attachments = vec![protocol::Attachment::new("sunset.jpg", file)];
+        let (mut app, _key, _) = mouse_app(vec![message]);
+        app.set_open_dir(open_dir.clone());
+        let calls = record_launcher(&mut app);
+        let panes = ui::panes_for(&app);
+        let inner = ui::inner(panes.messages);
+        let pane = app.open.as_ref().unwrap();
+        let opts = messages::LayoutOptions {
+            show_spoilers: false,
+            media: Some(&app.media),
+            account: Some(pane.key.account()),
+        };
+        let laid = messages::layout_pane_with(pane, usize::from(inner.width), unix_now(), &opts);
+        let height = usize::from(inner.height);
+        let total = laid.lines.len();
+        let offset = pane.offset_from_bottom.min(total.saturating_sub(height));
+        let end = total.saturating_sub(offset);
+        let start = end.saturating_sub(height);
+        let box_top = laid.boxes[0].top;
+        let row_index = box_top.min(end.saturating_sub(1)).max(start);
+        let (col, row) = (inner.x + 2, inner.y + (row_index - start) as u16);
+        app.update(click_msg(col, row), now);
+        let calls = recorded(&calls);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].ends_with("/sunset.jpg"), "{calls:?}");
+        assert_eq!(app.status_note.as_deref(), Some("Opened sunset.jpg"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

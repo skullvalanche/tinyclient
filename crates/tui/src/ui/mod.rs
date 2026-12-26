@@ -7,6 +7,7 @@
 
 pub mod composer;
 pub mod messages;
+pub mod open;
 pub mod picker;
 pub mod search;
 pub mod settings;
@@ -213,6 +214,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_status(frame, app, panes.status);
     picker::draw(frame, app, area);
     search::draw(frame, app);
+    open::draw(frame, app, area);
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
@@ -234,6 +236,12 @@ fn connection_words(app: &App) -> (String, Style) {
         return (
             text::truncate(notice, usize::from(app.width).max(1)),
             Style::default().fg(Color::LightRed),
+        );
+    }
+    if let Some(note) = &app.status_note {
+        return (
+            text::truncate(note, usize::from(app.width).max(1)),
+            Style::default().fg(Color::Gray),
         );
     }
     let words = match &app.connection {

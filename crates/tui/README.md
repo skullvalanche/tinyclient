@@ -24,6 +24,16 @@ composer.
   without sending. `Delete` and `Discard` use a confirmation prompt too.
 - The palette's `StartDirect` is a separate, visible confirmation: the first `Enter` on a new
   person asks, a second `Enter` starts the conversation, and `Esc` cancels.
+- Opening links and files requires an explicit key press or click. Only `http`, `https` and
+  `mailto` links open, through the desktop client's destination, scheme, look-alike/user-name
+  warning and address-only `mailto` rules; `file:` and custom schemes never open. A
+  masked link whose words differ from its destination, or a link with a destination warning,
+  shows the real destination in the chooser before it opens. Files open only for known safe
+  extensions; apps, scripts, `.command`, `.terminal`, `.pkg`, `.dmg`, `.webloc`, `.inetloc`
+  and unknown types are refused with a notice instead, and every opened file is named,
+  marked as downloaded (quarantined) and passed to `/usr/bin/open` directly, never a shell or
+  an option. Links under an unrevealed spoiler are not opened. Audio, video, voice messages
+  and calls are never opened or played here.
 - Composer drafts are kept per conversation key, and a thread is its own conversation key with
   its own compose box. Text in the thread box is sent only to the thread, never to the parent
   conversation, and the parent's unsent text stays parked with the parent. Opening another
@@ -48,11 +58,13 @@ composer.
 | `src/keys.rs` | `KeyContext`, `KeyAction`, `ComposerAction`, `map`. |
 | `src/text.rs` | Wrapping, widths, `message_lines`/`rich_lines` for `Message.spans`, spoilers, custom emoji slots and file rows. |
 | `src/media.rs` | `Fetch`, decode worker, ratatui-image protocol, bounded cache, attachment rows, custom emoji image constants. |
+| `src/open.rs` | Link/file extraction from a message, scheme and file-type guards, quarantine marking, `/usr/bin/open` launcher seam, chooser state. |
 | `src/time.rs` | Local clock and day labels copied from `gui/time.rs` and `conversation/when.rs`. |
 | `src/ui/mod.rs` | `panes(width, height)`, `draw`, status line and hints, shared layout helpers. |
 | `src/ui/sidebar.rs` | Networks rail, Inbox list, Home, Folders, Spaces, Tree, Threads and Topics views, unread badges, watching rows. |
 | `src/ui/messages.rs` | Conversation header/list, rich message layout, reactions, media boxes, selection highlight, `visible_newest`, paging display, thread root + reply layout. |
 | `src/ui/thread.rs` | Thread pane drawing, sharing the message and composer drawing with the conversation column. |
+| `src/ui/open.rs` | Link/file chooser overlay drawing and shared click geometry. |
 | `src/ui/composer.rs` + `composer/{edit,format,mention}.rs` | Multiline composer (conversation and thread), sending, reply, edit, delete/discard confirmations, mention and `:name:` completion, typing notices, failed send retry, picker choices. The emoji table is shared from `ui/picker/emoji.rs` (one copy). |
 | `src/ui/picker.rs` + `picker/{emoji,table}.rs` | Emoji, sticker and GIF picker; message selection; reactions; custom emoji drawing from media; the single emoji table and search. |
 | `src/ui/search.rs` | Command palette and message search (`Ctrl+K`), `Find`, `People`, `SearchMessages`, `SearchNetwork`, `StartDirect` confirmation. |
@@ -94,7 +106,9 @@ building this.
   a covered spoiler to reveal spoilers in both panes (`show_spoilers`, the same state `s`
   toggles). Click a reaction chip to toggle that reaction on its message. Click a
   `↪ N replies in thread` line in the conversation to open that message's thread in the thread
-  pane.
+  pane. Click a link in message text or a file row/image to open that one; a masked link goes
+  through the chooser so its real destination is shown first, and refused files/channels show
+  a notice. In the open link/file chooser, click a row to open that entry.
 - Click a palette entry to run/open it with the same rules as `Enter`. Click a picker cell or
   list row to choose it (reaction picker reacts; composer picker inserts emoji, or opens the
   send confirmation for a sticker/GIF).
@@ -187,6 +201,7 @@ a conversation); within one pane every key has one meaning.
 | `t` | Retry the selected failed send (or the newest failed send). |
 | `+` or `=` | Open the reaction picker for the selected message (the newest when none is selected). |
 | `T` | Open the selected message's thread in the thread pane (or start a thread there when the desktop client allows it for a message with no thread yet). |
+| `o` | Open the selected message's link or file (the newest when none is selected). With more than one link/file (text links, previews/cards, attachments), or a masked/risky link, show the chooser first. |
 | `Ctrl+T` | While a thread is open, switch focus between the conversation composer and the thread composer. |
 | `s` | Toggle showing spoilers. |
 | `Enter`, `i` | Focus this pane's composer (conversation or thread). |
@@ -198,11 +213,11 @@ a conversation); within one pane every key has one meaning.
 ### Thread pane (thread messages focused)
 
 Keys are the same as the Conversation pane for scrolling, `[` / `]` selection, `R` reply,
-`e` edit, `x` delete, `t` retry, `+` / `=` reactions and `s` spoilers, but every action acts on
-the thread's own conversation: its messages and its key never touch the parent conversation.
-`T` does not open a thread inside a thread. `Enter` / `i` focuses the thread composer, and
-`Ctrl+T` switches back to the conversation composer. `Esc`, `h`, `Left` and `Backspace` close
-the thread pane.
+`e` edit, `x` delete, `t` retry, `+` / `=` reactions, `s` spoilers and `o` open link/file, but
+every action acts on the thread's own conversation: its messages and its key never touch the
+parent conversation. `T` does not open a thread inside a thread. `Enter` / `i` focuses the
+thread composer, and `Ctrl+T` switches back to the conversation composer. `Esc`, `h`, `Left`
+and `Backspace` close the thread pane.
 
 ### Thread composer (focused, typing into the thread)
 
@@ -245,6 +260,20 @@ the thread pane. `Ctrl+T` switches focus back to the conversation composer.
 `:name:` completion offers the shared emoji table plus custom emoji from the account's
 Catalog (asked lazily when a `:name:` trigger appears); `@name` completion offers people and
 channels in the conversation.
+
+### Link/file chooser (`o` with more than one target, or a masked/risky link)
+
+| Key | Action |
+|---|---|
+| `Up` / `k`, `Down` / `j` | Move selection up / down. |
+| `PgUp`, `PgDn` | Move selection up / down by 5. |
+| `Enter` | Open the selected link or file (for a file not on disk yet, fetch it first). |
+| `Esc`, `q` | Close without opening anything. |
+| `Ctrl+K` | Close the chooser and open the command palette (it closes the palette when open). |
+| `Ctrl+C` | Quit. |
+
+Each row shows a link's real destination URL (with its masked label when it differs) or a file's
+name, so a masked link or unsafe file is visible before choosing. Clicking a row opens that one.
 
 ### Confirmation prompt (delete, discard, sticker/GIF send)
 
@@ -313,5 +342,6 @@ picker and the palette those keys are text (see the key table).
   draft/retry, picker/reactions, palette routing and search, `MarkRead` gating under overlays,
   composer draft isolation across jumps/filters/navigation, mouse clicks/wheel/hover
   hit-testing and its safety rules, drag-to-resize column widths, saved-width parsing and
-  clamping, and layout with ratatui's `TestBackend`. The demo chatd test in `client.rs` runs when `chatd` has been built beside the
+  clamping, opening links and files with their scheme/file-type/masked-link/option-like guards,
+  the chooser, fetch-then-open and failures, and layout with ratatui's `TestBackend`. The demo chatd test in `client.rs` runs when `chatd` has been built beside the
   test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.

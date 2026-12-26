@@ -11,6 +11,7 @@ mod columns;
 mod keys;
 mod message_merge;
 mod media;
+mod open;
 mod text;
 mod time;
 mod ui;
@@ -54,6 +55,7 @@ fn main() -> io::Result<()> {
         return Err(err);
     }
     let columns = columns::load_off_thread();
+    open::clear_opened(&protocol::support_dir().join("tui-open"));
     let result = run(&mut terminal, picker, columns);
     restore_terminal();
     result
