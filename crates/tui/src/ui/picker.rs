@@ -2019,6 +2019,21 @@ impl PickerState {
             .is_some_and(|geo| rect_has(geo.rect, col, row))
     }
 
+    /// Follows a selected pending row to its settled message id after a merge.
+    pub fn remap_selected_message(
+        &mut self,
+        conversation: &Key,
+        replaced: &HashMap<String, String>,
+    ) {
+        if let Some(selected) = &mut self.selected {
+            if selected.conversation == *conversation {
+                if let Some(new_id) = replaced.get(&selected.message_id) {
+                    selected.message_id = new_id.clone();
+                }
+            }
+        }
+    }
+
     pub fn select_message(&mut self, conversation: &Key, message_id: String) -> bool {
         let changed = self.selected.as_ref().is_none_or(|selected| {
             selected.conversation != *conversation || selected.message_id != message_id

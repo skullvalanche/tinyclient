@@ -552,6 +552,29 @@ impl App {
             .map_or(Link::SignedOut, |account| account.link)
     }
 
+    /// Follows a reply, edit or pending reply target to its settled message id after a merge.
+    pub(crate) fn composer_remap_targets(&mut self, key: &Key, replaced: &HashMap<String, String>) {
+        if let Some(entry) = self.composer.entries.get_mut(key) {
+            if let Some(reply) = &mut entry.reply {
+                if let Some(new_id) = replaced.get(&reply.id) {
+                    reply.id = new_id.clone();
+                }
+            }
+            if let Some(edit) = &mut entry.edit {
+                if let Some(new_id) = replaced.get(&edit.message_id) {
+                    edit.message_id = new_id.clone();
+                }
+            }
+            if let Some(pending) = &mut entry.pending_send {
+                if let Some(reply_to) = &pending.reply_to {
+                    if let Some(new_id) = replaced.get(reply_to) {
+                        pending.reply_to = Some(new_id.clone());
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn composer_customs_loaded(
         &mut self,
         account: &AccountKey,
@@ -2702,6 +2725,35 @@ mod tests {
             &span.style,
             protocol::Style::Emoji { file } if file.id == "file-1"
         )), "the custom emoji goes out as an emoji span: {:?}", sent.1);
+    }
+
+
+    #[test]
+    fn remapping_follows_a_settled_message_id_in_reply_and_edit_targets() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        {
+            let entry = app.composer.entries.get_mut(&key).unwrap();
+            entry.reply = Some(ReplyTarget {
+                id: "client-42".into(),
+                sender: "Ada".into(),
+                snippet: "hi".into(),
+            });
+            entry.edit = Some(Editing {
+                message_id: "client-42".into(),
+                original_field: "old".into(),
+                original_tokens: Vec::new(),
+                stash: DraftParts::default(),
+                pending: false,
+            });
+        }
+        let mut replaced = HashMap::new();
+        replaced.insert("client-42".to_string(), "net-99".to_string());
+        app.composer_remap_targets(&key, &replaced);
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert_eq!(entry.reply.as_ref().map(|reply| reply.id.as_str()), Some("net-99"));
+        assert_eq!(entry.edit.as_ref().map(|edit| edit.message_id.as_str()), Some("net-99"));
+        let _ = now;
     }
 
 }

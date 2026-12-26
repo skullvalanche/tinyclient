@@ -20,7 +20,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Typing pause before `Find`, `People` and local `SearchMessages` go out.
@@ -837,30 +837,41 @@ pub fn on_around(
     newer: bool,
 ) -> bool {
     let (width, height) = pane_dims(app);
-    let ask_again = {
+    let outcome = {
         let Some(open) = &mut app.open else {
             return false;
         };
         if open.key != key {
             return false;
         }
-        let mut by_id: HashMap<String, Message> = open
-            .messages
-            .drain(..)
-            .map(|message| (message.id.clone(), message))
-            .collect();
-        for message in page {
-            by_id.insert(message.id.clone(), message);
+        if page.is_empty() {
+            open.loading_newest = false;
+            open.refresh_newest = false;
+            return false;
         }
-        let mut merged: Vec<Message> = by_id.into_values().collect();
-        merged.sort_by_key(Message::rank);
-        open.messages = merged;
+        let held = std::mem::take(&mut open.messages);
+        let Some(merged) = crate::message_merge::merge(
+            held,
+            open.older,
+            open.newer,
+            &Page::Around {
+                id: message_id.clone(),
+            },
+            page,
+            older,
+            newer,
+        ) else {
+            open.loading_newest = false;
+            open.refresh_newest = false;
+            return false;
+        };
+        open.messages = merged.messages;
         if last_read.is_some() {
             open.last_read = last_read;
         }
         open.loaded = true;
-        open.older = older;
-        open.newer = open.newer || newer;
+        open.older = merged.older;
+        open.newer = merged.newer;
         open.loading_newest = false;
         let ask_again = open.refresh_newest;
         open.refresh_newest = false;
@@ -868,8 +879,12 @@ pub fn on_around(
             open.loading_newest = true;
         }
         open.offset_from_bottom = target_offset(open, width, height, &message_id);
-        ask_again
+        Some((ask_again, merged.replaced))
     };
+    let Some((ask_again, replaced)) = outcome else {
+        return false;
+    };
+    app.remap_message_references(&key, &replaced);
     if ask_again {
         app.ask(
             Tag::MessagesNewest { key: key.clone() },

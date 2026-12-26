@@ -91,7 +91,7 @@ pub enum Tag {
     },
     Row { key: Key },
     MessagesNewest { key: Key },
-    MessagesOlder { key: Key },
+    MessagesOlder { key: Key, anchor: String },
     Watch { conversation: Option<Key> },
     MarkRead { key: Key, message_id: String },
     NavHome {
@@ -1505,7 +1505,10 @@ impl App {
         }
         if let Some((key, id)) = oldest {
             self.ask(
-                Tag::MessagesOlder { key: key.clone() },
+                Tag::MessagesOlder {
+                    key: key.clone(),
+                    anchor: id.clone(),
+                },
                 Request::Messages {
                     conversation: key,
                     page: Page::Before { id },
@@ -1730,7 +1733,7 @@ impl App {
                 self.apply_newest(key, messages, last_read, older, newer, now)
             }
             (
-                Tag::MessagesOlder { key },
+                Tag::MessagesOlder { key, anchor },
                 Ok(Response::Messages {
                     conversation,
                     messages,
@@ -1742,7 +1745,7 @@ impl App {
                 if conversation != key {
                     return false;
                 }
-                self.apply_older(key, messages, last_read, older, newer, now)
+                self.apply_older(key, anchor, messages, last_read, older, newer, now)
             }
             (Tag::Watch { conversation }, Ok(Response::Watching { typists, .. })) => {
                 let active = active_typists(typists, now);
@@ -1993,7 +1996,7 @@ impl App {
                     }
                 }
             }
-            Tag::MessagesOlder { key } => {
+            Tag::MessagesOlder { key, .. } => {
                 if let Some(open) = &mut self.open {
                     if open.key == *key {
                         open.loading_older = false;
@@ -2125,6 +2128,16 @@ impl App {
         changed
     }
 
+    /// Replaces pending/failed rows that a settled message's `client_id` names in the
+    /// selected message and the composer's reply/edit targets.
+    pub(crate) fn remap_message_references(&mut self, key: &Key, replaced: &HashMap<String, String>) {
+        if replaced.is_empty() {
+            return;
+        }
+        self.picker.remap_selected_message(key, replaced);
+        self.composer_remap_targets(key, replaced);
+    }
+
     pub(crate) fn apply_newest(
         &mut self,
         key: Key,
@@ -2146,7 +2159,7 @@ impl App {
         });
         let show_spoilers = self.show_spoilers;
         let account = key.account();
-        let ask_again = {
+        let outcome = {
             let Some(open) = &mut self.open else {
                 return false;
             };
@@ -2154,35 +2167,38 @@ impl App {
                 return false;
             }
             let was_loaded = open.loaded;
-            let mut by_id: HashMap<String, Message> = open
-                .messages
-                .drain(..)
-                .map(|message| (message.id.clone(), message))
-                .collect();
-            for message in page {
-                by_id.insert(message.id.clone(), message);
-            }
-            let mut merged: Vec<Message> = by_id.into_values().collect();
-            merged.sort_by_key(Message::rank);
+            let held = std::mem::take(&mut open.messages);
+            let Some(merged) = crate::message_merge::merge(
+                held,
+                open.older,
+                open.newer,
+                &Page::Newest,
+                page,
+                older,
+                newer,
+            ) else {
+                return false;
+            };
             let opts = messages::LayoutOptions {
                 show_spoilers,
                 media: Some(&self.media),
                 account: Some(account.clone()),
             };
-            let new_total = messages::layout_with(&merged, width, unix, &opts).lines.len();
-            if was_loaded && open.offset_from_bottom > 0 && new_total > old_total {
-                open.offset_from_bottom += new_total - old_total;
+            let new_total = messages::layout_with(&merged.messages, width, unix, &opts).lines.len();
+            if was_loaded && open.offset_from_bottom > 0 && new_total != old_total {
+                if new_total > old_total {
+                    open.offset_from_bottom += new_total - old_total;
+                } else {
+                    open.offset_from_bottom = open
+                        .offset_from_bottom
+                        .saturating_sub(old_total - new_total);
+                }
             }
-            open.messages = merged;
+            open.messages = merged.messages;
             open.last_read = last_read;
             open.loaded = true;
-            if !was_loaded {
-                open.offset_from_bottom = 0;
-                open.older = older;
-                open.newer = newer;
-            } else {
-                open.newer = open.newer || newer;
-            }
+            open.older = merged.older;
+            open.newer = merged.newer;
             open.loading_newest = false;
             let ask_again = open.refresh_newest;
             open.refresh_newest = false;
@@ -2198,8 +2214,10 @@ impl App {
             if ask_again {
                 open.loading_newest = true;
             }
-            ask_again
+            (ask_again, merged.replaced)
         };
+        let (ask_again, replaced) = outcome;
+        self.remap_message_references(&key, &replaced);
         if ask_again {
             self.ask(
                 Tag::MessagesNewest { key: key.clone() },
@@ -2215,43 +2233,85 @@ impl App {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_older(
         &mut self,
         key: Key,
+        anchor: String,
         page: Vec<Message>,
         last_read: Option<String>,
         older: bool,
         newer: bool,
         now: Instant,
     ) -> bool {
-        let mut changed = false;
-        if let Some(open) = &mut self.open {
+        let (width, height) = self.message_dims().unwrap_or((1, 1));
+        let unix = unix_now();
+        let old_total = self.open.as_ref().filter(|open| open.key == key).map_or(0, |open| {
+            let opts = messages::LayoutOptions {
+                show_spoilers: self.show_spoilers,
+                media: Some(&self.media),
+                account: Some(open.key.account()),
+            };
+            messages::line_count_with(open, width, unix, &opts)
+        });
+        let show_spoilers = self.show_spoilers;
+        let account = key.account();
+        let outcome = {
+            let Some(open) = &mut self.open else {
+                return false;
+            };
             if open.key != key {
                 return false;
             }
-            let mut by_id: HashMap<String, Message> = open
-                .messages
-                .drain(..)
-                .map(|message| (message.id.clone(), message))
-                .collect();
-            for message in page {
-                by_id.insert(message.id.clone(), message);
+            let was_loaded = open.loaded;
+            if !open.messages.iter().any(|message| message.id == anchor) {
+                open.loading_older = false;
+                return false;
             }
-            let mut merged: Vec<Message> = by_id.into_values().collect();
-            merged.sort_by_key(Message::rank);
-            open.messages = merged;
+            let held = std::mem::take(&mut open.messages);
+            let Some(merged) = crate::message_merge::merge(
+                held,
+                open.older,
+                open.newer,
+                &Page::Before { id: anchor },
+                page,
+                older,
+                newer,
+            ) else {
+                open.loading_older = false;
+                return false;
+            };
+            let opts = messages::LayoutOptions {
+                show_spoilers,
+                media: Some(&self.media),
+                account: Some(account),
+            };
+            let new_total = messages::layout_with(&merged.messages, width, unix, &opts).lines.len();
+            if was_loaded && open.offset_from_bottom > 0 && new_total != old_total {
+                if new_total > old_total {
+                    open.offset_from_bottom += new_total - old_total;
+                } else {
+                    open.offset_from_bottom = open
+                        .offset_from_bottom
+                        .saturating_sub(old_total - new_total);
+                }
+            }
+            let total = new_total;
+            open.offset_from_bottom = open
+                .offset_from_bottom
+                .min(total.saturating_sub(height));
+            open.messages = merged.messages;
             if let Some(last_read) = last_read {
                 open.last_read = Some(last_read);
             }
-            open.older = older;
-            open.newer = open.newer || newer;
+            open.older = merged.older;
+            open.newer = merged.newer;
             open.loading_older = false;
-            changed = true;
-        }
-        if changed {
-            self.maybe_mark_read(now);
-        }
-        changed
+            merged.replaced
+        };
+        self.remap_message_references(&key, &outcome);
+        self.maybe_mark_read(now);
+        true
     }
 }
 
@@ -3784,6 +3844,229 @@ mod tests {
             .drain_requests()
             .iter()
             .any(|ask| matches!(&ask.tag, Tag::MarkRead { message_id, .. } if message_id == "m2")));
+    }
+
+
+    fn ids(app: &App) -> Vec<String> {
+        app.open
+            .as_ref()
+            .map(|open| open.messages.iter().map(|m| m.id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn newest_page_replaces_the_pending_row_with_the_confirmed_message() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let row = conversation("General");
+        let key = row.key.clone();
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row, now);
+        let mut pending = Message::plain("client-42", "Me", "hello", 10, true);
+        pending.state = protocol::SendState::Pending;
+        pending.client_id = Some("client-42".into());
+        app.apply_newest(key.clone(), vec![pending], None, false, false, now);
+        assert_eq!(ids(&app), vec!["client-42"]);
+        let mut confirmed = Message::plain("net-99", "Me", "hello", 10, true);
+        confirmed.client_id = Some("client-42".into());
+        app.apply_newest(key.clone(), vec![confirmed], None, false, false, now);
+        assert_eq!(ids(&app), vec!["net-99"], "the confirmed row replaces its pending one");
+    }
+
+    #[test]
+    fn fetched_pages_are_authoritative_within_their_covered_range() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let row = conversation("General");
+        let key = row.key.clone();
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row, now);
+        let m = |id: &str, text: &str, sent: i64| Message::plain(id, "Ada", text, sent, false);
+        // m2 is deleted/expired in chatd: a newest page that covers m1..m3 no longer has it.
+        app.apply_newest(
+            key.clone(),
+            vec![m("m1", "one", 1), m("m2", "two", 2), m("m3", "three", 3)],
+            None,
+            false,
+            false,
+            now,
+        );
+        app.apply_newest(
+            key.clone(),
+            vec![m("m1", "one", 1), m("m3", "three edited", 3)],
+            None,
+            false,
+            false,
+            now,
+        );
+        assert_eq!(ids(&app), vec!["m1", "m3"], "a held message inside the page is gone");
+        assert_eq!(app.open.as_ref().unwrap().messages[1].text, "three edited");
+    }
+
+    #[test]
+    fn an_older_page_replaces_held_messages_and_keeps_what_it_does_not_cover() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let row = conversation("General");
+        let key = row.key.clone();
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row, now);
+        let m = |id: &str, text: &str, sent: i64| Message::plain(id, "Ada", text, sent, false);
+        app.apply_newest(
+            key.clone(),
+            vec![m("m1", "stale", 1), m("m2", "two", 2), m("m3", "three", 3)],
+            None,
+            true,
+            false,
+            now,
+        );
+        app.on_answer(
+            Tag::MessagesOlder {
+                key: key.clone(),
+                anchor: "m3".into(),
+            },
+            Ok(Response::Messages {
+                conversation: key.clone(),
+                messages: vec![m("m0", "older", 0), m("m2b", "replacement", 2)],
+                last_read: None,
+                older: false,
+                newer: false,
+            }),
+            now,
+        );
+        assert_eq!(ids(&app), vec!["m0", "m2b", "m3"], "the Before page covers m0..m3 exclusive");
+    }
+
+
+    #[test]
+    fn a_settled_message_remaps_the_selection_and_reply_target_from_its_pending_id() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        let row = conversation("General");
+        let key = row.key.clone();
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row, now);
+        let mut pending = Message::plain("client-42", "Me", "", 10, true);
+        pending.state = protocol::SendState::Pending;
+        pending.client_id = Some("client-42".into());
+        app.apply_newest(key.clone(), vec![pending], None, false, false, now);
+        app.picker.select_message(&key, "client-42".into());
+        // Reply to the selected pending row, then the confirmed message arrives.
+        app.update(
+            Msg::Key(key_event(KeyCode::Char('R'), KeyModifiers::NONE)),
+            now,
+        );
+        app.update(Msg::Paste("reply text".into()), now);
+        let mut confirmed = Message::plain("net-99", "Me", "", 10, true);
+        confirmed.client_id = Some("client-42".into());
+        app.apply_newest(key.clone(), vec![confirmed], None, false, false, now);
+        assert_eq!(ids(&app), vec!["net-99"]);
+        assert_eq!(app.picker.selected_message_id(&key), Some("net-99"));
+        let _ = app.drain_requests();
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Send { conversation, text, reply_to, .. }
+                if *conversation == key && text == "reply text" && reply_to.as_deref() == Some("net-99")
+        )));
+    }
+
+    #[test]
+    fn around_pages_are_authoritative_within_their_range_and_empty_answers_change_nothing() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let row = conversation("General");
+        let key = row.key.clone();
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row, now);
+        let m = |id: &str, text: &str, sent: i64| Message::plain(id, "Ada", text, sent, false);
+        app.apply_newest(
+            key.clone(),
+            vec![m("m1", "one", 1), m("m2", "stale", 2), m("m3", "three", 3)],
+            None,
+            false,
+            false,
+            now,
+        );
+        // Jumping around m1: the answer spans m1..m3, so stale m2 in between is gone.
+        assert!(crate::ui::search::on_around(
+            &mut app,
+            key.clone(),
+            "m1".into(),
+            vec![m("m1", "one", 1), m("m3", "three edited", 3)],
+            None,
+            false,
+            true,
+        ));
+        assert_eq!(ids(&app), vec!["m1", "m3"]);
+        assert_eq!(app.open.as_ref().unwrap().messages[1].text, "three edited");
+        // An empty Around answer does not wipe what is held.
+        assert!(!crate::ui::search::on_around(
+            &mut app,
+            key.clone(),
+            "m1".into(),
+            Vec::new(),
+            None,
+            false,
+            false,
+        ));
+        assert_eq!(ids(&app), vec!["m1", "m3"]);
+    }
+
+    #[test]
+    fn newest_refresh_keeps_older_paged_back_messages_and_scroll_anchor() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let row = conversation("General");
+        let key = row.key.clone();
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row, now);
+        let page: Vec<Message> = (0..30)
+            .map(|i| Message::plain(format!("m{i}"), "Ada", format!("line {i}"), i, false))
+            .collect();
+        app.apply_newest(key.clone(), page.clone(), None, true, false, now);
+        let older = vec![Message::plain("old", "Ada", "paged back", -1, false)];
+        // Paging back returns `old` before the oldest held message m0.
+        app.on_answer(
+            Tag::MessagesOlder {
+                key: key.clone(),
+                anchor: "m0".into(),
+            },
+            Ok(Response::Messages {
+                conversation: key.clone(),
+                messages: older.clone(),
+                last_read: None,
+                older: false,
+                newer: false,
+            }),
+            now,
+        );
+        assert_eq!(
+            app.open.as_ref().unwrap().messages.first().map(|m| m.id.as_str()),
+            Some("old")
+        );
+        let before_ids = ids(&app);
+        let old_total = app_layout(&app).lines.len();
+        let height = app.message_dims().map_or(1, |(_, h)| h);
+        app.open.as_mut().unwrap().offset_from_bottom = 3.min(old_total.saturating_sub(height)).max(1);
+        let before_offset = app.open.as_ref().unwrap().offset_from_bottom;
+        let mut newest = page.clone();
+        newest.push(Message::plain("m30", "Ada", "newest", 30, false));
+        app.apply_newest(key.clone(), newest, None, false, false, now);
+        let after_ids = ids(&app);
+        assert_eq!(after_ids.first().map(String::as_str), Some("old"), "paged-back older message stays");
+        assert_eq!(&after_ids[1..], &before_ids[1..].iter().cloned().chain([ "m30".to_owned() ]).collect::<Vec<_>>()[..]);
+        let new_total = app_layout(&app).lines.len();
+        assert!(new_total > old_total);
+        assert_eq!(app.open.as_ref().unwrap().offset_from_bottom, before_offset + (new_total - old_total));
     }
 
 }

@@ -9,6 +9,7 @@ mod app;
 mod client;
 mod columns;
 mod keys;
+mod message_merge;
 mod media;
 mod text;
 mod time;
