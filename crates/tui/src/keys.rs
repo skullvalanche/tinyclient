@@ -46,6 +46,7 @@ pub enum KeyAction {
     ScrollDown(ScrollStep),
     ScrollTop,
     ScrollBottom,
+    ToggleSpoilers,
 }
 
 fn digit_number(digit: u8) -> KeyAction {
@@ -132,6 +133,7 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::PageUp | KeyCode::Char('b') => KeyAction::ScrollUp(ScrollStep::Page),
             KeyCode::Char('g') | KeyCode::Home => KeyAction::ScrollTop,
             KeyCode::Char('G') | KeyCode::End => KeyAction::ScrollBottom,
+            KeyCode::Char('x') => KeyAction::ToggleSpoilers,
             _ => KeyAction::None,
         },
     }
@@ -180,6 +182,10 @@ mod tests {
         assert_eq!(
             map(key(KeyCode::PageUp, KeyModifiers::NONE), KeyContext::Conversation),
             KeyAction::ScrollUp(ScrollStep::Page)
+        );
+        assert_eq!(
+            map(key(KeyCode::Char('x'), KeyModifiers::NONE), KeyContext::Conversation),
+            KeyAction::ToggleSpoilers
         );
     }
 

@@ -1,11 +1,12 @@
-//! The open conversation, read-only in Phase 1: day separators, sender groups, times, wrapped
-//! plain text, scrolling and paging back. Phase 2 task A replaces the plain body with rich spans
-//! and media; task C adds reactions and the thread pane; task B owns the composer below it.
+//! The open conversation: day separators, sender groups, times, rich bodies, inline images and
+//! file rows, scrolling and paging back. Phase 2 task C adds reactions and the thread pane;
+//! task B owns the composer below it.
 
 use crate::app::{App, OpenConversation};
+use crate::media;
 use crate::text;
 use crate::time;
-use protocol::{Message, MessageKind, SendState};
+use protocol::{AccountKey, MediaFile, Message, MessageKind, SendState};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -15,6 +16,19 @@ use ratatui::Frame;
 /// Consecutive messages from one sender within this many seconds share a name line.
 pub const GROUP_GAP_SECONDS: i64 = 5 * 60;
 
+/// An image box placed in the laid-out conversation.
+#[derive(Debug, Clone)]
+pub struct MediaBox {
+    /// The first laid-out line of the box.
+    pub top: usize,
+    pub cols: u16,
+    pub rows: u16,
+    pub file: MediaFile,
+    /// Longest side in device pixels asked of `Fetch`.
+    pub size: u32,
+    pub animated_gif: bool,
+}
+
 /// The wrapped lines of a conversation and, for each line, which message it came from. The
 /// index matters for knowing which messages are on screen (MarkRead) and for anchoring pages.
 /// Day separators and blank lines between groups carry `None`, so they never mark a message read.
@@ -22,6 +36,33 @@ pub const GROUP_GAP_SECONDS: i64 = 5 * 60;
 pub struct MessageLayout {
     pub lines: Vec<Line<'static>>,
     pub line_messages: Vec<Option<usize>>,
+    /// Custom emoji images sitting on each line, with their column offset.
+    pub line_emojis: Vec<Vec<text::EmojiSlot>>,
+    /// Every custom emoji named on each line, ready or still on its `:name:` fallback.
+    pub line_emoji_files: Vec<Vec<MediaFile>>,
+    /// Image boxes for visual attachments.
+    pub boxes: Vec<MediaBox>,
+}
+
+/// What `layout_with` needs besides the messages and width.
+#[derive(Default)]
+pub struct LayoutOptions<'a> {
+    pub show_spoilers: bool,
+    pub media: Option<&'a media::MediaState>,
+    pub account: Option<AccountKey>,
+}
+
+impl LayoutOptions<'_> {
+    fn font(&self) -> ratatui_image::FontSize {
+        self.media.map_or(media::DEFAULT_FONT, media::MediaState::font)
+    }
+
+    fn emoji_ready(&self, file: &MediaFile) -> bool {
+        match (self.media, self.account.as_ref()) {
+            (Some(media), Some(account)) => media.ready(account, file),
+            _ => false,
+        }
+    }
 }
 
 fn sender_continues(before: &Message, message: &Message) -> bool {
@@ -85,22 +126,44 @@ fn continuation_time_line(message: &Message) -> Line<'static> {
     ))
 }
 
-fn push_line(out: &mut MessageLayout, line: Line<'static>, message: Option<usize>) {
+fn push_line(
+    out: &mut MessageLayout,
+    line: Line<'static>,
+    emojis: Vec<text::EmojiSlot>,
+    emoji_files: Vec<MediaFile>,
+    message: Option<usize>,
+) {
     out.lines.push(line);
     out.line_messages.push(message);
+    out.line_emojis.push(emojis);
+    out.line_emoji_files.push(emoji_files);
 }
 
 fn push_blank(out: &mut MessageLayout) {
-    push_line(out, Line::default(), None);
+    push_line(out, Line::default(), Vec::new(), Vec::new(), None);
 }
 
 /// Lays out the messages of one conversation at `width` columns, oldest first, using `now` for
-/// the local day labels.
+/// the local day labels. This is the plain form for callers with no media state.
+#[allow(dead_code)]
 pub fn layout(messages: &[Message], width: usize, now: i64) -> MessageLayout {
+    layout_with(messages, width, now, &LayoutOptions::default())
+}
+
+/// Lays out the messages with the app's media readiness, terminal cell size and spoiler state.
+pub fn layout_with(
+    messages: &[Message],
+    width: usize,
+    now: i64,
+    opts: &LayoutOptions<'_>,
+) -> MessageLayout {
     let mut out = MessageLayout::default();
     if width == 0 {
         return out;
     }
+    let emoji_ready = |file: &MediaFile| opts.emoji_ready(file);
+    let attachment_media = opts.media.zip(opts.account.as_ref());
+    let font = opts.font();
     let mut last_day: Option<(i32, i32)> = None;
     let mut previous: Option<&Message> = None;
     for (index, message) in messages.iter().enumerate() {
@@ -119,6 +182,8 @@ pub fn layout(messages: &[Message], width: usize, now: i64) -> MessageLayout {
                     text::truncate(&words, width),
                     Style::default().fg(Color::DarkGray),
                 )),
+                Vec::new(),
+                Vec::new(),
                 None,
             );
             last_day = Some(day_key);
@@ -127,12 +192,24 @@ pub fn layout(messages: &[Message], width: usize, now: i64) -> MessageLayout {
             if !new_day && !out.lines.is_empty() {
                 push_blank(&mut out);
             }
-            push_line(&mut out, continuation_time_line(message), Some(index));
-            for mut line in text::message_lines(message, width) {
-                line.style = Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC);
-                push_line(&mut out, line, Some(index));
+            push_line(
+                &mut out,
+                continuation_time_line(message),
+                Vec::new(),
+                Vec::new(),
+                Some(index),
+            );
+            let system_style = Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC);
+            for body in text::rich_lines(message, width, now, opts.show_spoilers, &emoji_ready) {
+                let spans: Vec<Span<'static>> = body
+                    .line
+                    .spans
+                    .into_iter()
+                    .map(|span| Span::styled(span.content.into_owned(), system_style))
+                    .collect();
+                push_line(&mut out, Line::from(spans), Vec::new(), Vec::new(), Some(index));
             }
             previous = Some(message);
             continue;
@@ -142,27 +219,43 @@ pub fn layout(messages: &[Message], width: usize, now: i64) -> MessageLayout {
             if !new_day && !out.lines.is_empty() {
                 push_blank(&mut out);
             }
-            push_line(&mut out, name_line(message), Some(index));
+            push_line(&mut out, name_line(message), Vec::new(), Vec::new(), Some(index));
         } else {
-            push_line(&mut out, continuation_time_line(message), Some(index));
+            push_line(
+                &mut out,
+                continuation_time_line(message),
+                Vec::new(),
+                Vec::new(),
+                Some(index),
+            );
         }
 
-        let body = text::message_lines(message, width);
-        if body.is_empty() {
-            // A plain placeholder until Phase 2 task A draws real attachment and file rows.
+        let body = text::rich_lines(message, width, now, opts.show_spoilers, &emoji_ready);
+        for line in body {
+            push_line(&mut out, line.line, line.emojis, line.emoji_files, Some(index));
+        }
+        if !message.deleted {
             for attachment in &message.attachments {
-                push_line(
-                    &mut out,
-                    Line::from(Span::styled(
-                        format!("[attachment: {}]", attachment.name),
-                        Style::default().fg(Color::DarkGray),
-                    )),
-                    Some(index),
+                let rows = media::attachment_rows(
+                    attachment,
+                    width,
+                    font,
+                    opts.show_spoilers,
+                    attachment_media,
                 );
-            }
-        } else {
-            for line in body {
-                push_line(&mut out, line, Some(index));
+                if let Some(plan) = rows.image {
+                    out.boxes.push(MediaBox {
+                        top: out.lines.len(),
+                        cols: plan.cols,
+                        rows: plan.rows,
+                        file: plan.file,
+                        size: plan.fetch_size,
+                        animated_gif: plan.animated_gif,
+                    });
+                }
+                for line in rows.lines {
+                    push_line(&mut out, line, Vec::new(), Vec::new(), Some(index));
+                }
             }
         }
         previous = Some(message);
@@ -170,7 +263,58 @@ pub fn layout(messages: &[Message], width: usize, now: i64) -> MessageLayout {
     out
 }
 
+/// A file touched by the viewport: one for each visible image box and each visible custom emoji.
+#[derive(Debug, Clone)]
+pub struct VisibleFile {
+    pub file: MediaFile,
+    pub cols: u16,
+    pub rows: u16,
+    pub size: u32,
+    pub animated_gif: bool,
+}
+
+/// The files the on-screen lines `start..end` need fetched or decoded.
+pub fn visible_wants(
+    laid: &MessageLayout,
+    start: usize,
+    end: usize,
+    font: ratatui_image::FontSize,
+) -> Vec<VisibleFile> {
+    if start >= end {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for image in &laid.boxes {
+        if image.top < end && image.top + usize::from(image.rows) > start {
+            out.push(VisibleFile {
+                file: image.file.clone(),
+                cols: image.cols,
+                rows: image.rows,
+                size: image.size,
+                animated_gif: image.animated_gif,
+            });
+        }
+    }
+    let emoji_size = media::fetch_size(media::EMOJI_COLS, media::EMOJI_ROWS, font);
+    let lines = &laid.line_emoji_files;
+    let from = start.min(lines.len());
+    let to = end.min(lines.len());
+    for line in &lines[from..to] {
+        for file in line {
+            out.push(VisibleFile {
+                file: file.clone(),
+                cols: media::EMOJI_COLS,
+                rows: media::EMOJI_ROWS,
+                size: emoji_size,
+                animated_gif: false,
+            });
+        }
+    }
+    out
+}
+
 /// The newest sent message with at least one line inside the viewport, if any.
+#[allow(dead_code)]
 pub fn visible_newest(
     messages: &[Message],
     width: usize,
@@ -178,10 +322,22 @@ pub fn visible_newest(
     offset_from_bottom: usize,
     now: i64,
 ) -> Option<&Message> {
+    visible_newest_with(messages, width, height, offset_from_bottom, now, &LayoutOptions::default())
+}
+
+/// Like [`visible_newest`], with the app's media-aware layout options.
+pub fn visible_newest_with<'a>(
+    messages: &'a [Message],
+    width: usize,
+    height: usize,
+    offset_from_bottom: usize,
+    now: i64,
+    opts: &LayoutOptions<'_>,
+) -> Option<&'a Message> {
     if width == 0 || height == 0 || messages.is_empty() {
         return None;
     }
-    let laid = layout(messages, width, now);
+    let laid = layout_with(messages, width, now, opts);
     let total = laid.lines.len();
     let offset = offset_from_bottom.min(total.saturating_sub(height));
     let end = total.saturating_sub(offset);
@@ -238,7 +394,18 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    let laid = layout(&pane.messages, usize::from(inner.width), unix_now());
+    let account = pane.key.account();
+    let opts = LayoutOptions {
+        show_spoilers: app.show_spoilers,
+        media: Some(&app.media),
+        account: Some(account.clone()),
+    };
+    let laid = layout_with(
+        &pane.messages,
+        usize::from(inner.width),
+        unix_now(),
+        &opts,
+    );
     let total = laid.lines.len();
     let height = usize::from(inner.height);
     let offset = pane.offset_from_bottom.min(total.saturating_sub(height));
@@ -250,6 +417,55 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             Paragraph::new(line.clone()),
             Rect::new(inner.x, y, inner.width, 1),
         );
+    }
+    {
+        let buf = frame.buffer_mut();
+        let view_rows = (end - start) as i64;
+        for (row, y) in (inner.y..inner.y + (end - start) as u16).enumerate() {
+            let line_index = start + row;
+            if let Some(slots) = laid.line_emojis.get(line_index) {
+                for slot in slots {
+                    if let Some(prepared) = app.media.get(
+                        &account,
+                        &slot.file.id,
+                        media::EMOJI_COLS,
+                        media::EMOJI_ROWS,
+                    ) {
+                        let x = inner.x + slot.col as u16;
+                        if x.saturating_add(media::EMOJI_COLS) <= inner.right() {
+                            prepared.draw_full(
+                                Rect::new(x, y, media::EMOJI_COLS, media::EMOJI_ROWS),
+                                buf,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for image in &laid.boxes {
+            let top = image.top as i64 - start as i64;
+            let bottom = top + i64::from(image.rows);
+            if top >= view_rows || bottom <= 0 {
+                continue;
+            }
+            let Some(prepared) =
+                app.media
+                    .get(&account, &image.file.id, image.cols, image.rows)
+            else {
+                continue;
+            };
+            if top >= 0 && bottom <= view_rows {
+                let cols = image.cols.min(inner.width);
+                if cols > 0 && image.rows > 0 {
+                    prepared.draw_full(
+                        Rect::new(inner.x, inner.y + top as u16, cols, image.rows),
+                        buf,
+                    );
+                }
+            } else {
+                let _ = prepared.draw_sliced(inner, 0, top as i16, buf);
+            }
+        }
     }
     if pane.older && !pane.loading_older && start == 0 {
         // A quiet hint that scrolling up loads what came before.
@@ -265,14 +481,27 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// Lines of one conversation at the current pane width, for the app's scroll bounds.
+#[allow(dead_code)]
 pub fn line_count(pane: &OpenConversation, width: usize, now: i64) -> usize {
     layout(&pane.messages, width, now).lines.len()
+}
+
+/// Like [`line_count`], with the app's media-aware layout options.
+pub fn line_count_with(
+    pane: &OpenConversation,
+    width: usize,
+    now: i64,
+    opts: &LayoutOptions<'_>,
+) -> usize {
+    layout_with(&pane.messages, width, now, opts).lines.len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::{ConversationKind, Key, Network};
+    use protocol::{Attachment, ConversationKind, Key, MediaKind, Network, Style as SpanStyle};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
 
     fn day_layout(messages: &[Message], width: usize, now: i64) -> Vec<String> {
         layout(messages, width, now)
@@ -481,5 +710,201 @@ mod tests {
         };
         // Divider, name, body, blank, divider, name, body.
         assert_eq!(line_count(&pane, 40, t + 86_400), 7);
+    }
+
+    fn test_app_with(messages: Vec<Message>) -> App {
+        let account = protocol::AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        let row = protocol::Conversation::new(
+            Key::new(&account, "c1"),
+            ConversationKind::Direct,
+            "Ada",
+        );
+        let mut app = App::new(100, 30);
+        app.open = Some(OpenConversation {
+            key: row.key.clone(),
+            row,
+            messages,
+            last_read: None,
+            older: false,
+            newer: false,
+            loaded: true,
+            loading_newest: false,
+            refresh_newest: false,
+            loading_older: false,
+            offset_from_bottom: 0,
+            typists: Vec::new(),
+        });
+        app
+    }
+
+    fn screen(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, app, frame.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = usize::from(buffer.area.width);
+        buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn styled_message_renders_in_the_pane_and_hidden_spoilers_stay_covered() {
+        let text = "plain secret";
+        let start = text.find("secret").unwrap();
+        let mut message = Message::plain("m1", "Ada", text, 1_700_000_000, false);
+        message.spans = vec![protocol::Span {
+            start: start as u32,
+            end: (start + 6) as u32,
+            style: SpanStyle::Spoiler,
+        }];
+        let mut app = test_app_with(vec![message]);
+        let hidden = screen(&app);
+        assert!(hidden.contains("plain"), "{hidden}");
+        assert!(!hidden.contains("secret"), "{hidden}");
+        assert!(hidden.contains("██████"), "{hidden}");
+        app.show_spoilers = true;
+        let shown = screen(&app);
+        assert!(shown.contains("secret"), "{shown}");
+    }
+
+    #[test]
+    fn rich_spans_render_with_their_styles_in_the_pane() {
+        let text = "bold code";
+        let mut message = Message::plain("m1", "Ada", text, 1_700_000_000, false);
+        message.spans = vec![
+            protocol::Span {
+                start: 0,
+                end: 4,
+                style: SpanStyle::Bold,
+            },
+            protocol::Span {
+                start: 5,
+                end: 9,
+                style: SpanStyle::Code,
+            },
+        ];
+        let app = test_app_with(vec![message]);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &app, frame.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = usize::from(buffer.area.width);
+        let rows: Vec<String> = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect();
+        let y = rows
+            .iter()
+            .position(|row| row.contains("bold") && row.contains("code"))
+            .unwrap_or_else(|| panic!("body row in {rows:?}"));
+        let x = rows[y].find("bold").unwrap();
+        let cell = buffer
+            .cell((x as u16, y as u16))
+            .expect("body cell");
+        assert!(cell.modifier.contains(Modifier::BOLD));
+        let code_x = rows[y].find("code").unwrap();
+        let code_cell = buffer
+            .cell((code_x as u16, y as u16))
+            .expect("code cell");
+        assert!(!code_cell.modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn an_image_attachment_lays_out_a_box_and_file_rows_render() {
+        let mut file = MediaFile::new("p1", MediaKind::Image);
+        file.width = 800;
+        file.height = 600;
+        file.path = Some("/tmp/p1.png".into());
+        let photo = Attachment::new("sunset.jpg", file);
+
+        let mut doc = MediaFile::new("f1", MediaKind::File);
+        doc.bytes = 1200;
+        doc.path = Some("/tmp/notes.pdf".into());
+        let mut document = Attachment::new("notes.pdf", doc);
+        document.mime = "application/pdf".into();
+
+        let mut message = Message::plain("m1", "Ada", "look", 1_700_000_000, false);
+        message.attachments = vec![photo, document];
+        let laid = layout(&[message], 32, 1_700_000_000);
+        assert_eq!(laid.boxes.len(), 1);
+        let image = &laid.boxes[0];
+        assert_eq!(image.file.id, "p1");
+        assert!(image.cols <= 32);
+        assert!(image.rows > 1);
+        assert!(laid.lines[image.top].to_string().contains("sunset.jpg"));
+        assert!(laid.lines[image.top + usize::from(image.rows)]
+            .to_string()
+            .contains("notes.pdf"));
+
+        let mut message = Message::plain("m2", "Ada", "look", 1_700_000_000, false);
+        let mut photo = Attachment::new(
+            "sunset.jpg",
+            {
+                let mut file = MediaFile::new("p2", MediaKind::Image);
+                file.width = 400;
+                file.height = 300;
+                file
+            },
+        );
+        photo.spoiler = true;
+        message.attachments = vec![photo];
+        let app = test_app_with(vec![message]);
+        let hidden = screen(&app);
+        assert!(hidden.contains("Spoiler"), "{hidden}");
+        assert!(!hidden.contains("sunset.jpg"), "{hidden}");
+    }
+
+    #[test]
+    fn visible_wants_only_includes_boxes_on_screen() {
+        let mut file = MediaFile::new("p1", MediaKind::Image);
+        file.width = 400;
+        file.height = 400;
+        let attachment = Attachment::new("big.png", file);
+        let mut message = Message::plain("m1", "Ada", "top", 1_700_000_000, false);
+        message.attachments.push(attachment);
+        let laid = layout(&[message], 40, 1_700_000_000);
+        assert_eq!(laid.boxes.len(), 1);
+        let top = laid.boxes[0].top;
+        let rows = usize::from(laid.boxes[0].rows);
+        assert!(visible_wants(&laid, top, top + rows, media::DEFAULT_FONT).iter().any(|w| w.file.id == "p1"));
+        let before = top.saturating_sub(1);
+        if before < top {
+            assert!(visible_wants(&laid, 0, before, media::DEFAULT_FONT).is_empty());
+        }
+    }
+
+    #[test]
+    fn custom_emoji_keeps_its_fallback_until_the_image_is_ready() {
+        let account = protocol::AccountKey {
+            network: Network::Discord,
+            account: "1".into(),
+        };
+        let media_state = media::MediaState::default();
+        let mut file = MediaFile::new("e1", MediaKind::Emoji);
+        file.path = Some("/tmp/e1.png".into());
+        let mut message = Message::plain("m1", "Ada", "hi :wave: there", 1_700_000_000, false);
+        let start = message.text.find(":wave:").unwrap();
+        message.spans = vec![protocol::Span {
+            start: start as u32,
+            end: (start + 6) as u32,
+            style: SpanStyle::Emoji { file },
+        }];
+        let opts = LayoutOptions {
+            show_spoilers: false,
+            media: Some(&media_state),
+            account: Some(account),
+        };
+        let waiting = layout_with(&[message], 40, 1_700_000_000, &opts);
+        assert!(waiting.lines.iter().any(|line| line.to_string().contains(":wave:")));
+        assert!(waiting.line_emojis.iter().all(Vec::is_empty));
+        assert!(waiting.line_emoji_files.iter().flatten().any(|file| file.id == "e1"));
+        let wants = visible_wants(&waiting, 0, waiting.lines.len(), media::DEFAULT_FONT);
+        assert!(wants.iter().any(|want| want.file.id == "e1" && want.cols == 2 && want.rows == 1));
     }
 }

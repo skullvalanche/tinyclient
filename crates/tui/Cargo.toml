@@ -24,3 +24,10 @@ unicode-width = "0.2.3"
 # Local time conversion (localtime_r/localtime_s) copied from gui/time.rs; already in the lock
 # file through chatd and tinyclient.
 libc = "0.2"
+# Terminal graphics protocols and pre-encoded inline image widgets. 13.0.0-rc.4 (2026-12-25) is
+# pinned because 12.0.0 misdetects iTerm2 3.6.x (it picks Kitty or Sixel, which iTerm2 cannot
+# draw). No chafa features, so no libchafa build dependency.
+ratatui-image = { version = "=13.0.0-rc.4", default-features = false, features = ["crossterm", "image-defaults"] }
+# Decode image files (PNG/JPEG/WebP/GIF) off the drawing thread before encoding them for the
+# terminal. Same version and codecs as the rest of the workspace.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }

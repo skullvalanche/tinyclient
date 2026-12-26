@@ -184,7 +184,7 @@ fn right_words(app: &App) -> (String, Style) {
             "j/k move  Enter open  Option+1-9 filter  Option+0 all  r retry  q quit"
         }
         KeyContext::Conversation => {
-            "j/k scroll  PgUp/PgDn  Option+1-9 filter  Option+0 all  Esc back  q quit"
+            "j/k scroll  PgUp/PgDn  x spoilers  Option+1-9 filter  Option+0 all  Esc back  q quit"
         }
     };
     (hint.to_owned(), Style::default().fg(Color::DarkGray))
