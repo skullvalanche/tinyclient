@@ -12,6 +12,7 @@ use crate::media::{self, MediaState};
 use crate::ui;
 use crate::ui::composer::Composer;
 use crate::ui::messages;
+use crate::ui::search;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use protocol::{
     AccountKey, CatalogKind, Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key,
@@ -138,6 +139,11 @@ pub enum Tag {
         append: bool,
     },
     Fetch { account: AccountKey, ids: Vec<String> },
+    Find { seq: u64 },
+    People { seq: u64 },
+    Search { seq: u64, network: bool },
+    StartDirect { person: Key },
+    MessagesAround { key: Key, message_id: String },
 }
 
 /// Every kind of input reaches `App::update` as one of these.
@@ -245,6 +251,7 @@ pub struct App {
     pub nav: crate::ui::sidebar::NavState,
     pub open: Option<OpenConversation>,
     pub composer: Composer,
+    pub search: search::Palette,
     /// A one-line message from a refusal or a failed request, cleared on the next keypress.
     pub notice: Option<String>,
     /// Reactions, message selection and the emoji, sticker and GIF picker.
@@ -274,6 +281,7 @@ impl App {
             nav: crate::ui::sidebar::NavState::default(),
             open: None,
             composer: Composer::new(),
+            search: search::Palette::default(),
             notice: None,
             picker: ui::picker::PickerState::default(),
             quit: false,
@@ -355,7 +363,7 @@ impl App {
             .find_map(|(network, index)| (index == number).then_some(network))
     }
 
-    fn set_inbox_filter(&mut self, network: Option<Network>, now: Instant) -> bool {
+    pub(crate) fn set_inbox_filter(&mut self, network: Option<Network>, now: Instant) -> bool {
         if self.inbox.network == network {
             return false;
         }
@@ -475,6 +483,9 @@ impl App {
         if let Some(at) = self.picker.next_deadline() {
             consider(at);
         }
+        if let Some(due) = search::next_deadline(self) {
+            consider(due);
+        }
         deadline
     }
 
@@ -495,6 +506,9 @@ impl App {
         {
             self.last_input = None;
             self.mark_watch_dirty(now);
+        }
+        if search::tick(self, now) {
+            dirty = true;
         }
         if self.watch.due.is_some_and(|due| due <= now) {
             self.send_watch(now);
@@ -579,6 +593,9 @@ impl App {
                 dirty = true;
             }
             return dirty || outcome.dirty;
+        }
+        if self.search.open {
+            return search::handle_key(self, key, now) || dirty;
         }
         let context = self.key_context();
         let action = keys::map(key, context);
@@ -715,6 +732,7 @@ impl App {
             KeyAction::DeleteSelected => self.ask_delete_selected(now) || dirty,
             KeyAction::RetryFailed => self.retry_failed_send(now) || dirty,
             KeyAction::OpenReactions => ui::picker::open_for_reactions(self) || dirty,
+            KeyAction::OpenPalette => search::open(self) || dirty,
             KeyAction::None => dirty,
         }
     }
@@ -867,6 +885,9 @@ impl App {
             Change::Spaces { account } => self.nav_changes_spaces(&account, now),
             Change::Folders { account } => self.nav_changes_folders(&account, now),
             Change::Tree { space } => self.nav_changes_tree(&space, now),
+            Change::People { .. } | Change::Searched { .. } => {
+                search::on_people_changed(self)
+            }
             _ => false,
         }
     }
@@ -983,7 +1004,7 @@ impl App {
         self.select_inbox_to(next, now)
     }
 
-    fn select_inbox_to(&mut self, index: usize, now: Instant) -> bool {
+    pub(crate) fn select_inbox_to(&mut self, index: usize, now: Instant) -> bool {
         if self.inbox.rows.is_empty() {
             return false;
         }
@@ -1550,6 +1571,41 @@ impl App {
                 }
                 changed
             }
+            (Tag::Find { seq }, Ok(Response::Conversations { conversations, .. })) => {
+                search::on_find(self, seq, conversations)
+            }
+            (Tag::People { seq }, Ok(Response::People { people, .. })) => {
+                search::on_people(self, seq, people)
+            }
+            (
+                Tag::Search { seq, network },
+                Ok(Response::MessageHits {
+                    hits,
+                    not_searched,
+                    total,
+                    ..
+                }),
+            ) => search::on_search(self, seq, network, hits, not_searched, total),
+            (Tag::StartDirect { .. }, Ok(Response::Conversation { conversation })) => {
+                search::on_started(self, conversation, now)
+            }
+            (
+                Tag::MessagesAround { key, message_id },
+                Ok(Response::Messages {
+                    conversation,
+                    messages,
+                    last_read,
+                    older,
+                    newer,
+                }),
+            ) => {
+                if conversation != key {
+                    return false;
+                }
+                search::on_around(
+                    self, key, message_id, messages, last_read, older, newer,
+                )
+            }
             (tag, Ok(Response::Error { code, detail })) => {
                 let words = error_words(action_of(&tag), code, &detail);
                 if let Tag::React { conversation, .. } = &tag {
@@ -1636,6 +1692,11 @@ impl App {
             } => self.composer_edit_failed(conversation, message_id),
             Tag::Discard { .. } | Tag::Draft { .. } | Tag::Typing { .. } | Tag::Delete { .. } => {}
             Tag::React { .. } | Tag::Reactions { .. } | Tag::Catalog { .. } => {}
+            Tag::Find { .. }
+            | Tag::People { .. }
+            | Tag::Search { .. }
+            | Tag::StartDirect { .. }
+            | Tag::MessagesAround { .. } => search::on_failed(self, tag),
             Tag::MarkRead { .. } => {
                 if let Some((key, id)) = self.read.in_flight.take() {
                     if self.read.last_sent.get(&key) == Some(&id) {
@@ -1909,6 +1970,11 @@ fn action_of(tag: &Tag) -> &'static str {
         Tag::Reactions { .. } => "check what reactions this chat takes",
         Tag::Catalog { .. } => "load the picker",
         Tag::Fetch { .. } => "load that picture",
+        Tag::Find { .. } => "find conversations",
+        Tag::People { .. } => "find people",
+        Tag::Search { .. } => "search messages",
+        Tag::StartDirect { .. } => "start that conversation",
+        Tag::MessagesAround { .. } => "load messages around that message",
     }
 }
 

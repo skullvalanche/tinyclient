@@ -104,6 +104,7 @@ pub enum KeyAction {
     RetryFailed,
     OpenReactions,
     ToggleSpoilers,
+    OpenPalette,
 }
 
 fn digit_number(digit: u8) -> KeyAction {
@@ -145,6 +146,9 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return KeyAction::Quit;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+        return KeyAction::OpenPalette;
     }
     if context == KeyContext::Composer {
         return map_composer(key);
@@ -227,7 +231,6 @@ fn map_composer(key: KeyEvent) -> KeyAction {
             KeyCode::Char('a') if shift => KeyAction::Composer(ComposerAction::SelectAll),
             KeyCode::Char('a') => KeyAction::Composer(ComposerAction::LineStart),
             KeyCode::Char('e') => KeyAction::Composer(ComposerAction::LineEnd),
-            KeyCode::Char('k') => KeyAction::Composer(ComposerAction::DeleteLineEnd),
             KeyCode::Char('u') => KeyAction::Composer(ComposerAction::DeleteLineStart),
             KeyCode::Char('w') | KeyCode::Backspace => {
                 KeyAction::Composer(ComposerAction::DeleteWordLeft)
@@ -301,6 +304,16 @@ mod tests {
             assert_eq!(
                 map(key(KeyCode::Char('c'), KeyModifiers::CONTROL), context),
                 KeyAction::Quit
+            );
+        }
+    }
+
+    #[test]
+    fn control_k_opens_the_command_palette_in_both_panes() {
+        for context in [KeyContext::Inbox, KeyContext::Conversation] {
+            assert_eq!(
+                map(key(KeyCode::Char('k'), KeyModifiers::CONTROL), context),
+                KeyAction::OpenPalette
             );
         }
     }

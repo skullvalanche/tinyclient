@@ -111,6 +111,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     composer::draw(frame, app, panes.composer);
     draw_status(frame, app, panes.status);
     picker::draw(frame, app, area);
+    search::draw(frame, app);
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
