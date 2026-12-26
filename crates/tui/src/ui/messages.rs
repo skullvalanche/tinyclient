@@ -6,7 +6,7 @@ use crate::app::{App, OpenConversation};
 use crate::media;
 use crate::text;
 use crate::time;
-use protocol::{AccountKey, MediaFile, Message, MessageKind, SendState};
+use protocol::{AccountKey, MediaFile, Message, MessageKind, ReplyTo, SendState, ThreadSummary};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -131,6 +131,29 @@ fn continuation_time_line(message: &Message) -> Line<'static> {
     ))
 }
 
+fn quote_line(reply: &ReplyTo, width: usize) -> Line<'static> {
+    let snippet = reply.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = if reply.story {
+        "↳ reply to a story".to_owned()
+    } else if reply.deleted {
+        format!("↳ {}: (deleted message)", reply.sender)
+    } else {
+        format!("↳ {}: {snippet}", reply.sender)
+    };
+    Line::from(Span::styled(
+        text::truncate(&words, width),
+        Style::default().fg(Color::DarkGray),
+    ))
+}
+
+fn thread_line(thread: &ThreadSummary, width: usize) -> Line<'static> {
+    let noun = if thread.replies == 1 { "reply" } else { "replies" };
+    Line::from(Span::styled(
+        text::truncate(&format!("↪ {} {noun} in thread", thread.replies), width),
+        Style::default().fg(Color::Blue),
+    ))
+}
+
 fn push_line(
     out: &mut MessageLayout,
     line: Line<'static>,
@@ -236,6 +259,10 @@ pub fn layout_with(
             );
         }
 
+        if let Some(reply) = message.reply_to.as_ref().filter(|_| !message.deleted) {
+            push_line(&mut out, quote_line(reply, width), Vec::new(), Vec::new(), Some(index));
+        }
+
         let body = text::rich_lines(message, width, now, opts.show_spoilers, &emoji_ready);
         for line in body {
             push_line(&mut out, line.line, line.emojis, line.emoji_files, Some(index));
@@ -273,6 +300,9 @@ pub fn layout_with(
             if let Some(last) = out.line_reactions.last_mut() {
                 *last = chips;
             }
+        }
+        if let Some(thread) = message.thread.as_ref().filter(|thread| thread.replies > 0) {
+            push_line(&mut out, thread_line(thread, width), Vec::new(), Vec::new(), Some(index));
         }
         previous = Some(message);
     }
@@ -622,6 +652,30 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect()
+    }
+
+    #[test]
+    fn replies_quote_what_they_answer_and_thread_roots_count_their_replies() {
+        let t = 1_700_000_000;
+        let mut answer = Message::plain("2", "Bob", "yes", t, false);
+        answer.reply_to = Some(protocol::ReplyTo {
+            id: "1".into(),
+            sender: "Ada".into(),
+            snippet: "lunch\ntoday?".into(),
+            person: None,
+            deleted: false,
+            thumb: None,
+            story: false,
+        });
+        answer.thread = Some(protocol::ThreadSummary {
+            id: "t".into(),
+            replies: 2,
+            last: 0,
+            participants: Vec::new(),
+            unread: 0,
+        });
+        let rendered = day_layout(&[answer], 40, t);
+        assert_eq!(&rendered[2..], &["↳ Ada: lunch today?", "yes", "↪ 2 replies in thread"]);
     }
 
     #[test]
