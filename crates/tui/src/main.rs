@@ -10,6 +10,7 @@ mod client;
 mod keys;
 mod media;
 mod text;
+mod time;
 mod ui;
 
 use app::{App, Msg};
@@ -29,6 +30,7 @@ use std::time::Instant;
 
 fn main() -> io::Result<()> {
     protocol::crash::install_panic_hook("tinyclient-tui");
+    time::init();
     let mut terminal = ratatui::try_init()?;
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

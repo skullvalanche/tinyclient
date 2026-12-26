@@ -44,7 +44,8 @@ Read `docs/architecture.md` and `CONTRIBUTING.md` first. The contract is `crates
 - Stored changes (`Conversation`, `Messages`, `Tree`, `Media`, ...) name what to ask for again.
   Ephemeral ones (`Typing`, `Presence`) carry their value.
 - Send `Watch(Watching)` for what is on screen. It lapses 90 s after the last `Wait`.
-- Everything is paged (200 rows). Never assume a list is complete.
+- Everything is paged (200 rows), except a Tree page, which is up to 500 rows. Never assume a
+  list is complete.
 
 ## Rules that are never broken
 
@@ -91,7 +92,7 @@ and draw; they do not call the socket.
   custom emoji. Spoilers stay hidden until revealed.
 - A custom emoji is `Style::Emoji {file}` and its text reads `:name:`, which is the fallback.
   Drawn as an image two cells wide and one high.
-- Images: `Fetch {account, ids, size, retry}` for what is on screen; `Change::Media` brings the
+- Images: `Fetch {account, ids, size, retry, span}` for what is on screen; `Change::Media` brings the
   path. `size` is the longest side in device pixels.
 - Unicode emoji are measured by grapheme cluster. Where iTerm2 disagrees with the measure, the
   terminal wins; record the cases found in Phase 0 and test them.

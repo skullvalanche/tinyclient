@@ -11030,6 +11030,7 @@ name = "tinyclient-tui"
 version = "0.2.110"
 dependencies = [
  "crossterm",
+ "libc",
  "protocol",
  "ratatui",
  "unicode-segmentation",

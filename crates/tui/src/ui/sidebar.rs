@@ -13,6 +13,31 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 
+/// The network to emphasise: the open conversation's when one is open, otherwise the inbox row
+/// under the cursor.
+pub fn emphasised_network(app: &App) -> Option<Network> {
+    if let Some(open) = &app.open {
+        return Some(open.key.network);
+    }
+    app.inbox
+        .rows
+        .get(app.inbox.selected)
+        .map(|row| row.key.network)
+}
+
+fn network_style(app: &App, network: Network, color: Color) -> Style {
+    let mut style = Style::default().fg(color);
+    if emphasised_network(app) == Some(network) {
+        if color == Color::DarkGray {
+            style = style.fg(Color::Gray);
+        }
+        style = style
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    }
+    style
+}
+
 pub fn draw_networks(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::bordered().title(" Networks ");
     let inner = block.inner(area);
@@ -48,7 +73,7 @@ pub fn draw_networks(frame: &mut Frame, app: &App, area: Rect) {
         }
         lines.push(Line::from(Span::styled(
             text::truncate(&words, usize::from(inner.width)),
-            Style::default().fg(color),
+            network_style(app, network, color),
         )));
     }
     if lines.is_empty() {
@@ -174,5 +199,71 @@ mod tests {
         let line = inbox_line(&conversation, 80);
         assert_eq!(line.to_string(), "3 Yusuf Demirci — hello there");
         assert_eq!(inbox_line(&conversation, 10).to_string(), "3 Yusuf D…");
+    }
+
+    #[test]
+    fn networks_emphasise_the_highlighted_or_open_conversation() {
+        use crate::app::{Msg, OpenConversation};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::time::Instant;
+
+        let mut app = App::new(80, 24);
+        let discord = row("General", 0, "");
+        let slack_account = AccountKey {
+            network: Network::Slack,
+            account: "1".into(),
+        };
+        let slack = Conversation::new(
+            Key::new(&slack_account, "c2"),
+            ConversationKind::Direct,
+            "Slack general",
+        );
+        app.inbox.rows = vec![discord.clone(), slack.clone()];
+        app.inbox.loaded = true;
+        app.inbox.selected = 0;
+        assert_eq!(emphasised_network(&app), Some(Network::Discord));
+        let focused = network_style(&app, Network::Discord, Color::Green);
+        let rest = network_style(&app, Network::Slack, Color::Green);
+        assert!(focused.add_modifier.contains(Modifier::BOLD));
+        assert!(focused.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(focused.bg, Some(Color::DarkGray));
+        assert!(!rest.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(rest.bg, None);
+
+        let now = Instant::now();
+        app.update(
+            Msg::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+            now,
+        );
+        assert_eq!(app.inbox.selected, 1);
+        assert_eq!(emphasised_network(&app), Some(Network::Slack));
+        assert!(network_style(&app, Network::Slack, Color::Green)
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert!(!network_style(&app, Network::Discord, Color::Green)
+            .add_modifier
+            .contains(Modifier::BOLD));
+
+        app.open = Some(OpenConversation {
+            key: discord.key.clone(),
+            row: discord,
+            messages: Vec::new(),
+            last_read: None,
+            older: false,
+            newer: false,
+            loaded: false,
+            loading_newest: false,
+            refresh_newest: false,
+            loading_older: false,
+            offset_from_bottom: 0,
+            typists: Vec::new(),
+        });
+        assert_eq!(emphasised_network(&app), Some(Network::Discord));
+        assert!(network_style(&app, Network::Discord, Color::Green)
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert!(!network_style(&app, Network::Slack, Color::Green)
+            .add_modifier
+            .contains(Modifier::BOLD));
     }
 }

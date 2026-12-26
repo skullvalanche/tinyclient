@@ -21,3 +21,6 @@ crossterm = "0.29.0"
 unicode-segmentation = "1.14.0"
 # Display width for wrapping and truncating rows the way ratatui's cells count columns.
 unicode-width = "0.2.3"
+# Local time conversion (localtime_r/localtime_s) copied from gui/time.rs; already in the lock
+# file through chatd and tinyclient.
+libc = "0.2"

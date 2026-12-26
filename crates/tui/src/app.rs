@@ -764,7 +764,7 @@ impl App {
         let width = self.message_dims().map_or(1, |(w, _)| w);
         self.open
             .as_ref()
-            .map_or(0, |pane| messages::line_count(pane, width))
+            .map_or(0, |pane| messages::line_count(pane, width, unix_now()))
     }
 
     fn max_message_offset(&self) -> usize {
@@ -839,7 +839,7 @@ impl App {
             if !open.loaded || !open.older || open.loading_older || open.messages.is_empty() {
                 return;
             }
-            let total = messages::line_count(open, width);
+            let total = messages::line_count(open, width, unix_now());
             let max_offset = total.saturating_sub(height);
             if open.offset_from_bottom < max_offset.saturating_sub(2) {
                 return;
@@ -877,6 +877,7 @@ impl App {
             width,
             height,
             open.offset_from_bottom,
+            unix_now(),
         ) else {
             return;
         };
@@ -1134,8 +1135,9 @@ impl App {
         now: Instant,
     ) -> bool {
         let (width, height) = self.message_dims().unwrap_or((1, 1));
+        let unix = unix_now();
         let old_total = self.open.as_ref().filter(|open| open.key == key).map_or(0, |open| {
-            messages::line_count(open, width)
+            messages::line_count(open, width, unix)
         });
         let ask_again = {
             let Some(open) = &mut self.open else {
@@ -1155,7 +1157,7 @@ impl App {
             }
             let mut merged: Vec<Message> = by_id.into_values().collect();
             merged.sort_by_key(Message::rank);
-            let new_total = messages::layout(&merged, width).lines.len();
+            let new_total = messages::layout(&merged, width, unix).lines.len();
             if was_loaded && open.offset_from_bottom > 0 && new_total > old_total {
                 open.offset_from_bottom += new_total - old_total;
             }
@@ -1172,7 +1174,7 @@ impl App {
             open.loading_newest = false;
             let ask_again = open.refresh_newest;
             open.refresh_newest = false;
-            let total = messages::line_count(open, width);
+            let total = messages::line_count(open, width, unix);
             open.offset_from_bottom = open
                 .offset_from_bottom
                 .min(total.saturating_sub(height));
@@ -1436,6 +1438,75 @@ mod tests {
         let requests = app.drain_requests();
         assert!(requests.iter().any(|ask| matches!(ask.request, Request::Inbox { offset: 0, .. })));
         assert!(requests.iter().any(|ask| matches!(ask.request, Request::Messages { page: Page::Newest, .. })));
+    }
+
+    #[test]
+    fn paging_and_mark_read_account_for_separator_name_and_blank_lines() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        let row = conversation("General");
+        app.inbox.rows = vec![row.clone()];
+        app.inbox.loaded = true;
+        app.open_conversation(row.clone(), now);
+        let key = row.key.clone();
+        app.update(Msg::Focus(true), now);
+        let _ = app.drain_requests();
+        let page: Vec<Message> = (0..30)
+            .map(|n| {
+                let text = format!("message {n} with enough words to wrap onto another line");
+                let sender = if n % 2 == 0 { "Ada" } else { "Bob" };
+                let mut message = Message::plain(n.to_string(), sender, text, n as i64, false);
+                message.sender.id = sender.to_lowercase();
+                message
+            })
+            .collect();
+        app.apply_newest(key.clone(), page.clone(), None, true, false, now);
+        let requests = app.drain_requests();
+        let initial = requests
+            .iter()
+            .find_map(|ask| match &ask.tag {
+                Tag::MarkRead { message_id, .. } => Some(message_id.clone()),
+                _ => None,
+            })
+            .expect("newest visible message is marked read");
+        assert_eq!(initial, "29");
+        app.on_answer(
+            Tag::MarkRead {
+                key: key.clone(),
+                message_id: initial,
+            },
+            Ok(Response::Ok),
+            now,
+        );
+        let _ = app.drain_requests();
+
+        let (width, height) = app.message_dims().unwrap();
+        let total = messages::line_count(app.open.as_ref().unwrap(), width, unix_now());
+        let expected_top = messages::visible_newest(
+            &page,
+            width,
+            height,
+            total.saturating_sub(height),
+            unix_now(),
+        )
+        .unwrap()
+        .id
+        .clone();
+        app.scroll_messages_top(now);
+        assert_eq!(
+            app.open.as_ref().unwrap().offset_from_bottom,
+            total.saturating_sub(height)
+        );
+        assert_ne!(expected_top, "29");
+        let requests = app.drain_requests();
+        let at_top = requests
+            .iter()
+            .find_map(|ask| match &ask.tag {
+                Tag::MarkRead { message_id, .. } => Some(message_id.clone()),
+                _ => None,
+            })
+            .expect("top visible message is marked read");
+        assert_eq!(at_top, expected_top);
     }
 
     #[test]
