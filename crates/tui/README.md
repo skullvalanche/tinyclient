@@ -6,8 +6,9 @@ Topics), a conversation can be read with rich text, custom emoji and images, mes
 sent, replied to, edited, deleted and retried, reactions can be added and removed, an
 emoji/sticker/GIF picker inserts emoji into the draft or sends a sticker/GIF after a visible
 confirmation, a command palette (`Ctrl+K`) searches conversations, people, commands and
-messages, and a message's thread opens in its own resizable pane at the far right with its own
-composer.
+messages, a message's thread opens in its own resizable pane at the far right with its own
+composer, and a Space's public channels can be browsed, previewed read-only and joined after an
+explicit confirmation.
 
 ## Safety rules
 
@@ -24,6 +25,12 @@ composer.
   without sending. `Delete` and `Discard` use a confirmation prompt too.
 - The palette's `StartDirect` is a separate, visible confirmation: the first `Enter` on a new
   person asks, a second `Enter` starts the conversation, and `Esc` cancels.
+- An unjoined public channel opens only as a read-only preview through `PreviewChannel` (where
+  the account's `browse_channels` capability allows it). A preview never sends `MarkRead` and
+  cannot focus the composer, type, send, react, reply, edit, delete, start a thread, or run the
+  picker; its composer shows `Previewing … — read-only`. `Join` is sent only after `J` opens the
+  visible `Join this channel?` prompt and the user confirms with `y`, `Y` or `Enter`; `Esc` or any
+  other key cancels without sending.
 - Opening links and files requires an explicit key press or click. Only `http`, `https` and
   `mailto` links open, through the desktop client's destination, scheme, look-alike/user-name
   warning and address-only `mailto` rules; `file:` and custom schemes never open. A
@@ -61,7 +68,8 @@ composer.
 | `src/open.rs` | Link/file extraction from a message, scheme and file-type guards, quarantine marking, `/usr/bin/open` launcher seam, chooser state. |
 | `src/time.rs` | Local clock and day labels copied from `gui/time.rs` and `conversation/when.rs`. |
 | `src/ui/mod.rs` | `panes(width, height)`, `draw`, status line and hints, shared layout helpers. |
-| `src/ui/sidebar.rs` | One-row network filter bar across the top, Inbox list, Home, Folders, Spaces, Tree, Threads and Topics views, unread badges, watching rows. |
+| `src/ui/sidebar.rs` | One-row network filter bar across the top, Inbox list and Apps fold, Home, Folders, Spaces, Tree, Threads and Topics views, unread badges, watching rows. |
+| `src/ui/browse.rs` | Channel browser overlay for a Space's public channels: filtered, paged `BrowseChannels` results with joined state, drawing, keys and clicks. |
 | `src/ui/messages.rs` | Conversation header/list, rich message layout, reactions, media boxes, selection highlight, `visible_newest`, paging display, thread root + reply layout. |
 | `src/ui/thread.rs` | Thread pane drawing, sharing the message and composer drawing with the conversation column. |
 | `src/ui/open.rs` | Link/file chooser overlay drawing and shared click geometry. |
@@ -117,7 +125,9 @@ building this.
   a notice. In the open link/file chooser, click a row to open that entry.
 - Click a palette entry to run/open it with the same rules as `Enter`. Click a picker cell or
   list row to choose it (reaction picker reacts; composer picker inserts emoji, or opens the
-  send confirmation for a sticker/GIF).
+  send confirmation for a sticker/GIF). In the channel browser, click a channel row to open it
+  (or preview it) as `Enter` does; clicking outside closes the browser.
+- In the channel browser, the mouse wheel moves the selection one row per notch.
 - The mouse wheel scrolls the pane under the pointer. Over either message pane (conversation or
   thread) it scrolls three lines per notch through the same scroll path as the keys, including
   loading older pages when near the top and MarkRead gating. Over the Inbox or a navigation list
@@ -187,6 +197,7 @@ a conversation); within one pane every key has one meaning.
 | `f` | Browse Folders. |
 | `s` | Browse Spaces. |
 | `t` | Browse Threads. |
+| `b` | Browse public channels in the Space whose tree is open (or the selected Space), where the account allows channel browsing. |
 | `i` | Back to Inbox view. |
 | `Esc`, `h`, `Left`, `Backspace` | Back one navigation view, close the open conversation, or fold an open Apps row back when in the Inbox. |
 | `1`–`9`, `Option+1`–`Option+9` | Filter the Inbox to that numbered network (`Option` is optional; the iTerm2-composed `¡ ™ £ ¢ ∞ § ¶ • ª` count as the same digits). |
@@ -211,6 +222,7 @@ a conversation); within one pane every key has one meaning.
 | `+` or `=` | Open the reaction picker for the selected message (the newest when none is selected). |
 | `T` | Open the selected message's thread in the thread pane (or start a thread there when the desktop client allows it for a message with no thread yet). |
 | `o` | Open the selected message's link or file (the newest when none is selected). With more than one link/file (text links, previews/cards, attachments), or a masked/risky link, show the chooser first. |
+| `J` | In a read-only channel preview, ask `Join this channel?`; `y`, `Y` or `Enter` confirms and sends `Join`, any other key cancels. |
 | `Ctrl+T` | While a thread is open, switch focus between the conversation composer and the thread composer. |
 | `s` | Toggle showing spoilers. |
 | `Enter`, `i` | Focus this pane's composer (conversation or thread). |
@@ -284,12 +296,27 @@ channels in the conversation.
 Each row shows a link's real destination URL (with its masked label when it differs) or a file's
 name, so a masked link or unsafe file is visible before choosing. Clicking a row opens that one.
 
-### Confirmation prompt (delete, discard, sticker/GIF send)
+### Confirmation prompt (delete, discard, sticker/GIF send, channel join)
 
 | Key | Action |
 |---|---|
-| `y`, `Y`, `Enter` | Confirm (sends the `Delete`, `Discard` or `Send` with the chosen sticker/GIF). |
+| `y`, `Y`, `Enter` | Confirm (sends the `Delete`, `Discard`, `Send` with the chosen sticker/GIF, or `Join`). |
 | Any other key (`n`, `Esc`, ...) | Cancel; nothing is sent. |
+
+### Channel browser (`b`, or the palette's `Browse channels`)
+
+| Key | Action |
+|---|---|
+| Printable characters, digits, composed characters, `Option+<char>`/`Option+<digit>` | Type the channel filter query; each change asks `BrowseChannels` again. Never triggers a command or network filter. |
+| `Backspace` | Delete the last filter character. |
+| `Ctrl+U` | Clear the filter. |
+| `Up`, `Down` | Move selection up / down; near the end loads the next page with the cursor. |
+| `PgUp`, `PgDn` | Move selection up / down by 8. |
+| `Home`, `End` | First / last channel. |
+| `Enter` | Open the selected channel: joined channels open directly; unjoined ones open a read-only preview where supported. |
+| `Esc` | Close the browser without opening anything. |
+| `Ctrl+K` | Close the browser and open the command palette. |
+| `Ctrl+C` | Quit. |
 
 ### Picker (emoji, sticker and GIF picker — reaction or composer)
 
@@ -323,9 +350,13 @@ name, so a masked link or unsafe file is visible before choosing. Clicking a row
 | `Ctrl+C` | Quit. |
 
 Commands include `Show all networks`, one `Show <network>` per signed-in network (same
-`App::set_inbox_filter` as `Option`+number), `Jump to next unread`, `Search messages` and
-`Quit`. Conversations and channels from `Find` open through `App::open_key`, the same path
-navigation uses, so Space conversations and threads behave the same from both.
+`App::set_inbox_filter` as `Option`+number), `Browse Home`, `Browse Folders`, `Browse Spaces`,
+`Browse Threads`, `Browse channels`, `Toggle Unread filter`, `Jump to next unread`,
+`Search messages` and `Quit`. The status line also names `n home`, `f folders`, `s spaces` and
+`b channels` in the Inbox/list pane, and `Esc back  i Inbox  … b channels` while browsing a
+view. Conversations and channels from `Find` open through `App::open_key`, the same path
+navigation uses, so Space conversations and threads behave the same from both; an unjoined
+channel opens a read-only preview through `PreviewChannel` where the account supports it.
 
 ## Networks and inbox filtering
 
@@ -366,6 +397,21 @@ which are accepted as the filter keys only while no text input has focus. Plain 
 also accepted for the same filter while no text input has focus. Inside the composer, the
 picker and the palette those keys are text (see the key table).
 
+## Browsing channels
+
+In a Space's tree (or with a Space selected in Home, Spaces or Folders), `b` or the palette's
+`Browse channels` opens a browser of that Space's public channels, including ones the user has
+not joined, using `Request::BrowseChannels` with a text filter and cursor paging (`limit` 100).
+This is offered only when the Space's account advertises `Capabilities::browse_channels`; in the
+adapters that is Slack and Teams (other networks refuse with a notice and no request). Every
+row says `joined` or `not joined` (plus `private` / `archived` when set). `Enter` or a click on a
+joined channel opens it directly; on an unjoined channel it sends `Request::PreviewChannel` and
+opens a read-only preview where supported. The preview asks for messages only after
+`PreviewChannel` answers, never sends `MarkRead`, and blocks composing, sending, reactions,
+replies, edits, deletes, threads and the picker. `J` in the preview opens the visible
+`Join this channel?` confirmation; only `y`, `Y` or `Enter` sends `Request::Join`, and any other
+key cancels.
+
 ## Test hooks
 
 - `TINYCLIENT_TUI_PANIC=1` panics after the first frame, to check that the terminal is restored.
@@ -374,7 +420,10 @@ picker and the palette those keys are text (see the key table).
   draft/retry, picker/reactions, palette routing and search, `MarkRead` gating under overlays,
   composer draft isolation across jumps/filters/navigation, mouse clicks/wheel/hover
   hit-testing and its safety rules, drag-to-resize column widths, saved-width parsing and
-  clamping, the Inbox All/Unread toggle and Apps fold, opening links and files with their scheme/file-type/masked-link/option-like guards,
+  clamping, the Inbox All/Unread toggle and Apps fold, the channel browser (capability gating,
+  query filter, cursor paging, joined vs unjoined opening), read-only preview safety and Join
+  confirmation, palette view/filter/channel commands and status hints, opening links and files
+  with their scheme/file-type/masked-link/option-like guards,
   the chooser, fetch-then-open and failures, and layout with ratatui's `TestBackend`
   (including the network bar's content, clicks and narrow-width shortening). The demo chatd test in `client.rs` runs when `chatd` has been built beside the
   test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.

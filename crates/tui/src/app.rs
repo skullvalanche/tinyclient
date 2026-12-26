@@ -18,7 +18,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use protocol::{
-    AccountKey, CatalogKind, Capabilities, Change, Conversation, ConversationKind, ErrorCode,
+    AccountKey, BrowsedChannel, CatalogKind, Capabilities, Change, Conversation, ConversationKind, ErrorCode,
     InboxCounts, InboxFilter, Key, Keychain, MediaFile, Message, Network, NetworkStatus, Page, Request,
     Response, SendState, ThreadSummary, Typist, Watching, AccountStatus, PAGE_LIMIT,
 };
@@ -148,6 +148,13 @@ pub enum Tag {
     StartDirect { person: Key },
     MessagesAround { key: Key, message_id: String },
     StartThread { parent: Key, root_id: String },
+    PreviewChannel { key: Key },
+    Join { conversation: Key },
+    BrowseChannels {
+        space: Key,
+        epoch: u64,
+        append: bool,
+    },
 }
 
 /// Every kind of input reaches `App::update` as one of these.
@@ -343,6 +350,7 @@ pub struct App {
     pub media: MediaState,
     pub show_spoilers: bool,
     pub open_chooser: Option<open::Chooser>,
+    pub browse: ui::browse::Browser,
     launcher: Box<dyn open::Launcher>,
     open_dir: std::path::PathBuf,
     pending_open: HashMap<(AccountKey, String), PendingOpen>,
@@ -382,6 +390,7 @@ impl App {
             media: MediaState::default(),
             show_spoilers: false,
             open_chooser: None,
+            browse: ui::browse::Browser::default(),
             launcher: default_launcher(),
             open_dir: protocol::support_dir().join("tui-open"),
             pending_open: HashMap::new(),
@@ -688,7 +697,10 @@ impl App {
         let rows = crate::ui::sidebar::watched_rows(self);
         // Covering the message pane with the palette or picker means the conversation is not
         // readable, the same truth that gates MarkRead.
-        let readable = !self.picker.is_open() && !self.search.open && self.open_chooser.is_none();
+        let readable = !self.picker.is_open()
+            && !self.search.open
+            && self.open_chooser.is_none()
+            && !self.browse.open;
         let focused = self.focus == FocusState::Focused && readable;
         Watching {
             conversation: self.active_key(),
@@ -781,7 +793,10 @@ impl App {
 
     /// Applies one message. Returns whether anything visible may have changed.
     pub fn update(&mut self, msg: Msg, now: Instant) -> bool {
-        let covered_before = self.picker.is_open() || self.search.open || self.open_chooser.is_some();
+        let covered_before = self.picker.is_open()
+            || self.search.open
+            || self.open_chooser.is_some()
+            || self.browse.open;
         let dirty = match msg {
             Msg::Key(key) => self.on_key(key, now),
             Msg::Focus(focused) => self.on_focus(focused, now),
@@ -807,7 +822,10 @@ impl App {
             },
         };
         if covered_before
-            != (self.picker.is_open() || self.search.open || self.open_chooser.is_some())
+            != (self.picker.is_open()
+                || self.search.open
+                || self.open_chooser.is_some()
+                || self.browse.open)
             && self.open.is_some()
         {
             self.mark_watch_dirty(now);
@@ -832,6 +850,9 @@ impl App {
             if self.composer.has_confirm() && self.on_confirm_key(key) {
                 return true;
             }
+        }
+        if self.browse.open {
+            return ui::browse::handle_key(self, key, now) || dirty;
         }
         if self.picker.is_open() {
             if key.kind == KeyEventKind::Press
@@ -1017,6 +1038,8 @@ impl App {
             KeyAction::OpenComposerPicker => self.open_composer_picker() || self.notice.is_some() || dirty,
             KeyAction::OpenThread => self.open_thread_for_selected(now) || dirty,
             KeyAction::OpenLinkOrFile => self.open_selected_message_target(now) || dirty,
+            KeyAction::BrowseChannels => ui::browse::open(self, now) || dirty,
+            KeyAction::JoinChannel => self.ask_join_channel(now) || dirty,
             KeyAction::SwitchPane => {
                 if self.thread.is_some() {
                     let next = match self.effective_focus_pane() {
@@ -1138,6 +1161,9 @@ impl App {
     fn on_mouse_click(&mut self, col: u16, row: u16, now: Instant) -> bool {
         let mut dirty = self.notice.take().is_some() || self.status_note.take().is_some();
         self.touch_input(now);
+        if self.browse.open {
+            return ui::browse::mouse_click(self, col, row, now) || dirty;
+        }
         if self.search.open {
             return search::mouse_click(self, col, row, now) || dirty;
         }
@@ -1336,6 +1362,9 @@ impl App {
         const WHEEL_ROWS: isize = 3;
         let mut dirty = self.notice.take().is_some() || self.status_note.take().is_some();
         self.touch_input(now);
+        if self.browse.open {
+            return ui::browse::mouse_wheel(self, col, row, delta) || dirty;
+        }
         if self.search.open {
             return search::mouse_wheel(self, col, row, delta) || dirty;
         }
@@ -1817,7 +1846,7 @@ impl App {
                     .cloned()
             });
         match known {
-            Some(row) => self.open_conversation(row, now),
+            Some(row) => self.open_with_preview(row, now),
             None => {
                 let row = Conversation::new(
                     key.clone(),
@@ -1828,6 +1857,112 @@ impl App {
                 self.ask(
                     Tag::Row { key: key.clone() },
                     Request::Conversation { conversation: key },
+                );
+            }
+        }
+    }
+
+    fn open_with_preview(&mut self, row: Conversation, now: Instant) {
+        if !row.joined
+            && row.kind != ConversationKind::Thread
+            && self.account_capabilities(&row.key).browse_channels
+        {
+            self.open_preview(row, now);
+        } else {
+            self.open_conversation(row, now);
+        }
+    }
+
+    /// Opens an unjoined public channel through `PreviewChannel` for a read-only view, then
+    /// asks for its messages once chatd has stored the preview row.
+    fn open_preview(&mut self, row: Conversation, now: Instant) {
+        let key = row.key.clone();
+        self.thread = None;
+        self.focus_pane = FocusPane::Conversation;
+        self.composer.open(key.clone());
+        self.picker.clear_selection();
+        self.open = Some(OpenConversation {
+            key: key.clone(),
+            row,
+            root: None,
+            messages: Vec::new(),
+            last_read: None,
+            older: false,
+            newer: false,
+            loaded: false,
+            loading_newest: true,
+            refresh_newest: false,
+            loading_older: false,
+            offset_from_bottom: 0,
+            typists: Vec::new(),
+        });
+        self.notice = None;
+        self.show_spoilers = false;
+        self.mark_watch_dirty(now);
+        self.ask(
+            Tag::PreviewChannel { key: key.clone() },
+            Request::PreviewChannel { conversation: key },
+        );
+    }
+
+    /// Opens one channel chosen in the channel browser: joined channels open directly; unjoined
+    /// ones open a read-only preview where the account can browse channels.
+    pub(crate) fn open_browsed_channel(&mut self, channel: BrowsedChannel, now: Instant) {
+        let known = self
+            .inbox
+            .rows
+            .iter()
+            .find(|row| row.key == channel.key)
+            .cloned()
+            .or_else(|| {
+                self.nav
+                    .conversations
+                    .iter()
+                    .find(|row| row.key == channel.key)
+                    .cloned()
+            })
+            .or_else(|| {
+                self.open
+                    .as_ref()
+                    .filter(|pane| pane.key == channel.key)
+                    .map(|pane| pane.row.clone())
+            });
+        let mut unknown = false;
+        let mut row = match known {
+            Some(row) => row,
+            None => {
+                unknown = true;
+                let title = if channel.name.trim().is_empty() {
+                    channel.key.id.clone()
+                } else {
+                    channel.name.clone()
+                };
+                Conversation::new(channel.key.clone(), ConversationKind::Channel, title)
+            }
+        };
+        row.joined = channel.joined;
+        if !channel.joined {
+            row.read_only = true;
+        } else if unknown {
+            row.read_only = channel.archived;
+        }
+        if !channel.topic.is_empty() {
+            row.topic = channel.topic.clone();
+        }
+        row.private = channel.private;
+        row.archived = channel.archived;
+        if !channel.joined && self.account_capabilities(&row.key).browse_channels {
+            self.open_preview(row, now);
+        } else {
+            self.open_conversation(row, now);
+            if unknown && channel.joined {
+                self.ask(
+                    Tag::Row {
+                        key: channel.key.clone(),
+                    },
+                    Request::Conversation {
+                        conversation: channel.key,
+                    },
                 );
             }
         }
@@ -1848,7 +1983,7 @@ impl App {
         }
     }
 
-    fn account_capabilities(&self, key: &Key) -> Capabilities {
+    pub(crate) fn account_capabilities(&self, key: &Key) -> Capabilities {
         self.accounts
             .iter()
             .find(|account| account.key == key.account())
@@ -1871,6 +2006,10 @@ impl App {
         let Some(open) = &self.open else {
             return false;
         };
+        if !open.row.joined {
+            self.notice = Some("Preview only — join this channel before opening threads.".to_owned());
+            return true;
+        }
         let parent_key = open.key.clone();
         let parent_kind = open.row.kind;
         let Some(message) = message else {
@@ -2161,7 +2300,11 @@ impl App {
         }
         // The palette and the picker cover the message panes, so what is "on screen" is not
         // readable and must not be marked read.
-        if self.picker.is_open() || self.search.open || self.open_chooser.is_some() {
+        if self.picker.is_open()
+            || self.search.open
+            || self.open_chooser.is_some()
+            || self.browse.open
+        {
             return;
         }
         let target = self.effective_focus_pane();
@@ -2171,7 +2314,7 @@ impl App {
         let Some(pane) = self.pane_for_target(target) else {
             return;
         };
-        if !pane.loaded {
+        if !pane.loaded || !pane.row.joined {
             return;
         }
         let opts = messages::LayoutOptions {
@@ -2613,6 +2756,60 @@ impl App {
             (Tag::ComposerEmoji { account }, Ok(Response::Catalog { items, .. })) => {
                 self.composer_customs_loaded(&account, items)
             }
+            (
+                Tag::PreviewChannel { key },
+                Ok(Response::Conversation { conversation }),
+            ) => {
+                let mut changed = self.apply_row(key.clone(), conversation, now);
+                if self.open.as_ref().is_some_and(|pane| pane.key == key) {
+                    if let Some(pane) = self.open.as_mut() {
+                        pane.loading_newest = true;
+                        pane.loaded = false;
+                    }
+                    self.ask(
+                        Tag::MessagesNewest { key: key.clone() },
+                        Request::Messages {
+                            conversation: key.clone(),
+                            page: Page::Newest,
+                            limit: PAGE_LIMIT,
+                        },
+                    );
+                    self.ask(
+                        Tag::Reactions {
+                            conversation: key.clone(),
+                        },
+                        Request::Reactions { conversation: key },
+                    );
+                    changed = true;
+                }
+                changed
+            }
+            (Tag::Join { conversation }, Ok(Response::Conversation { conversation: answered })) => {
+                let title = answered.title.clone();
+                let mut changed = self.apply_row(conversation.clone(), answered, now);
+                if self.open.as_ref().is_some_and(|pane| pane.key == conversation) {
+                    changed = true;
+                }
+                self.status_note = Some(format!("Joined {title}"));
+                changed
+            }
+            (Tag::Join { conversation }, Ok(Response::Ok)) => {
+                if let Some(pane) = self.open.as_mut().filter(|pane| pane.key == conversation) {
+                    pane.row.joined = true;
+                    pane.row.read_only = false;
+                    true
+                } else {
+                    false
+                }
+            }
+            (
+                Tag::BrowseChannels {
+                    space,
+                    epoch,
+                    append,
+                },
+                Ok(Response::BrowsedChannels { channels, cursor }),
+            ) => ui::browse::on_page(self, &space, epoch, append, channels, cursor),
             (tag, Ok(Response::Error { code, detail })) => {
                 let words = error_words(action_of(&tag), code, &detail);
                 if let Tag::React { conversation, .. } = &tag {
@@ -2712,6 +2909,18 @@ impl App {
             | Tag::StartDirect { .. }
             | Tag::MessagesAround { .. } => search::on_failed(self, tag),
             Tag::StartThread { .. } => {}
+            Tag::PreviewChannel { key } => {
+                if let Some(pane) = self.pane_for_key_mut(key) {
+                    pane.loading_newest = false;
+                    pane.refresh_newest = false;
+                }
+            }
+            Tag::Join { .. } => {}
+            Tag::BrowseChannels {
+                space,
+                epoch,
+                append,
+            } => ui::browse::on_failed(self, space, *epoch, *append),
             Tag::MarkRead { .. } => {
                 if let Some((key, id)) = self.read.in_flight.take() {
                     if self.read.last_sent.get(&key) == Some(&id) {
@@ -3536,6 +3745,9 @@ fn action_of(tag: &Tag) -> &'static str {
         Tag::StartDirect { .. } => "start that conversation",
         Tag::MessagesAround { .. } => "load messages around that message",
         Tag::StartThread { .. } => "start that thread",
+        Tag::PreviewChannel { .. } => "preview that channel",
+        Tag::Join { .. } => "join that channel",
+        Tag::BrowseChannels { .. } => "browse channels",
     }
 }
 
@@ -4098,6 +4310,382 @@ mod tests {
             .position(|entry| matches!(entry, ui::search::Entry::Conversation(row) if row.key == bot.key))
             .unwrap();
         let _ = now;
+    }
+
+    fn app_browsing_space(network: Network, can_browse: bool) -> (App, Key) {
+        let mut app = App::new(100, 30);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = FocusState::Focused;
+        let mut acc = account(network);
+        acc.can.browse_channels = can_browse;
+        app.accounts = vec![acc];
+        let account = AccountKey {
+            network,
+            account: "1".into(),
+        };
+        let space = Key::new(&account, "s1");
+        app.nav.view = ui::sidebar::View::Tree {
+            space: space.clone(),
+            name: "Driftwood".into(),
+        };
+        (app, space)
+    }
+
+    fn browsed(account: &AccountKey, id: &str, name: &str, joined: bool) -> protocol::BrowsedChannel {
+        protocol::BrowsedChannel {
+            key: Key::new(account, id),
+            name: name.to_owned(),
+            topic: String::new(),
+            members: 0,
+            joined,
+            private: false,
+            archived: false,
+        }
+    }
+
+    #[test]
+    fn channel_browser_requires_the_browse_channels_capability() {
+        let now = Instant::now();
+        let (mut app, space) = app_browsing_space(Network::Slack, true);
+        app.update(Msg::Key(key_event(KeyCode::Char('b'), KeyModifiers::NONE)), now);
+        assert!(app.browse.open);
+        let asks = app.drain_requests();
+        let ask = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::BrowseChannels { .. }))
+            .expect("channel browser request");
+        assert!(matches!(
+            &ask.request,
+            Request::BrowseChannels { space: s, query, cursor: None, limit }
+                if *s == space && query.is_empty() && *limit == ui::browse::BROWSE_LIMIT
+        ));
+        assert!(matches!(
+            &ask.tag,
+            Tag::BrowseChannels { space: s, append: false, .. } if *s == space
+        ));
+
+        let (mut refused, _) = app_browsing_space(Network::Discord, false);
+        refused.update(Msg::Key(key_event(KeyCode::Char('b'), KeyModifiers::NONE)), now);
+        assert!(!refused.browse.open);
+        assert!(refused
+            .notice
+            .as_deref()
+            .is_some_and(|words| words.contains("can't browse channels")));
+        assert!(refused
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::BrowseChannels { .. })));
+    }
+
+    #[test]
+    fn channel_browser_filters_by_query_and_pages_with_its_cursor() {
+        let now = Instant::now();
+        let (mut app, space) = app_browsing_space(Network::Slack, true);
+        let account = app.accounts[0].key.clone();
+        ui::browse::open(&mut app, now);
+        let asks = app.drain_requests();
+        let tag = asks
+            .iter()
+            .find(|ask| matches!(ask.tag, Tag::BrowseChannels { .. }))
+            .unwrap()
+            .tag
+            .clone();
+        let old_epoch = app.browse.epoch;
+        app.update(
+            Msg::Answer {
+                tag: tag.clone(),
+                result: Ok(Box::new(Response::BrowsedChannels {
+                    channels: vec![browsed(&account, "c0", "#old", true)],
+                    cursor: None,
+                })),
+            },
+            now,
+        );
+        assert_eq!(app.browse.channels.len(), 1);
+
+        // Typing in the filter asks chatd with the query and ignores the old epoch.
+        app.update(Msg::Key(key_event(KeyCode::Char('g'), KeyModifiers::NONE)), now);
+        assert_eq!(app.browse.query, "g");
+        let asks = app.drain_requests();
+        let query_ask = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::BrowseChannels { .. }))
+            .expect("filtered request");
+        assert!(matches!(
+            &query_ask.request,
+            Request::BrowseChannels { space: s, query, cursor: None, .. }
+                if *s == space && query == "g"
+        ));
+        let query_tag = query_ask.tag.clone();
+        assert!(matches!(
+            &query_tag,
+            Tag::BrowseChannels { epoch, append: false, .. } if *epoch > old_epoch
+        ));
+        app.update(
+            Msg::Answer {
+                tag,
+                result: Ok(Box::new(Response::BrowsedChannels {
+                    channels: vec![browsed(&account, "stale", "#stale", true)],
+                    cursor: None,
+                })),
+            },
+            now,
+        );
+        assert!(app.browse.channels.is_empty());
+        let channels = vec![
+            browsed(&account, "g0", "#g0", true),
+            browsed(&account, "g1", "#g1", false),
+            browsed(&account, "g2", "#g2", true),
+            browsed(&account, "g3", "#g3", false),
+        ];
+        app.update(
+            Msg::Answer {
+                tag: query_tag,
+                result: Ok(Box::new(Response::BrowsedChannels {
+                    channels,
+                    cursor: Some("20".into()),
+                })),
+            },
+            now,
+        );
+        assert_eq!(app.browse.channels.len(), 4);
+        let _ = app.drain_requests();
+        for _ in 0..3 {
+            app.update(Msg::Key(key_event(KeyCode::Down, KeyModifiers::NONE)), now);
+        }
+        let asks = app.drain_requests();
+        let more = asks
+            .iter()
+            .find(|ask| matches!(ask.request, Request::BrowseChannels { cursor: Some(_), .. }))
+            .expect("next channel page");
+        assert!(matches!(
+            &more.request,
+            Request::BrowseChannels { space: s, query, cursor: Some(cursor), .. }
+                if *s == space && query == "g" && cursor == "20"
+        ));
+        assert!(matches!(
+            &more.tag,
+            Tag::BrowseChannels { append: true, epoch, .. } if *epoch == app.browse.epoch
+        ));
+        let more_tag = more.tag.clone();
+        app.update(
+            Msg::Answer {
+                tag: more_tag,
+                result: Ok(Box::new(Response::BrowsedChannels {
+                    channels: vec![
+                        browsed(&account, "g3", "#g3", false),
+                        browsed(&account, "g4", "#g4", true),
+                    ],
+                    cursor: None,
+                })),
+            },
+            now,
+        );
+        assert_eq!(app.browse.channels.len(), 5);
+        assert_eq!(app.browse.channels[4].name, "#g4");
+    }
+
+    #[test]
+    fn joined_channel_opens_directly_and_unjoined_opens_a_read_only_preview() {
+        let now = Instant::now();
+        let (mut app, _space) = app_browsing_space(Network::Slack, true);
+        let account = app.accounts[0].key.clone();
+        let joined = browsed(&account, "general", "#general", true);
+        let unjoined = browsed(&account, "random", "#random", false);
+        let load = |app: &mut App| {
+            ui::browse::open(app, now);
+            let asks = app.drain_requests();
+            let tag = asks
+                .iter()
+                .find(|ask| matches!(ask.tag, Tag::BrowseChannels { .. }))
+                .unwrap()
+                .tag
+                .clone();
+            app.update(
+                Msg::Answer {
+                    tag,
+                    result: Ok(Box::new(Response::BrowsedChannels {
+                        channels: vec![joined.clone(), unjoined.clone()],
+                        cursor: None,
+                    })),
+                },
+                now,
+            );
+            let _ = app.drain_requests();
+        };
+
+        load(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert!(!app.browse.open);
+        assert_eq!(app.open.as_ref().unwrap().key, joined.key);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Messages { conversation, .. } if *conversation == joined.key
+        )));
+        assert!(asks.iter().all(|ask| !matches!(
+            ask.request,
+            Request::PreviewChannel { .. } | Request::Join { .. }
+        )));
+
+        load(&mut app);
+        app.update(Msg::Key(key_event(KeyCode::Down, KeyModifiers::NONE)), now);
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::PreviewChannel { conversation } if *conversation == unjoined.key
+        )));
+        assert!(asks.iter().all(|ask| !matches!(
+            ask.request,
+            Request::Messages { .. } | Request::Join { .. } | Request::MarkRead { .. }
+        )));
+        let mut preview_row = Conversation::new(
+            unjoined.key.clone(),
+            ConversationKind::Channel,
+            "#random",
+        );
+        preview_row.joined = false;
+        preview_row.read_only = true;
+        app.update(
+            Msg::Answer {
+                tag: Tag::PreviewChannel {
+                    key: unjoined.key.clone(),
+                },
+                result: Ok(Box::new(Response::Conversation {
+                    conversation: preview_row,
+                })),
+            },
+            now,
+        );
+        assert!(app.open.as_ref().is_some_and(|pane| !pane.row.joined));
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Messages { conversation, .. } if *conversation == unjoined.key
+        )));
+        app.update(
+            Msg::Answer {
+                tag: Tag::MessagesNewest {
+                    key: unjoined.key.clone(),
+                },
+                result: Ok(Box::new(Response::Messages {
+                    conversation: unjoined.key.clone(),
+                    messages: vec![Message::plain("m1", "Ada", "hello", 1, false)],
+                    last_read: None,
+                    older: false,
+                    newer: false,
+                })),
+            },
+            now,
+        );
+        let asks = app.drain_requests();
+        assert!(asks
+            .iter()
+            .all(|ask| !matches!(ask.tag, Tag::MarkRead { .. })));
+        {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, &app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let width = usize::from(buffer.area.width);
+            let screen: String = buffer
+                .content()
+                .chunks(width)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(screen.contains("Previewing #random"), "{screen}");
+            assert!(screen.contains("read-only"), "{screen}");
+            assert!(screen.contains("Press J to join"), "{screen}");
+        }
+
+        // The composer cannot be focused or sent to while previewing.
+        app.update(Msg::Key(key_event(KeyCode::Char('i'), KeyModifiers::NONE)), now);
+        assert!(!app.composer.focused);
+        assert!(app.notice.as_deref().is_some_and(|words| words.contains("Preview only")));
+        app.update(Msg::Key(key_event(KeyCode::Char('i'), KeyModifiers::NONE)), now);
+        app.update(Msg::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)), now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().all(|ask| !matches!(
+            ask.request,
+            Request::Send { .. } | Request::Typing { .. } | Request::Join { .. }
+        )));
+        assert!(!app.browse.open);
+
+        // J asks first; Esc cancels without a Join, and y sends Join.
+        app.update(Msg::Key(key_event(KeyCode::Char('J'), KeyModifiers::NONE)), now);
+        assert!(app.composer.has_confirm());
+        {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, &app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let width = usize::from(buffer.area.width);
+            let screen: String = buffer
+                .content()
+                .chunks(width)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(screen.contains("Join this channel?"), "{screen}");
+        }
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Join { .. })));
+        app.update(Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)), now);
+        assert!(!app.composer.has_confirm());
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Join { .. })));
+        app.update(Msg::Key(key_event(KeyCode::Char('J'), KeyModifiers::NONE)), now);
+        app.update(Msg::Key(key_event(KeyCode::Char('y'), KeyModifiers::NONE)), now);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            &ask.request,
+            Request::Join { conversation } if *conversation == unjoined.key
+        )));
+        assert!(asks.iter().all(|ask| !matches!(ask.request, Request::Send { .. })));
+        let mut joined_row = Conversation::new(
+            unjoined.key.clone(),
+            ConversationKind::Channel,
+            "#random",
+        );
+        joined_row.joined = true;
+        app.update(
+            Msg::Answer {
+                tag: Tag::Join {
+                    conversation: unjoined.key.clone(),
+                },
+                result: Ok(Box::new(Response::Conversation {
+                    conversation: joined_row,
+                })),
+            },
+            now,
+        );
+        assert!(app.open.as_ref().is_some_and(|pane| pane.row.joined));
+        app.update(Msg::Key(key_event(KeyCode::Char('i'), KeyModifiers::NONE)), now);
+        assert!(app.composer.focused);
+    }
+
+    #[test]
+    fn status_hints_name_the_browsing_views_and_channel_browser() {
+        let app = App::new(160, 30);
+        let (hint, _) = ui::right_words(&app);
+        assert!(hint.contains("n home"), "{hint}");
+        assert!(hint.contains("f folders"), "{hint}");
+        assert!(hint.contains("s spaces"), "{hint}");
+        assert!(hint.contains("b channels"), "{hint}");
+        let mut app = App::new(160, 30);
+        app.nav.view = ui::sidebar::View::Spaces {
+            network: Network::Slack,
+            folder: None,
+        };
+        let (hint, _) = ui::right_words(&app);
+        assert!(hint.contains("Esc back"), "{hint}");
+        assert!(hint.contains("b channels"), "{hint}");
     }
 
     #[test]

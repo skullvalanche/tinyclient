@@ -41,6 +41,12 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     ShowNetwork(Option<Network>),
+    BrowseHome,
+    BrowseFolders,
+    BrowseSpaces,
+    BrowseThreads,
+    BrowseChannels,
+    ToggleInboxFilter,
     NextUnread,
     SearchMessages,
     Quit,
@@ -61,6 +67,42 @@ pub const COMMANDS: &[CommandSpec] = &[
         label: "Show all networks",
         keywords: "network filter inbox all",
         command: Command::ShowNetwork(None),
+    },
+    CommandSpec {
+        id: "browse-home",
+        label: "Browse Home",
+        keywords: "home network channels browse all",
+        command: Command::BrowseHome,
+    },
+    CommandSpec {
+        id: "browse-folders",
+        label: "Browse Folders",
+        keywords: "folders browse channels",
+        command: Command::BrowseFolders,
+    },
+    CommandSpec {
+        id: "browse-spaces",
+        label: "Browse Spaces",
+        keywords: "spaces servers browse channels",
+        command: Command::BrowseSpaces,
+    },
+    CommandSpec {
+        id: "browse-threads",
+        label: "Browse Threads",
+        keywords: "threads browse space",
+        command: Command::BrowseThreads,
+    },
+    CommandSpec {
+        id: "browse-channels",
+        label: "Browse channels",
+        keywords: "channels browse public unjoined space all",
+        command: Command::BrowseChannels,
+    },
+    CommandSpec {
+        id: "toggle-unread",
+        label: "Toggle Unread filter",
+        keywords: "inbox unread all filter toggle",
+        command: Command::ToggleInboxFilter,
     },
     CommandSpec {
         id: "next-unread",
@@ -615,6 +657,36 @@ fn pick(app: &mut App, now: Instant) -> bool {
             Command::ShowNetwork(network) => {
                 let _ = app.set_inbox_filter(network, now);
                 close(app);
+                true
+            }
+            Command::BrowseHome => {
+                close(app);
+                let _ = app.nav_browse_home(now);
+                true
+            }
+            Command::BrowseFolders => {
+                close(app);
+                let _ = app.nav_browse_folders(now);
+                true
+            }
+            Command::BrowseSpaces => {
+                close(app);
+                let _ = app.nav_browse_spaces(now);
+                true
+            }
+            Command::BrowseThreads => {
+                close(app);
+                let _ = app.nav_browse_threads(now);
+                true
+            }
+            Command::BrowseChannels => {
+                close(app);
+                let _ = crate::ui::browse::open(app, now);
+                true
+            }
+            Command::ToggleInboxFilter => {
+                close(app);
+                let _ = app.toggle_inbox_filter(now);
                 true
             }
             Command::NextUnread => {
@@ -1520,6 +1592,12 @@ mod tests {
                 "Show all networks",
                 "Show Discord (1)",
                 "Show Slack (2)",
+                "Browse Home",
+                "Browse Folders",
+                "Browse Spaces",
+                "Browse Threads",
+                "Browse channels",
+                "Toggle Unread filter",
                 "Jump to next unread",
                 "Search messages",
                 "Quit",
@@ -1555,6 +1633,70 @@ mod tests {
                 if command.command == Command::SearchMessages
                     && command.label == "Search messages for “budget”"
         ));
+    }
+
+    #[test]
+    fn palette_view_filter_and_channel_commands_are_wired() {
+        let now = Instant::now();
+        let mut app = App::new(100, 30);
+        app.connection = crate::app::Connection::Live { started: 1 };
+        let mut slack = account(Network::Slack);
+        slack.can.browse_channels = true;
+        app.accounts = vec![slack];
+        let _ = app.drain_requests();
+
+        open_palette(&mut app, now);
+        let _ = app.drain_requests();
+        select_label(&mut app, "Browse Spaces");
+        app.update(Msg::Key(key(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert!(matches!(
+            app.nav.view,
+            crate::ui::sidebar::View::Spaces { network: Network::Slack, .. }
+        ));
+        assert!(app
+            .drain_requests()
+            .iter()
+            .any(|ask| matches!(ask.request, Request::Spaces { network: Some(Network::Slack) })));
+
+        open_palette(&mut app, now);
+        let _ = app.drain_requests();
+        select_label(&mut app, "Browse Home");
+        app.update(Msg::Key(key(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert!(matches!(
+            app.nav.view,
+            crate::ui::sidebar::View::Home { network: Network::Slack, .. }
+        ));
+
+        open_palette(&mut app, now);
+        let _ = app.drain_requests();
+        select_label(&mut app, "Browse Folders");
+        app.update(Msg::Key(key(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert!(matches!(
+            app.nav.view,
+            crate::ui::sidebar::View::Folders { network: Network::Slack }
+        ));
+
+        // Toggle Unread and Browse channels from a Space tree.
+        open_palette(&mut app, now);
+        let _ = app.drain_requests();
+        select_label(&mut app, "Toggle Unread filter");
+        app.update(Msg::Key(key(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert_eq!(app.inbox.filter, protocol::InboxFilter::Unread);
+
+        let space = Key::new(&app.accounts[0].key, "s1");
+        app.nav.view = crate::ui::sidebar::View::Tree {
+            space: space.clone(),
+            name: "Driftwood".into(),
+        };
+        open_palette(&mut app, now);
+        let _ = app.drain_requests();
+        select_label(&mut app, "Browse channels");
+        app.update(Msg::Key(key(KeyCode::Enter, KeyModifiers::NONE)), now);
+        assert!(app.browse.open);
+        assert!(app.drain_requests().iter().any(|ask| matches!(
+            &ask.request,
+            Request::BrowseChannels { space: s, .. } if *s == space
+        )));
     }
 
     #[test]

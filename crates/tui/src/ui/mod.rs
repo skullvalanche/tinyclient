@@ -4,6 +4,7 @@
 //! sit below it, and the status line runs along the bottom. Each pane lives in its own file so
 //! Phase 2 tasks can grow it without touching the others.
 
+pub mod browse;
 pub mod composer;
 pub mod messages;
 pub mod open;
@@ -207,6 +208,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     picker::draw(frame, app, area);
     search::draw(frame, app);
     open::draw(frame, app, area);
+    browse::draw(frame, app);
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
@@ -278,7 +280,7 @@ fn keychain_words(keychain: &Keychain) -> Option<String> {
     None
 }
 
-fn right_words(app: &App) -> (String, Style) {
+pub(crate) fn right_words(app: &App) -> (String, Style) {
     if app.picker.is_open() {
         return (
             app.picker.hint().to_owned(),
@@ -289,11 +291,21 @@ fn right_words(app: &App) -> (String, Style) {
         return (line, Style::default().fg(Color::Cyan));
     }
     let hint = match app.key_context() {
+        KeyContext::Inbox if !app.nav.is_inbox() => {
+            "j/k move  Enter open  Esc back  i Inbox  n home  f folders  s spaces  b channels  t threads  q quit"
+        }
         KeyContext::Inbox => {
-            "j/k move  Enter open  Ctrl+K  u unread  n home  f folders  s spaces  Option+1-9 filter  Option+0 all  r retry  q quit"
+            "j/k move  Enter open  n home  f folders  s spaces  b channels  u unread  Ctrl+K  Option+1-9 filter  Option+0 all  r retry  q quit"
         }
         KeyContext::Conversation if app.effective_focus_pane() == crate::app::FocusPane::Thread => {
             "j/k scroll  Ctrl+T conversation  Ctrl+K  Ctrl+O emoji  i write  Esc close thread  q quit"
+        }
+        KeyContext::Conversation
+            if app
+                .active_pane()
+                .is_some_and(|pane| !pane.row.joined) =>
+        {
+            "preview (read-only)  J join  Ctrl+K palette  Esc back  q quit"
         }
         KeyContext::Conversation => {
             "j/k scroll  Ctrl+K  Ctrl+O emoji  Option+1-9 filter  Option+0 all  i write  Esc back  T thread  Ctrl+T switch  q quit"

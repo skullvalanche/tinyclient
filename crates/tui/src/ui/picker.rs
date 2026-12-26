@@ -2224,6 +2224,10 @@ pub fn open_for_reactions(app: &mut App) -> bool {
             app.notice = Some("Messages are still loading.".to_owned());
             return false;
         }
+        if !open.row.joined {
+            app.notice = Some("Preview only — join this channel before reacting.".to_owned());
+            return false;
+        }
         let key = open.key.clone();
         let display = crate::ui::messages::display_messages(open);
         let selectable_indices: Vec<usize> = display
@@ -2313,6 +2317,10 @@ pub fn open_for_composer(app: &mut App) -> bool {
         app.notice = Some("Open a conversation first.".to_owned());
         return false;
     };
+    if !open.row.joined {
+        app.notice = Some("Preview only — join this channel before writing.".to_owned());
+        return false;
+    }
     let key = open.key.clone();
     let account = key.account();
     let capabilities = app
@@ -2362,6 +2370,10 @@ pub fn apply_reaction_choice(app: &mut App, message_id: &str, picked: Picked) ->
     let Some(open) = app.active_pane() else {
         return false;
     };
+    if !open.row.joined {
+        app.notice = Some("Preview only — join this channel before reacting.".to_owned());
+        return true;
+    }
     let conversation = open.key.clone();
     let display = crate::ui::messages::display_messages(open);
     let Some(message) = display

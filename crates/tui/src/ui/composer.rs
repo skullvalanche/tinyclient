@@ -147,6 +147,10 @@ enum Confirm {
         pick: Pick,
         label: String,
     },
+    Join {
+        conversation: Key,
+        label: String,
+    },
 }
 
 #[derive(Debug)]
@@ -479,6 +483,42 @@ impl App {
             .map_or(Link::SignedOut, |account| account.link)
     }
 
+    pub(crate) fn is_preview(&self, key: &Key) -> bool {
+        self.pane_for_key(key)
+            .is_some_and(|pane| !pane.row.joined)
+    }
+
+    pub(crate) fn ask_join_channel(&mut self, _now: Instant) -> bool {
+        let Some(key) = self.ensure_composer_key() else {
+            return false;
+        };
+        let Some(pane) = self.pane_for_key(&key) else {
+            return false;
+        };
+        if pane.row.joined {
+            self.notice = Some("You are already in this channel.".to_owned());
+            return true;
+        }
+        let title = if pane.row.title.trim().is_empty() {
+            pane.row.key.id.clone()
+        } else {
+            pane.row.title.clone()
+        };
+        if !self.account_capabilities(&key).browse_channels {
+            self.notice = Some(format!(
+                "{} can't join channels from here.",
+                key.network.label()
+            ));
+            return true;
+        }
+        self.composer.confirm = Some(Confirm::Join {
+            conversation: key,
+            label: format!("Join {title}? You will start receiving its messages."),
+        });
+        self.notice = None;
+        true
+    }
+
     /// Follows a reply, edit or pending reply target to its settled message id after a merge.
     pub(crate) fn composer_remap_targets(&mut self, key: &Key, replaced: &HashMap<String, String>) {
         if let Some(entry) = self.composer.entries.get_mut(key) {
@@ -538,6 +578,11 @@ impl App {
         let Some(key) = self.ensure_composer_key() else {
             return false;
         };
+        if self.is_preview(&key) {
+            self.composer.focused = false;
+            self.notice = Some("Preview only — join this channel before writing.".to_owned());
+            return true;
+        }
         self.composer.focused = true;
         self.recompute_completion(&key);
         true
@@ -550,6 +595,9 @@ impl App {
         let Some(key) = self.ensure_composer_key() else {
             return false;
         };
+        if self.is_preview(&key) {
+            return false;
+        }
         let old_text = match self.composer.entries.get(&key) {
             Some(entry) => entry.editor.text().to_owned(),
             None => return false,
@@ -579,6 +627,10 @@ impl App {
         let Some(key) = self.ensure_composer_key() else {
             return false;
         };
+        if self.is_preview(&key) {
+            self.notice = Some("Preview only — join this channel before writing.".to_owned());
+            return true;
+        }
         match picked {
             crate::ui::picker::Picked::Emoji(text) => {
                 self.insert_picked_text(&key, &text, None, now)
@@ -722,6 +774,18 @@ impl App {
                     },
                 );
             }
+            Confirm::Join {
+                conversation,
+                ..
+            } => {
+                self.status_note = Some("Joining channel…".to_owned());
+                self.ask(
+                    Tag::Join {
+                        conversation: conversation.clone(),
+                    },
+                    Request::Join { conversation },
+                );
+            }
             Confirm::Pick {
                 conversation,
                 pick,
@@ -731,6 +795,10 @@ impl App {
                     .active_key()
                     .is_some_and(|key| key == conversation)
                 {
+                    return true;
+                }
+                if self.is_preview(&conversation) {
+                    self.notice = Some("Preview only — join this channel before sending.".to_owned());
                     return true;
                 }
                 let reply_to = self
@@ -765,6 +833,10 @@ impl App {
         let Some(key) = self.ensure_composer_key() else {
             return false;
         };
+        if self.is_preview(&key) {
+            self.notice = Some("Preview only — join this channel before replying.".to_owned());
+            return true;
+        }
         let Some(message) = self.selected_message().cloned() else {
             self.notice = Some("Select a message to reply to.".to_owned());
             return true;
@@ -797,6 +869,10 @@ impl App {
         let Some(key) = self.ensure_composer_key() else {
             return false;
         };
+        if self.is_preview(&key) {
+            self.notice = Some("Preview only — join this channel before editing.".to_owned());
+            return true;
+        }
         let Some(message) = self.selected_message().cloned() else {
             self.notice = Some("Select one of your own sent messages to edit.".to_owned());
             return true;
@@ -866,6 +942,10 @@ impl App {
         let Some(key) = self.ensure_composer_key() else {
             return false;
         };
+        if self.is_preview(&key) {
+            self.notice = Some("Preview only — join this channel before deleting.".to_owned());
+            return true;
+        }
         let Some(message) = self.selected_message().cloned() else {
             self.notice = Some("Select a message first.".to_owned());
             return true;
@@ -906,6 +986,10 @@ impl App {
         let Some(key) = self.ensure_composer_key() else {
             return false;
         };
+        if self.is_preview(&key) {
+            self.notice = Some("Preview only — join this channel before sending.".to_owned());
+            return true;
+        }
         let failed = self
             .selected_message()
             .filter(|message| matches!(message.state, SendState::Failed { .. }))
@@ -947,6 +1031,15 @@ impl App {
         };
         if !self.composer.focused {
             return false;
+        }
+        if self.is_preview(&key) {
+            if action == ComposerAction::Cancel {
+                self.composer.focused = false;
+            } else {
+                self.notice =
+                    Some("Preview only — join this channel before writing.".to_owned());
+            }
+            return true;
         }
         match action {
             ComposerAction::Cancel => return self.cancel_composer(&key, now),
@@ -1174,7 +1267,7 @@ impl App {
     }
 
     fn send_typing_if_due(&mut self, key: &Key, now: Instant) {
-        if self.account_link(key) != Link::Connected {
+        if self.account_link(key) != Link::Connected || self.is_preview(key) {
             return;
         }
         let interval = typing_interval(key.network);
@@ -1482,6 +1575,10 @@ impl App {
         let Some(key) = self.ensure_composer_key() else {
             return false;
         };
+        if self.is_preview(&key) {
+            self.notice = Some("Preview only — join this channel before sending.".to_owned());
+            return true;
+        }
         let (is_editing, pending, field, reply, tokens) = match self.composer.entries.get(&key) {
             Some(entry) => (
                 entry.edit.is_some(),
@@ -1541,6 +1638,10 @@ impl App {
         let Some(key) = self.ensure_composer_key() else {
             return false;
         };
+        if self.is_preview(&key) {
+            self.notice = Some("Preview only — join this channel before editing.".to_owned());
+            return true;
+        }
         let (pending, edit) = match self.composer.entries.get(&key) {
             Some(entry) => match &entry.edit {
                 Some(edit) => (edit.pending, Some(edit)),
@@ -1743,13 +1844,19 @@ fn draw_block(app: &App, area: Rect, key: Option<&Key>, thread: bool) -> Block<'
     };
     let name = if thread { "Thread composer" } else { "Composer" };
     let focused = app.composer.is_focused_for(key);
+    let preview = !thread && pane.is_some_and(|pane| !pane.row.joined);
     let title = format!(
-        " {}{name} · {conversation} ",
-        if focused { "[focused] " } else { "" }
+        " {}{name} · {conversation}{} ",
+        if focused { "[focused] " } else { "" },
+        if preview { " · read-only" } else { "" }
     );
     let title = text::truncate(&title, usize::from(area.width).saturating_sub(2).max(1));
     let account = text::truncate(
-        &format!(" Sending as {} ", account_label(app, key)),
+        &if preview {
+            " Preview ".to_owned()
+        } else {
+            format!(" Sending as {} ", account_label(app, key))
+        },
         usize::from(area.width).saturating_sub(2).max(1),
     );
     Block::bordered().title(title).title_bottom(account)
@@ -1769,7 +1876,8 @@ fn confirm_conversation(confirm: &Confirm) -> &Key {
     match confirm {
         Confirm::Delete { conversation, .. }
         | Confirm::Discard { conversation, .. }
-        | Confirm::Pick { conversation, .. } => conversation,
+        | Confirm::Pick { conversation, .. }
+        | Confirm::Join { conversation, .. } => conversation,
     }
 }
 
@@ -1801,6 +1909,10 @@ fn draw_for(frame: &mut Frame, app: &App, area: Rect, key: Option<Key>, thread: 
         if let Some(confirm) = &app.composer.confirm {
             draw_confirm(frame, confirm, inner);
         }
+        return;
+    }
+    if !pane.row.joined {
+        draw_read_only(frame, app, pane, inner);
         return;
     }
     let Some(entry) = app.composer.entries.get(&key) else {
@@ -1842,6 +1954,7 @@ fn draw_confirm(frame: &mut Frame, confirm: &Confirm, inner: Rect) {
             "Send this? It is not sent until you confirm.",
             label.as_str(),
         ),
+        Confirm::Join { label, .. } => ("Join this channel?", label.as_str()),
     };
     let lines = vec![
         Line::from(Span::styled(
@@ -1857,6 +1970,35 @@ fn draw_confirm(frame: &mut Frame, confirm: &Confirm, inner: Rect) {
         Line::from(Span::styled(
             text::truncate("Press y or Enter to confirm, n or Esc to cancel.", width),
             Style::default().fg(Color::Gray),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_read_only(frame: &mut Frame, app: &App, open: &OpenConversation, inner: Rect) {
+    let width = usize::from(inner.width);
+    let title = if open.row.title.trim().is_empty() {
+        open.key.id.as_str()
+    } else {
+        open.row.title.as_str()
+    };
+    let can_join = app.account_capabilities(&open.key).browse_channels;
+    let hint = if can_join {
+        "Press J to join this channel — you will be asked to confirm."
+    } else {
+        "Joining is not available here."
+    };
+    let lines = vec![
+        Line::from(Span::styled(
+            text::truncate(
+                &format!("Previewing {title} — read-only, nothing is marked read."),
+                width,
+            ),
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(Span::styled(
+            text::truncate(hint, width),
+            Style::default().fg(Color::DarkGray),
         )),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
