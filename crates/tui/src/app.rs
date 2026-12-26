@@ -349,6 +349,8 @@ pub struct App {
     pub quit: bool,
     pub media: MediaState,
     pub show_spoilers: bool,
+    /// Networks are drawn as logos from a Nerd Font rather than as shapes.
+    pub nerd_icons: bool,
     pub open_chooser: Option<open::Chooser>,
     pub browse: ui::browse::Browser,
     launcher: Box<dyn open::Launcher>,
@@ -389,6 +391,7 @@ impl App {
             quit: false,
             media: MediaState::default(),
             show_spoilers: false,
+            nerd_icons: false,
             open_chooser: None,
             browse: ui::browse::Browser::default(),
             launcher: default_launcher(),
@@ -549,12 +552,6 @@ impl App {
             .enumerate()
             .map(|(index, network)| (network, index + 1))
             .collect()
-    }
-
-    pub fn network_number(&self, network: Network) -> Option<usize> {
-        self.numbered_networks()
-            .into_iter()
-            .find_map(|(known, number)| (known == network).then_some(number))
     }
 
     pub fn network_for_number(&self, number: u8) -> Option<Network> {
@@ -5294,7 +5291,6 @@ mod tests {
         };
         let row = panes.bar.y;
         let discord = col_for(&app, ui::sidebar::FilterTarget::Network(Network::Discord));
-        let all = col_for(&app, ui::sidebar::FilterTarget::All);
         let _ = app.drain_requests();
         app.update(click_msg(discord, row), now);
         assert_eq!(app.inbox.network, Some(Network::Discord));

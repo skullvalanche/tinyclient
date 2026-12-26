@@ -2069,8 +2069,13 @@ fn draw_unfocused(
             )));
         }
     } else {
+        let words = if open.loaded {
+            "No messages yet."
+        } else {
+            "Loading messages…"
+        };
         lines.push(Line::from(Span::styled(
-            text::truncate("No messages yet.", width),
+            text::truncate(words, width),
             Style::default().fg(Color::DarkGray),
         )));
     }

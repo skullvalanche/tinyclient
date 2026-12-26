@@ -6,6 +6,7 @@
 //! pane shows one list at a time; `Esc` goes back up the stack, and opening a conversation (a
 //! thread or a forum topic included) shows its messages in place of the message pane.
 
+use crate::icons;
 use crate::app::{App, Connection, Tag};
 use crate::text;
 use protocol::{
@@ -354,7 +355,8 @@ pub enum FilterTarget {
 #[derive(Debug, Clone)]
 struct BarEntry {
     target: FilterTarget,
-    number: usize,
+    /// The network's shape or logo, or the whole label of the `All` entry.
+    mark: &'static str,
     name: &'static str,
     unread: bool,
     active: bool,
@@ -365,15 +367,15 @@ struct BarEntry {
 fn bar_entries(app: &App) -> Vec<BarEntry> {
     let mut entries = vec![BarEntry {
         target: FilterTarget::All,
-        number: 0,
-        name: "All",
+        mark: "All",
+        name: "",
         unread: false,
         active: app.inbox.network.is_none(),
         emphasised: false,
         link: None,
     }];
     let emphasised = emphasised_network(app);
-    for (network, number) in app.numbered_networks() {
+    for (network, _) in app.numbered_networks() {
         let accounts: Vec<&AccountStatus> = app
             .accounts
             .iter()
@@ -389,7 +391,7 @@ fn bar_entries(app: &App) -> Vec<BarEntry> {
             .any(|account| account.unread || account.attention > 0);
         entries.push(BarEntry {
             target: FilterTarget::Network(network),
-            number,
+            mark: icons::mark(network, app.nerd_icons),
             name: network.label(),
             unread,
             active: app.inbox.network == Some(network),
@@ -401,10 +403,12 @@ fn bar_entries(app: &App) -> Vec<BarEntry> {
 }
 
 fn bar_entry_style(entry: &BarEntry) -> Style {
-    let mut style = match entry.link {
-        Some(Link::Connected) => Style::default().fg(Color::Green),
-        Some(Link::Offline | Link::Expired | Link::SignedOut) => Style::default().fg(Color::Red),
-        None => Style::default().fg(Color::Gray),
+    let mut style = match (entry.target, entry.link) {
+        (_, Some(Link::Offline | Link::Expired | Link::SignedOut)) => {
+            Style::default().fg(Color::Red)
+        }
+        (FilterTarget::Network(network), _) => Style::default().fg(icons::color(network)),
+        (FilterTarget::All, _) => Style::default().fg(Color::Gray),
     };
     if entry.emphasised {
         style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
@@ -415,25 +419,34 @@ fn bar_entry_style(entry: &BarEntry) -> Style {
     style
 }
 
+fn down(entry: &BarEntry) -> bool {
+    matches!(entry.link, Some(Link::Offline | Link::Expired | Link::SignedOut))
+}
+
 fn bar_entry_width(entry: &BarEntry, name_width: Option<usize>, compact: bool) -> usize {
-    let number = entry.number.to_string().len();
+    let mark = text::display_width(entry.mark) + if down(entry) { 2 } else { 0 };
     let bullet = if entry.unread {
         if compact { 1 } else { 2 }
     } else {
         0
     };
     let brackets = if entry.active { 2 } else { 0 };
-    let name = name_width.map_or(0, |width| if width == 0 { 0 } else { width + 1 });
-    number + bullet + brackets + name
+    let name = name_width
+        .map(|width| width.min(text::display_width(entry.name)))
+        .map_or(0, |width| if width == 0 { 0 } else { width + 1 });
+    mark + bullet + brackets + name
 }
 
 fn bar_entry_text(entry: &BarEntry, name: Option<&str>, compact: bool) -> String {
-    let mut inner = entry.number.to_string();
+    let mut inner = entry.mark.to_owned();
     if let Some(name) = name {
         if !name.is_empty() {
             inner.push(' ');
             inner.push_str(name);
         }
+    }
+    if down(entry) {
+        inner.push_str(" ⚠");
     }
     if entry.unread {
         if compact {
@@ -536,7 +549,9 @@ fn bar_cells(app: &App, area: Rect) -> Vec<BarCell> {
     } else {
         let fixed_total: usize = entries
             .iter()
-            .map(|entry| bar_entry_width(entry, Some(1), false) - 1)
+            .map(|entry| {
+                bar_entry_width(entry, Some(1), false) - text::display_width(entry.name).min(1)
+            })
             .sum::<usize>()
             + gaps;
         if width >= fixed_total + count {
@@ -639,10 +654,7 @@ pub fn bar_at(app: &App, area: Rect, col: u16, row: u16) -> Option<FilterTarget>
 
 pub fn inbox_title(app: &App) -> String {
     match app.inbox.network {
-        Some(network) => match app.network_number(network) {
-            Some(number) => format!(" Inbox · {number} {} ", network.label()),
-            None => format!(" Inbox · {} ", network.label()),
-        },
+        Some(network) => format!(" Inbox{} ", network_suffix(app, network)),
         None => " Inbox ".to_owned(),
     }
 }
@@ -724,10 +736,7 @@ pub fn inbox_filter_at(
 }
 
 fn network_suffix(app: &App, network: Network) -> String {
-    match app.network_number(network) {
-        Some(number) => format!(" · {number} {}", network.label()),
-        None => format!(" · {}", network.label()),
-    }
+    format!(" · {} {}", icons::mark(network, app.nerd_icons), network.label())
 }
 
 fn view_title(app: &App) -> String {
@@ -869,8 +878,7 @@ fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
 fn inbox_row_line(app: &App, row: &InboxRow, width: usize) -> Line<'static> {
     match row {
         InboxRow::Conversation(conversation) => {
-            let number = app.network_number(conversation.key.network);
-            inbox_line(conversation, number, width)
+            inbox_line(conversation, Some(network_mark(app, conversation.key.network)), width)
         }
         InboxRow::App(conversation) => {
             let words = inbox_line(conversation, None, width.saturating_sub(2)).to_string();
@@ -938,7 +946,15 @@ fn inbox_row_style(app: &App, row: &InboxRow, selected: bool) -> Style {
 
 
 
-fn inbox_line(conversation: &Conversation, number: Option<usize>, width: usize) -> Line<'static> {
+fn network_mark(app: &App, network: Network) -> (&'static str, Color) {
+    (icons::mark(network, app.nerd_icons), icons::color(network))
+}
+
+fn inbox_line(
+    conversation: &Conversation,
+    mark: Option<(&'static str, Color)>,
+    width: usize,
+) -> Line<'static> {
     let badge = match conversation.badge() {
         Badge::None => String::new(),
         Badge::Dot => "• ".to_owned(),
@@ -949,13 +965,20 @@ fn inbox_line(conversation: &Conversation, number: Option<usize>, width: usize) 
     } else {
         conversation.title.as_str()
     };
-    let number = number.map_or_else(String::new, |number| format!("{number} "));
-    let mut words = format!("{number}{badge}{title}");
+    let mut words = format!("{badge}{title}");
     if !conversation.preview.is_empty() {
         words.push_str(" — ");
         words.push_str(&conversation.preview);
     }
-    Line::from(text::truncate(&words, width))
+    let Some((mark, color)) = mark else {
+        return Line::from(text::truncate(&words, width));
+    };
+    let lead = text::display_width(mark) + 1;
+    Line::from(vec![
+        Span::styled(mark, Style::default().fg(color)),
+        Span::raw(" "),
+        Span::raw(text::truncate(&words, width.saturating_sub(lead))),
+    ])
 }
 
 fn folder_name(folder: &Folder, spaces: &[Space]) -> String {
@@ -2559,11 +2582,11 @@ mod tests {
     #[test]
     fn inbox_line_shows_number_badge_title_and_preview() {
         let conversation = row("Yusuf Demirci", 3, "hello there");
-        let line = inbox_line(&conversation, Some(1), 80);
-        assert_eq!(line.to_string(), "1 3 Yusuf Demirci — hello there");
+        let line = inbox_line(&conversation, Some(("▲", Color::Reset)), 80);
+        assert_eq!(line.to_string(), "▲ 3 Yusuf Demirci — hello there");
         assert_eq!(
-            inbox_line(&conversation, Some(1), 10).to_string(),
-            "1 3 Yusuf…"
+            inbox_line(&conversation, Some(("▲", Color::Reset)), 10).to_string(),
+            "▲ 3 Yusuf…"
         );
         assert_eq!(
             inbox_line(&conversation, None, 80).to_string(),
@@ -2579,14 +2602,12 @@ mod tests {
             app.numbered_networks(),
             vec![(Network::Discord, 1), (Network::Slack, 2)]
         );
-        assert_eq!(app.network_number(Network::Discord), Some(1));
-        assert_eq!(app.network_number(Network::Slack), Some(2));
         assert_eq!(app.network_for_number(1), Some(Network::Discord));
         assert_eq!(app.network_for_number(2), Some(Network::Slack));
         assert_eq!(app.network_for_number(0), None);
         assert_eq!(inbox_title(&app), " Inbox ");
         app.inbox.network = Some(Network::Slack);
-        assert_eq!(inbox_title(&app), " Inbox · 2 Slack ");
+        assert_eq!(inbox_title(&app), " Inbox · ■ Slack ");
     }
 
     fn network_status(network: Network, link: Link) -> protocol::NetworkStatus {
@@ -2655,30 +2676,31 @@ mod tests {
 
         let (terminal, screen) = bar_screen(&app, 80, 24);
         let top = bar_top_row(&screen);
-        assert!(top.contains("0 All"), "{top:?}");
-        assert!(top.contains("[3 Slack]"), "{top:?}");
-        assert!(top.contains("2 Discord •"), "{top:?}");
-        assert!(top.contains("5 Mattermost •"), "{top:?}");
-        assert!(top.contains("4 Tiny server"), "{top:?}");
-        // Connection/sign-in state is shown by colour: connected green, the rest red.
+        assert!(top.contains("All"), "{top:?}");
+        assert!(top.contains("[■ Slack ⚠]"), "{top:?}");
+        assert!(top.contains("▲ Discord •"), "{top:?}");
+        assert!(top.contains("◆ Mattermost ⚠ •"), "{top:?}");
+        assert!(top.contains("★ Tiny server ⚠"), "{top:?}");
+        // Each network has its colour; one that is not connected is red and marked.
         let buffer = terminal.backend().buffer();
         let style_at = |needle: &str| {
-            let x = top.find(needle).unwrap_or_else(|| panic!("{needle} in {top:?}"));
+            let at = top.find(needle).unwrap_or_else(|| panic!("{needle} in {top:?}"));
+            let x = text::display_width(&top[..at]);
             buffer.cell((x as u16, 0)).unwrap().clone()
         };
-        assert_eq!(style_at("1 Telegram").fg, Color::Green);
-        let discord_cell = style_at("2 Discord");
-        assert_eq!(discord_cell.fg, Color::Green);
+        assert_eq!(style_at("▼ Telegram").fg, icons::color(Network::Telegram));
+        let discord_cell = style_at("▲ Discord");
+        assert_eq!(discord_cell.fg, icons::color(Network::Discord));
         // Discord is the highlighted Inbox row: emphasised, but not the active filter.
         assert!(discord_cell.modifier.contains(Modifier::UNDERLINED));
         assert!(discord_cell.modifier.contains(Modifier::BOLD));
         assert_ne!(discord_cell.bg, Color::DarkGray);
-        let slack_cell = style_at("3 Slack");
+        let slack_cell = style_at("■ Slack");
         assert_eq!(slack_cell.fg, Color::Red);
         assert_eq!(slack_cell.bg, Color::DarkGray);
         assert!(!slack_cell.modifier.contains(Modifier::UNDERLINED));
-        assert_eq!(style_at("4 Tiny").fg, Color::Red);
-        assert_eq!(style_at("5 Mattermost").fg, Color::Red);
+        assert_eq!(style_at("★ Tiny").fg, Color::Red);
+        assert_eq!(style_at("◆ Mattermost").fg, Color::Red);
         // The highlighted network moves with the Inbox cursor and the open conversation.
         app.update(
             Msg::Key(crossterm::event::KeyEvent::new(
@@ -2711,8 +2733,8 @@ mod tests {
         let top = bar_top_row(&screen).to_owned();
         let now = Instant::now();
         let col_of = |needle: &str| {
-            top.find(needle)
-                .unwrap_or_else(|| panic!("{needle} in {top:?}")) as u16
+            let at = top.find(needle).unwrap_or_else(|| panic!("{needle} in {top:?}"));
+            text::display_width(&top[..at]) as u16
         };
         let slack_col = col_of("Slack");
         app.update(click(slack_col, 0), now);
@@ -2728,13 +2750,13 @@ mod tests {
         // The redraw brackets and highlights Slack; clicking the active one changes nothing.
         let (_, screen) = bar_screen(&app, 80, 24);
         let top = bar_top_row(&screen).to_owned();
-        assert!(top.contains("[2 Slack]"), "{top:?}");
-        let slack_col = top.find("Slack").unwrap() as u16;
+        assert!(top.contains("[■ Slack]"), "{top:?}");
+        let slack_col = text::display_width(&top[..top.find("Slack").unwrap()]) as u16;
         app.update(click(slack_col, 0), now);
         assert_eq!(app.inbox.network, Some(Network::Slack));
         assert!(app.drain_requests().is_empty());
         // 0 All clears the filter.
-        let all_col = top.find("All").unwrap() as u16;
+        let all_col = text::display_width(&top[..top.find("All").unwrap()]) as u16;
         app.update(click(all_col, 0), now);
         assert_eq!(app.inbox.network, None);
         let asks = app.drain_requests();
@@ -2764,10 +2786,11 @@ mod tests {
 
         let (_, screen) = bar_screen(&app, 48, 12);
         let top = bar_top_row(&screen).to_owned();
-        for number in 0..=8u8 {
-            assert!(top.contains(&number.to_string()), "{number} missing in {top:?}");
+        for network in Network::ALL {
+            let mark = icons::mark(network, false);
+            assert!(top.contains(mark), "{mark} missing in {top:?}");
         }
-        assert!(top.contains("[2"), "{top:?}");
+        assert!(top.contains("[▲"), "{top:?}");
 
         let panes = crate::ui::panes_for(&app);
         let cells = bar_cells(&app, panes.bar);
@@ -2864,9 +2887,9 @@ mod tests {
         let rest = bar_entry_style(find(Network::Slack));
         assert!(focused.add_modifier.contains(Modifier::BOLD));
         assert!(focused.add_modifier.contains(Modifier::UNDERLINED));
-        assert_eq!(focused.fg, Some(Color::Green));
+        assert_eq!(focused.fg, Some(icons::color(Network::Discord)));
         assert!(!rest.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(rest.fg, Some(Color::Green));
+        assert_eq!(rest.fg, Some(icons::color(Network::Slack)));
 
         let now = Instant::now();
         app.update(
@@ -3827,7 +3850,7 @@ mod tests {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(screen.contains("Home · 2 Discord"), "{screen}");
+        assert!(screen.contains("Home · ▲ Discord"), "{screen}");
         assert!(
             screen.contains("Family") || screen.contains("Work"),
             "{screen}"

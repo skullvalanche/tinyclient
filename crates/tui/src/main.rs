@@ -8,6 +8,7 @@
 mod app;
 mod client;
 mod columns;
+mod icons;
 mod keys;
 mod message_merge;
 mod media;
@@ -68,6 +69,7 @@ fn run(
 ) -> io::Result<()> {
     let size = terminal.size()?;
     let mut app = App::new_with_columns(size.width, size.height, columns);
+    app.nerd_icons = icons::detect_nerd_font();
     let (tx, rx) = mpsc::channel::<Msg>();
     if let Some(picker) = picker {
         let font = picker.font_size();

@@ -433,7 +433,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let screen = buffer_text(&terminal);
-        assert!(screen.contains("[0 All]"), "{screen}");
+        assert!(screen.contains("[All]"), "{screen}");
         assert!(screen.contains("no accounts"), "{screen}");
         assert!(screen.contains("Inbox"), "{screen}");
         assert!(screen.contains("Yusuf Demirci"), "{screen}");

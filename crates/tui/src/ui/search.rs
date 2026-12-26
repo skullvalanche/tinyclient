@@ -1082,12 +1082,10 @@ fn entry_text(app: &App, entry: &Entry) -> (String, String) {
             } else {
                 kind_word(row).to_owned()
             };
-            let number = app
-                .network_number(row.key.network)
-                .map_or_else(String::new, |number| format!("{number} "));
+            let mark = crate::icons::mark(row.key.network, app.nerd_icons);
             (
                 title,
-                format!("{number}{} · {place}", row.key.network.label()),
+                format!("{mark} {} · {place}", row.key.network.label()),
             )
         }
         Entry::Person { person, existing } => {

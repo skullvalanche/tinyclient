@@ -90,6 +90,14 @@ event loop has no polling timer. `App::next_deadline` only reports deadlines tha
 pending: typing expiry, the 5-minute `active` idle drop, the pending watch send, composer
 typing and the picker/palette search debounce.
 
+## Network marks
+
+Each network has its own shape and colour (`▲` Discord, `■` Slack, `★` Tiny, `◆` Mattermost), so
+colour is never the only difference. When the iTerm2 profile's font is a Nerd Font, Discord,
+Slack, Teams, Telegram and Messages show their logos instead. `TINYCLIENT_ICONS=nerd` or
+`shapes` overrides the detection. `⚠` after a tab's name means that network is not connected.
+The number keys still filter in tab order.
+
 ## Mouse
 
 Mouse capture is on while the client runs (enabled at startup and disabled on normal exit, quit
