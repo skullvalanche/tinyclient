@@ -110,6 +110,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     messages::draw(frame, app, panes.messages);
     composer::draw(frame, app, panes.composer);
     draw_status(frame, app, panes.status);
+    search::draw(frame, app);
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {

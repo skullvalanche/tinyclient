@@ -46,6 +46,7 @@ pub enum KeyAction {
     ScrollDown(ScrollStep),
     ScrollTop,
     ScrollBottom,
+    OpenPalette,
 }
 
 fn digit_number(digit: u8) -> KeyAction {
@@ -87,6 +88,9 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return KeyAction::Quit;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+        return KeyAction::OpenPalette;
     }
     if key.modifiers.contains(KeyModifiers::ALT)
         && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -151,6 +155,16 @@ mod tests {
             assert_eq!(
                 map(key(KeyCode::Char('c'), KeyModifiers::CONTROL), context),
                 KeyAction::Quit
+            );
+        }
+    }
+
+    #[test]
+    fn control_k_opens_the_command_palette_in_both_panes() {
+        for context in [KeyContext::Inbox, KeyContext::Conversation] {
+            assert_eq!(
+                map(key(KeyCode::Char('k'), KeyModifiers::CONTROL), context),
+                KeyAction::OpenPalette
             );
         }
     }

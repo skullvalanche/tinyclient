@@ -10,6 +10,7 @@ use crate::client::ClientError;
 use crate::keys::{self, KeyAction, KeyContext, ScrollStep};
 use crate::ui;
 use crate::ui::messages;
+use crate::ui::search;
 use crossterm::event::{KeyEvent, KeyEventKind};
 use protocol::{
     Change, Conversation, ErrorCode, InboxCounts, InboxFilter, Key, Keychain, Message, Network,
@@ -89,6 +90,11 @@ pub enum Tag {
     MessagesOlder { key: Key },
     Watch { conversation: Option<Key> },
     MarkRead { key: Key, message_id: String },
+    Find { seq: u64 },
+    People { seq: u64 },
+    Search { seq: u64, network: bool },
+    StartDirect { person: Key },
+    MessagesAround { key: Key, message_id: String },
 }
 
 /// Every kind of input reaches `App::update` as one of these.
@@ -192,6 +198,7 @@ pub struct App {
     pub height: u16,
     pub inbox: InboxState,
     pub open: Option<OpenConversation>,
+    pub search: search::Palette,
     /// A one-line message from a refusal or a failed request, cleared on the next keypress.
     pub notice: Option<String>,
     pub quit: bool,
@@ -215,6 +222,7 @@ impl App {
             height,
             inbox: InboxState::default(),
             open: None,
+            search: search::Palette::default(),
             notice: None,
             quit: false,
             restart_client: false,
@@ -271,7 +279,7 @@ impl App {
             .find_map(|(network, index)| (index == number).then_some(network))
     }
 
-    fn set_inbox_filter(&mut self, network: Option<Network>, now: Instant) -> bool {
+    pub(crate) fn set_inbox_filter(&mut self, network: Option<Network>, now: Instant) -> bool {
         if self.inbox.network == network {
             return false;
         }
@@ -289,7 +297,7 @@ impl App {
         true
     }
 
-    fn ask(&mut self, tag: Tag, request: Request) {
+    pub(crate) fn ask(&mut self, tag: Tag, request: Request) {
         self.outbox.push(Ask { tag, request });
     }
 
@@ -330,7 +338,7 @@ impl App {
         }
     }
 
-    fn mark_watch_dirty(&mut self, now: Instant) {
+    pub(crate) fn mark_watch_dirty(&mut self, now: Instant) {
         let first = *self.watch.changed_at.get_or_insert(now);
         let proposed = (now + WATCH_QUIET).min(first + WATCH_LATEST);
         self.watch.due = Some(self.watch.due.map_or(proposed, |old| old.min(proposed)));
@@ -396,6 +404,9 @@ impl App {
         if let Some(due) = self.watch.due {
             consider(due);
         }
+        if let Some(due) = search::next_deadline(self) {
+            consider(due);
+        }
         deadline
     }
 
@@ -416,6 +427,9 @@ impl App {
         {
             self.last_input = None;
             self.mark_watch_dirty(now);
+        }
+        if search::tick(self, now) {
+            dirty = true;
         }
         if self.watch.due.is_some_and(|due| due <= now) {
             self.send_watch(now);
@@ -457,6 +471,9 @@ impl App {
                 dirty = true;
             }
             self.touch_input(now);
+        }
+        if self.search.open {
+            return search::handle_key(self, key, now) || dirty;
         }
         let context = self.key_context();
         let action = keys::map(key, context);
@@ -533,6 +550,7 @@ impl App {
             }
             KeyAction::ScrollTop => self.scroll_messages_top(now) || dirty,
             KeyAction::ScrollBottom => self.scroll_messages_bottom(now) || dirty,
+            KeyAction::OpenPalette => search::open(self) || dirty,
             KeyAction::None => dirty,
         }
     }
@@ -677,6 +695,9 @@ impl App {
                 }
                 false
             }
+            Change::People { .. } | Change::Searched { .. } => {
+                search::on_people_changed(self)
+            }
             _ => false,
         }
     }
@@ -792,7 +813,7 @@ impl App {
         self.select_inbox_to(next, now)
     }
 
-    fn select_inbox_to(&mut self, index: usize, now: Instant) -> bool {
+    pub(crate) fn select_inbox_to(&mut self, index: usize, now: Instant) -> bool {
         if self.inbox.rows.is_empty() {
             return false;
         }
@@ -809,7 +830,7 @@ impl App {
         changed
     }
 
-    fn open_conversation(&mut self, row: Conversation, now: Instant) {
+    pub(crate) fn open_conversation(&mut self, row: Conversation, now: Instant) {
         let key = row.key.clone();
         self.open = Some(OpenConversation {
             key: key.clone(),
@@ -1070,6 +1091,41 @@ impl App {
                 self.maybe_mark_read(now);
                 false
             }
+            (Tag::Find { seq }, Ok(Response::Conversations { conversations, .. })) => {
+                search::on_find(self, seq, conversations)
+            }
+            (Tag::People { seq }, Ok(Response::People { people, .. })) => {
+                search::on_people(self, seq, people)
+            }
+            (
+                Tag::Search { seq, network },
+                Ok(Response::MessageHits {
+                    hits,
+                    not_searched,
+                    total,
+                    ..
+                }),
+            ) => search::on_search(self, seq, network, hits, not_searched, total),
+            (Tag::StartDirect { .. }, Ok(Response::Conversation { conversation })) => {
+                search::on_started(self, conversation, now)
+            }
+            (
+                Tag::MessagesAround { key, message_id },
+                Ok(Response::Messages {
+                    conversation,
+                    messages,
+                    last_read,
+                    older,
+                    newer,
+                }),
+            ) => {
+                if conversation != key {
+                    return false;
+                }
+                search::on_around(
+                    self, key, message_id, messages, last_read, older, newer,
+                )
+            }
             (tag, Ok(Response::Error { code, detail })) => {
                 let words = error_words(action_of(&tag), code, &detail);
                 self.fail_tag(&tag, true);
@@ -1123,6 +1179,11 @@ impl App {
                 }
             }
             Tag::Row { .. } | Tag::Status | Tag::Watch { .. } => {}
+            Tag::Find { .. }
+            | Tag::People { .. }
+            | Tag::Search { .. }
+            | Tag::StartDirect { .. }
+            | Tag::MessagesAround { .. } => search::on_failed(self, tag),
             Tag::MarkRead { .. } => {
                 if let Some((key, id)) = self.read.in_flight.take() {
                     if self.read.last_sent.get(&key) == Some(&id) {
@@ -1353,6 +1414,11 @@ fn action_of(tag: &Tag) -> &'static str {
         Tag::MessagesOlder { .. } => "load earlier messages",
         Tag::Watch { .. } => "watch the open chats",
         Tag::MarkRead { .. } => "mark that read",
+        Tag::Find { .. } => "find conversations",
+        Tag::People { .. } => "find people",
+        Tag::Search { .. } => "search messages",
+        Tag::StartDirect { .. } => "start that conversation",
+        Tag::MessagesAround { .. } => "load messages around that message",
     }
 }
 
