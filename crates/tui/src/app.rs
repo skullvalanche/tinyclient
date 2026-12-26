@@ -429,7 +429,10 @@ impl App {
 
     fn wanted_watching(&self, now: Instant) -> Watching {
         let rows = crate::ui::sidebar::watched_rows(self);
-        let focused = self.focus == FocusState::Focused;
+        // Covering the message pane with the palette or picker means the conversation is not
+        // readable, the same truth that gates MarkRead.
+        let readable = !self.picker.is_open() && !self.search.open;
+        let focused = self.focus == FocusState::Focused && readable;
         Watching {
             conversation: self.open.as_ref().map(|pane| pane.key.clone()),
             people: Vec::new(),
@@ -437,7 +440,7 @@ impl App {
             space: crate::ui::sidebar::watched_space(self),
             rows,
             focused,
-            active: self.is_active(now),
+            active: self.is_active(now) && readable,
         }
     }
 
@@ -531,6 +534,7 @@ impl App {
 
     /// Applies one message. Returns whether anything visible may have changed.
     pub fn update(&mut self, msg: Msg, now: Instant) -> bool {
+        let covered_before = self.picker.is_open() || self.search.open;
         let dirty = match msg {
             Msg::Key(key) => self.on_key(key, now),
             Msg::Focus(focused) => self.on_focus(focused, now),
@@ -554,6 +558,11 @@ impl App {
                 Err(err) => self.on_answer(tag, Err(err), now),
             },
         };
+        if covered_before != (self.picker.is_open() || self.search.open)
+            && self.open.is_some()
+        {
+            self.mark_watch_dirty(now);
+        }
         self.maybe_mark_read(now);
         if dirty {
             self.sync_media();
