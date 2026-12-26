@@ -222,7 +222,7 @@ pub fn day_words(today: Day, yesterday: Day, day: Day) -> String {
     if day.year == today.year {
         words
     } else {
-        format!("{words}, {}", 1900 + day.year)
+        format!("{words}, {}", day.year)
     }
 }
 
@@ -256,11 +256,26 @@ mod tests {
     #[test]
     fn day_words_spell_out_today_yesterday_and_the_date() {
         let day = |year, of_year, month, of_month, weekday| Day { year, of_year, month, of_month, weekday };
-        let today = day(126, 285, 9, 13, 2);
-        let yesterday = day(126, 284, 9, 12, 1);
+        let today = day(2026, 285, 9, 13, 2);
+        let yesterday = day(2026, 284, 9, 12, 1);
         assert_eq!(day_words(today, yesterday, today), "Today");
         assert_eq!(day_words(today, yesterday, yesterday), "Yesterday");
-        assert_eq!(day_words(today, yesterday, day(126, 283, 9, 11, 0)), "Sunday, October 11");
-        assert_eq!(day_words(today, yesterday, day(125, 285, 9, 13, 1)), "Monday, October 13, 2025");
+        assert_eq!(day_words(today, yesterday, day(2026, 283, 9, 11, 0)), "Sunday, October 11");
+        assert_eq!(day_words(today, yesterday, day(2025, 285, 9, 13, 1)), "Monday, October 13, 2025");
+    }
+
+    #[test]
+    fn a_real_earlier_year_timestamp_formats_with_its_real_year() {
+        // 2022-03-02 12:00:00 UTC, the date from the Mattermost screenshot. The local timezone
+        // can move the day by a few hours but not the year.
+        let earlier = 1_646_222_400;
+        // 2026-12-26 12:00:00 UTC.
+        let now = 1_798_286_400;
+        assert_eq!(local(earlier).year, 2022);
+        let label = day_label(now, earlier);
+        assert!(label.ends_with(", 2022"), "{label}");
+        assert!(!label.contains("3922") && !label.contains("1922"), "{label}");
+        let direct = day_words(local_day(now), local_day(now - 86_400), local_day(earlier));
+        assert_eq!(direct, label);
     }
 }
