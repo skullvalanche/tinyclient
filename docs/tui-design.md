@@ -127,9 +127,8 @@ If 1 fails, stop and report. The fallback is `:name:` in the list with images in
 overlay, or another terminal; the user chooses. Animation failing is not a blocker.
 
 **Result, 2026-12-25 (iTerm2 3.7.10).** Alignment, custom emoji and native GIF animation work.
-Images turn into solid blocks while scrolling. Decided: stay with iTerm2 and images in the list;
-while scrolling continuously, draw a dim placeholder and send no image data, then draw the images
-when scrolling stops. A single step draws at once. `media.rs` and `ui/messages.rs` follow this.
+Images turn into solid blocks while scrolling and come back when it stops. the user accepts that:
+Phase 0 has passed, and no placeholder or other scrolling work is required.
 
 - Send a GIF once as the file itself and let iTerm2 animate it. A partly visible one is a still.
 - Wrap every draw in synchronized output (mode 2026).
