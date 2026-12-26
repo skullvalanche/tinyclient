@@ -8,8 +8,9 @@ emoji/sticker/GIF picker inserts emoji into the draft or sends a sticker/GIF aft
 confirmation, a command palette (`Ctrl+K`) searches conversations, people, commands and
 messages, a message's thread opens in its own resizable pane at the far right with its own
 composer, a Space's public channels can be browsed, previewed read-only and joined after an
-explicit confirmation, and `?` opens a scrollable help screen generated from a table tested
-against the real key map.
+explicit confirmation, the selected or open conversation can be muted, starred, marked read or
+left where its network allows, and `?` opens a scrollable help screen generated from a table
+tested against the real key map.
 
 ## Safety rules
 
@@ -26,6 +27,14 @@ against the real key map.
   without sending. `Delete` and `Discard` use a confirmation prompt too.
 - The palette's `StartDirect` is a separate, visible confirmation: the first `Enter` on a new
   person asks, a second `Enter` starts the conversation, and `Esc` cancels.
+- Channel actions (`m` mute/unmute, `*` star/unstar, `M` mark as read, `L` leave, or the
+  palette's channel commands) act only on an explicit key press or palette choice, on the
+  selected Inbox/navigation row or the open conversation, and only where the desktop offers
+  them. `Leave` opens a visible confirmation naming the channel and its network; only `y`, `Y`
+  or `Enter` sends `Request::Leave`, and any other key cancels without sending. The explicit
+  `M`/palette `Mark as read` sends `MarkRead` with an empty message id and may mark an unopened
+  conversation; the automatic `MarkRead` guards above are unchanged.
+
 - An unjoined public channel opens only as a read-only preview through `PreviewChannel` (where
   the account's `browse_channels` capability allows it). A preview never sends `MarkRead` and
   cannot focus the composer, type, send, react, reply, edit, delete, start a thread, or run the
@@ -78,6 +87,7 @@ against the real key map.
 | `src/ui/picker.rs` + `picker/{emoji,table}.rs` | Emoji, sticker and GIF picker; message selection; reactions; custom emoji drawing from media; the single emoji table and search. |
 | `src/ui/search.rs` | Command palette and message search (`Ctrl+K`), `Find`, `People`, `SearchMessages`, `SearchNetwork`, `StartDirect` confirmation. |
 | `src/ui/help.rs` | `?` help screen: the table of every key binding and mouse action, scrolling, drawing; a test checks the table against `keys::map`. |
+| `src/channel.rs` + `src/ui/channel.rs` | Channel actions on the selected row or open conversation (mute/unmute, star/unstar, mark read, leave), the desktop's capability/kind conditions, the leave confirmation overlay and its explicit `Request::Leave`. |
 | `src/ui/{signin,settings}.rs` | Reserved for Phase 3. |
 
 All input (keys, focus, resize, pasted text, chatd answers, media events) arrives as `Msg` on
@@ -149,6 +159,8 @@ building this.
 - Hit-testing uses the same layout functions the drawing uses (shared row/top calculations,
   shared message layout and viewport range, shared picker and palette geometry), so drawing and
   clicks cannot drift.
+- While the leave confirmation is showing, clicks and the wheel do nothing; only the keyboard
+  confirms (`y`, `Y`, `Enter`) or cancels (any other key).
 - Mouse movement, hover, drag (without a button-down click) and button release change nothing,
   return false from `App::update` and cause no redraw: idle and hover write zero bytes to the
   terminal.
@@ -211,6 +223,10 @@ a conversation); within one pane every key has one meaning.
 | `s` | Browse Spaces. |
 | `t` | Browse Threads. |
 | `b` | Browse public channels in the Space whose tree is open (or the selected Space), where the account allows channel browsing. |
+| `m` | Mute/unmute the selected conversation (`SetMute`; offered on Discord, Slack, Teams, Telegram and Tiny, as the desktop row menu). |
+| `*` | Star/unstar the selected conversation (`Star`). |
+| `M` | Mark the selected unread conversation as read explicitly (`MarkRead` with an empty message id; works on an unopened row). |
+| `L` | Leave the selected conversation after a confirmation naming it and its network (groups except paired Messages, and Telegram/Slack channels). |
 | `i` | Back to Inbox view. |
 | `Esc`, `h`, `Left`, `Backspace` | Back one navigation view, close the open conversation, or fold an open Apps row back when in the Inbox. |
 | `1`–`9`, `Option+1`–`Option+9` | Filter the Inbox to that numbered network (`Option` is optional; the iTerm2-composed `¡ ™ £ ¢ ∞ § ¶ • ª` count as the same digits). |
@@ -236,6 +252,10 @@ a conversation); within one pane every key has one meaning.
 | `T` | Open the selected message's thread in the thread pane (or start a thread there when the desktop client allows it for a message with no thread yet). |
 | `o` | Open the selected message's link or file (the newest when none is selected). With more than one link/file (text links, previews/cards, attachments), or a masked/risky link, show the chooser first. |
 | `J` | In a read-only channel preview, ask `Join this channel?`; `y`, `Y` or `Enter` confirms and sends `Join`, any other key cancels. |
+| `m` | Mute/unmute this conversation where its network offers it (Discord, Slack, Teams, Telegram, Tiny). |
+| `*` | Star/unstar this conversation. |
+| `M` | Mark this unread conversation as read explicitly (`MarkRead` with an empty message id). |
+| `L` | Leave this conversation after a confirmation naming it and its network. |
 | `Ctrl+T` | While a thread is open, switch focus between the conversation composer and the thread composer. |
 | `s` | Toggle showing spoilers. |
 | `Enter`, `i` | Focus this pane's composer (conversation or thread). |
@@ -322,11 +342,11 @@ wheel too. Its table is tested against `keys::map`, and the status hints name `?
 Each row shows a link's real destination URL (with its masked label when it differs) or a file's
 name, so a masked link or unsafe file is visible before choosing. Clicking a row opens that one.
 
-### Confirmation prompt (delete, discard, sticker/GIF send, channel join)
+### Confirmation prompt (delete, discard, sticker/GIF send, channel join, leave)
 
 | Key | Action |
 |---|---|
-| `y`, `Y`, `Enter` | Confirm (sends the `Delete`, `Discard`, `Send` with the chosen sticker/GIF, or `Join`). |
+| `y`, `Y`, `Enter` | Confirm (sends the `Delete`, `Discard`, `Send` with the chosen sticker/GIF, `Join`, or `Leave`). |
 | Any other key (`n`, `Esc`, ...) | Cancel; nothing is sent. |
 
 ### Channel browser (`b`, or the palette's `Browse channels`)
@@ -378,11 +398,18 @@ name, so a masked link or unsafe file is visible before choosing. Clicking a row
 Commands include `Show all networks`, one `Show <network>` per signed-in network (same
 `App::set_inbox_filter` as `Option`+number), `Browse Home`, `Browse Folders`, `Browse Spaces`,
 `Browse Threads`, `Browse channels`, `Toggle Unread filter`, `Jump to next unread`,
-`Search messages` and `Quit`. The status line also names `n home`, `f folders`, `s spaces` and
-`b channels` in the Inbox/list pane, and `Esc back  i Inbox  … b channels` while browsing a
-view. Conversations and channels from `Find` open through `App::open_key`, the same path
-navigation uses, so Space conversations and threads behave the same from both; an unjoined
-channel opens a read-only preview through `PreviewChannel` where the account supports it.
+`Search messages`, the channel actions offered for the selected row or open conversation
+(`Mute notifications`/`Unmute notifications`, `Star conversation`/`Unstar conversation`,
+`Mark as read`, `Leave channel`/`Leave group`) and `Quit`. Channel actions appear only where
+the desktop offers them: mute on Discord, Slack, Teams, Telegram and Tiny; star everywhere;
+mark read for an unread conversation; leave for groups (except paired Messages) and
+Telegram/Slack channels. Choosing Leave from the palette opens the same confirmation rather
+than sending immediately. The status line also names `n home`, `f folders`, `s spaces` and
+`b channels` in the Inbox/list pane, `Esc back  i Inbox  … b channels` while browsing a view,
+and `? help` where `?` opens help. Conversations and channels from `Find` open through
+`App::open_key`, the same path navigation uses, so Space conversations and threads behave the
+same from both; an unjoined channel opens a read-only preview through `PreviewChannel` where
+the account supports it.
 
 ## Networks and inbox filtering
 
@@ -450,7 +477,9 @@ key cancels.
   query filter, cursor paging, joined vs unjoined opening), read-only preview safety and Join
   confirmation, palette view/filter/channel commands and status hints, opening links and files
   with their scheme/file-type/masked-link/option-like guards,
-  the chooser, fetch-then-open and failures, the `?` help screen and its table checked against
-  the real key map, and layout with ratatui's `TestBackend`
+  the chooser, fetch-then-open and failures, channel actions and their capability/kind
+  conditions, explicit MarkRead from an unopened row, the leave confirmation and its
+  no-send-until-confirmed rule, the palette channel commands, the `?` help screen and its
+  table checked against the real key map, and layout with ratatui's `TestBackend`
   (including the network bar's content, clicks and narrow-width shortening). The demo chatd test in `client.rs` runs when `chatd` has been built beside the
   test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.

@@ -6,6 +6,7 @@
 //! going idle, or a debounced `Watch`).
 
 mod app;
+mod channel;
 mod client;
 mod columns;
 mod icons;

@@ -5,6 +5,7 @@
 //! Phase 2 tasks can grow it without touching the others.
 
 pub mod browse;
+pub mod channel;
 pub mod composer;
 pub mod help;
 pub mod messages;
@@ -210,6 +211,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     search::draw(frame, app);
     open::draw(frame, app, area);
     browse::draw(frame, app);
+    channel::draw(frame, app);
     help::draw(frame, app);
 }
 

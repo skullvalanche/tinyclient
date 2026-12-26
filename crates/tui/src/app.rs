@@ -150,6 +150,10 @@ pub enum Tag {
     StartThread { parent: Key, root_id: String },
     PreviewChannel { key: Key },
     Join { conversation: Key },
+    ChannelAction {
+        kind: crate::channel::ActionKind,
+        conversation: Key,
+    },
     BrowseChannels {
         space: Key,
         epoch: u64,
@@ -354,6 +358,7 @@ pub struct App {
     pub open_chooser: Option<open::Chooser>,
     pub browse: ui::browse::Browser,
     pub help: ui::help::HelpState,
+    pub leave_confirm: Option<crate::channel::LeaveConfirm>,
     launcher: Box<dyn open::Launcher>,
     open_dir: std::path::PathBuf,
     pending_open: HashMap<(AccountKey, String), PendingOpen>,
@@ -396,6 +401,7 @@ impl App {
             open_chooser: None,
             browse: ui::browse::Browser::default(),
             help: ui::help::HelpState::default(),
+            leave_confirm: None,
             launcher: default_launcher(),
             open_dir: protocol::support_dir().join("tui-open"),
             pending_open: HashMap::new(),
@@ -700,7 +706,8 @@ impl App {
             && !self.search.open
             && self.open_chooser.is_none()
             && !self.browse.open
-            && !self.help.open;
+            && !self.help.open
+            && self.leave_confirm.is_none();
         let focused = self.focus == FocusState::Focused && readable;
         Watching {
             conversation: self.active_key(),
@@ -797,7 +804,8 @@ impl App {
             || self.search.open
             || self.open_chooser.is_some()
             || self.browse.open
-            || self.help.open;
+            || self.help.open
+            || self.leave_confirm.is_some();
         let dirty = match msg {
             Msg::Key(key) => self.on_key(key, now),
             Msg::Focus(focused) => self.on_focus(focused, now),
@@ -827,7 +835,8 @@ impl App {
                 || self.search.open
                 || self.open_chooser.is_some()
                 || self.browse.open
-                || self.help.open)
+                || self.help.open
+                || self.leave_confirm.is_some())
             && self.open.is_some()
         {
             self.mark_watch_dirty(now);
@@ -852,6 +861,10 @@ impl App {
             if self.composer.has_confirm() && self.on_confirm_key(key) {
                 return true;
             }
+        }
+        if self.leave_confirm.is_some() {
+            let _ = crate::channel::on_confirm_key(self, key, now);
+            return true;
         }
         if self.help.open {
             return ui::help::handle_key(self, key, now) || dirty;
@@ -1045,6 +1058,10 @@ impl App {
             KeyAction::OpenLinkOrFile => self.open_selected_message_target(now) || dirty,
             KeyAction::BrowseChannels => ui::browse::open(self, now) || dirty,
             KeyAction::JoinChannel => self.ask_join_channel(now) || dirty,
+            KeyAction::ChannelMute => crate::channel::perform(self, crate::channel::ActionKind::Mute, now) || dirty,
+            KeyAction::ChannelStar => crate::channel::perform(self, crate::channel::ActionKind::Star, now) || dirty,
+            KeyAction::ChannelMarkRead => crate::channel::perform(self, crate::channel::ActionKind::MarkRead, now) || dirty,
+            KeyAction::ChannelLeave => crate::channel::perform(self, crate::channel::ActionKind::Leave, now) || dirty,
             KeyAction::Help => {
                 ui::help::open(self);
                 self.mark_watch_dirty(now);
@@ -1171,7 +1188,7 @@ impl App {
     fn on_mouse_click(&mut self, col: u16, row: u16, now: Instant) -> bool {
         let mut dirty = self.notice.take().is_some() || self.status_note.take().is_some();
         self.touch_input(now);
-        if self.help.open {
+        if self.help.open || self.leave_confirm.is_some() {
             return dirty;
         }
         if self.browse.open {
@@ -1377,6 +1394,9 @@ impl App {
         self.touch_input(now);
         if self.help.open {
             return ui::help::scroll(self, delta * 3) || dirty;
+        }
+        if self.leave_confirm.is_some() {
+            return dirty;
         }
         if self.browse.open {
             return ui::browse::mouse_wheel(self, col, row, delta) || dirty;
@@ -2321,6 +2341,7 @@ impl App {
             || self.open_chooser.is_some()
             || self.browse.open
             || self.help.open
+            || self.leave_confirm.is_some()
         {
             return;
         }
@@ -2649,6 +2670,31 @@ impl App {
                 Ok(Response::Sent { .. } | Response::Ok),
             ) => self.composer_send_succeeded(&conversation, &client_id, now),
             (Tag::Retry { .. }, Ok(Response::Sent { .. } | Response::Ok)) => false,
+            (
+                Tag::ChannelAction {
+                    kind: crate::channel::ActionKind::Leave,
+                    conversation,
+                },
+                Ok(Response::Ok),
+            ) => {
+                if self.open.as_ref().is_some_and(|pane| pane.key == conversation)
+                    || self
+                        .thread
+                        .as_ref()
+                        .is_some_and(|thread| thread.pane.key == conversation)
+                {
+                    self.thread = None;
+                    self.open = None;
+                    self.focus_pane = FocusPane::Conversation;
+                    self.composer.leave();
+                    let _ = self.read.in_flight.take();
+                    self.mark_watch_dirty(now);
+                    true
+                } else {
+                    false
+                }
+            }
+            (Tag::ChannelAction { .. }, Ok(Response::Ok)) => false,
             (Tag::Discard { conversation, .. }, Ok(Response::Ok)) => {
                 self.composer_discard_succeeded(&conversation)
             }
@@ -2932,7 +2978,7 @@ impl App {
                     pane.refresh_newest = false;
                 }
             }
-            Tag::Join { .. } => {}
+            Tag::Join { .. } | Tag::ChannelAction { .. } => {}
             Tag::BrowseChannels {
                 space,
                 epoch,
@@ -3764,6 +3810,12 @@ fn action_of(tag: &Tag) -> &'static str {
         Tag::StartThread { .. } => "start that thread",
         Tag::PreviewChannel { .. } => "preview that channel",
         Tag::Join { .. } => "join that channel",
+        Tag::ChannelAction { kind, .. } => match kind {
+            crate::channel::ActionKind::Mute => "change notifications",
+            crate::channel::ActionKind::Star => "star that conversation",
+            crate::channel::ActionKind::MarkRead => "mark that read",
+            crate::channel::ActionKind::Leave => "leave that conversation",
+        },
         Tag::BrowseChannels { .. } => "browse channels",
     }
 }

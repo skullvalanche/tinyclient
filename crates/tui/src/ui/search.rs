@@ -49,6 +49,7 @@ pub enum Command {
     ToggleInboxFilter,
     NextUnread,
     SearchMessages,
+    ChannelAction(crate::channel::ActionKind),
     Quit,
 }
 
@@ -158,6 +159,16 @@ pub fn commands(app: &App) -> Vec<CommandEntry> {
         });
     }
     for spec in COMMANDS.iter().skip(1) {
+        if spec.command == Command::Quit {
+            for (kind, row) in crate::channel::available(app) {
+                list.push(CommandEntry {
+                    label: crate::channel::label(&row, kind).to_owned(),
+                    context: "Command".to_owned(),
+                    keywords: crate::channel::keywords(&row, kind),
+                    command: Command::ChannelAction(kind),
+                });
+            }
+        }
         list.push(command_entry(spec));
     }
     list
@@ -698,6 +709,10 @@ fn pick(app: &mut App, now: Instant) -> bool {
                 true
             }
             Command::SearchMessages => enter_messages_mode(app, now),
+            Command::ChannelAction(kind) => {
+                close(app);
+                crate::channel::perform(app, kind, now)
+            }
             Command::Quit => {
                 close(app);
                 app.quit = true;
