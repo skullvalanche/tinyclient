@@ -154,7 +154,14 @@ stay small and additive, and are merged one at a time.
 | B. Composer | `ui/composer.rs` | `Send`, `Retry`, `Discard`, `Typing`, `SetDraft`, `Edit`, `Delete` | multiline, reply, mention and `:emoji:` completion, failed sends shown and retried |
 | C. Reactions and pickers | `ui/picker.rs` | `React`, `Reactions`, `Catalog` | add and remove, custom emoji, stickers and GIFs; refusals shown in chatd's words |
 | D. Navigation | `ui/sidebar.rs` | `Home`, `Folders`, `Spaces`, `Tree`, `Threads`, `Topics` | every network's structure browsable, threads and forum topics open, unread badges, `MarkRead` per the rule above |
-| E. Search and switcher | `ui/search.rs` | `Find`, `SearchMessages`, `SearchNetwork`, `People`, `StartDirect` | quick switcher, message search, jump to result |
+| E. Command palette and search | `ui/search.rs` | `Find`, `SearchMessages`, `SearchNetwork`, `People`, `StartDirect` | one palette on `Ctrl+K`, see below |
+
+Task E is a command palette. `Ctrl+K` opens it from anywhere, typing filters it, `Enter` runs the
+entry, `Esc` closes it. It holds conversations and channels across all networks (`Find`), people
+(`People`, `StartDirect`), commands (show one network or all, jump to the next unread, search
+messages, quit) and message search results with a jump to the message. New commands are one entry
+in a list. `Option`+number network filtering stays as the faster shortcut; both use the same
+filter.
 
 `client_id` for `Send` is digits, at most 25, unique.
 
