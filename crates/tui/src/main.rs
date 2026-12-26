@@ -162,7 +162,7 @@ fn flush_requests(app: &mut App, tx: &mpsc::Sender<Msg>) {
 
 fn layout_signature(panes: &ui::Panes) -> (u16, u16, u16, bool) {
     (
-        panes.networks.width,
+        panes.bar.width,
         panes.conversations.width,
         panes.messages.width,
         panes.too_small,

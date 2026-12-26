@@ -1,7 +1,7 @@
-//! The left rail and the middle navigation pane.
+//! The network bar across the top and the middle navigation pane.
 //!
-//! Phase 1 showed the signed-in networks as a read-only rail and the unified Inbox as one
-//! selectable list. Phase 2 task D adds the network Home, Folders, Spaces, the Space tree with
+//! Phase 1 showed the signed-in networks as a read-only rail (now a one-row bar across the top)
+//! and the unified Inbox as one selectable list. Phase 2 task D adds the network Home, Folders, Spaces, the Space tree with
 //! its groups, followed Threads and forum Topics, with unread and mention badges. The middle
 //! pane shows one list at a time; `Esc` goes back up the stack, and opening a conversation (a
 //! thread or a forum topic included) shows its messages in place of the message pane.
@@ -162,30 +162,297 @@ pub fn emphasised_network(app: &App) -> Option<Network> {
         .map(|row| row.key.network)
 }
 
-fn network_style(app: &App, network: Network, color: Color) -> Style {
-    let mut style = Style::default().fg(color);
-    if emphasised_network(app) == Some(network) {
-        if color == Color::DarkGray {
-            style = style.fg(Color::Gray);
-        }
-        style = style
-            .bg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+/// What the network bar filters the Inbox to when clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterTarget {
+    All,
+    Network(Network),
+}
+
+#[derive(Debug, Clone)]
+struct BarEntry {
+    target: FilterTarget,
+    number: usize,
+    name: &'static str,
+    unread: bool,
+    active: bool,
+    emphasised: bool,
+    link: Option<Link>,
+}
+
+fn bar_entries(app: &App) -> Vec<BarEntry> {
+    let mut entries = vec![BarEntry {
+        target: FilterTarget::All,
+        number: 0,
+        name: "All",
+        unread: false,
+        active: app.inbox.network.is_none(),
+        emphasised: false,
+        link: None,
+    }];
+    let emphasised = emphasised_network(app);
+    for (network, number) in app.numbered_networks() {
+        let accounts: Vec<&AccountStatus> = app
+            .accounts
+            .iter()
+            .filter(|account| account.key.network == network)
+            .collect();
+        let link = app
+            .networks
+            .iter()
+            .find(|status| status.network == network)
+            .map_or(Link::SignedOut, |status| status.link);
+        let unread = accounts
+            .iter()
+            .any(|account| account.unread || account.attention > 0);
+        entries.push(BarEntry {
+            target: FilterTarget::Network(network),
+            number,
+            name: network.label(),
+            unread,
+            active: app.inbox.network == Some(network),
+            emphasised: emphasised == Some(network),
+            link: Some(link),
+        });
+    }
+    entries
+}
+
+fn bar_entry_style(entry: &BarEntry) -> Style {
+    let mut style = match entry.link {
+        Some(Link::Connected) => Style::default().fg(Color::Green),
+        Some(Link::Offline | Link::Expired | Link::SignedOut) => Style::default().fg(Color::Red),
+        None => Style::default().fg(Color::Gray),
+    };
+    if entry.emphasised {
+        style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    }
+    if entry.active {
+        style = style.bg(Color::DarkGray).add_modifier(Modifier::BOLD);
     }
     style
 }
 
-pub fn networks_title(app: &App) -> String {
-    match app.inbox.network {
-        Some(network) => {
-            let number = app
-                .network_number(network)
-                .map(|number| number.to_string())
-                .unwrap_or_else(|| "?".to_owned());
-            format!(" Networks [{number}] ")
+fn bar_entry_width(entry: &BarEntry, name_width: Option<usize>, compact: bool) -> usize {
+    let number = entry.number.to_string().len();
+    let bullet = if entry.unread {
+        if compact { 1 } else { 2 }
+    } else {
+        0
+    };
+    let brackets = if entry.active { 2 } else { 0 };
+    let name = name_width.map_or(0, |width| if width == 0 { 0 } else { width + 1 });
+    number + bullet + brackets + name
+}
+
+fn bar_entry_text(entry: &BarEntry, name: Option<&str>, compact: bool) -> String {
+    let mut inner = entry.number.to_string();
+    if let Some(name) = name {
+        if !name.is_empty() {
+            inner.push(' ');
+            inner.push_str(name);
         }
-        None => " Networks ".to_owned(),
     }
+    if entry.unread {
+        if compact {
+            inner.push('•');
+        } else {
+            inner.push_str(" •");
+        }
+    }
+    if entry.active {
+        format!("[{inner}]")
+    } else {
+        inner
+    }
+}
+
+fn shorten_name(name: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text::display_width(name) <= width {
+        return name.to_owned();
+    }
+    if width == 1 {
+        return name.chars().take(1).collect();
+    }
+    text::truncate(name, width)
+}
+
+fn distribute_name_widths(natural: &[usize], budget: usize) -> Vec<usize> {
+    let mut got = vec![0usize; natural.len()];
+    let mut remaining = budget;
+    while remaining > 0 {
+        let open: Vec<usize> = (0..natural.len())
+            .filter(|&index| got[index] < natural[index])
+            .collect();
+        if open.is_empty() {
+            break;
+        }
+        let share = remaining / open.len();
+        if share == 0 {
+            for index in open {
+                if remaining == 0 {
+                    break;
+                }
+                if got[index] < natural[index] {
+                    got[index] += 1;
+                    remaining -= 1;
+                }
+            }
+            break;
+        }
+        for index in open {
+            let want = natural[index] - got[index];
+            let give = share.min(want);
+            got[index] += give;
+            remaining -= give;
+        }
+    }
+    got
+}
+
+#[derive(Debug, Clone)]
+struct BarCell {
+    target: FilterTarget,
+    entry: BarEntry,
+    rect: Rect,
+    text: String,
+}
+
+/// Lays the bar entries out across `area.width`. Full names are kept when they fit; when they do
+/// not, names are shortened to fit every entry, and on very narrow widths only the numbers (plus
+/// brackets, bullets) remain. Every entry stays on screen and clickable.
+fn bar_cells(app: &App, area: Rect) -> Vec<BarCell> {
+    let entries = bar_entries(app);
+    let width = usize::from(area.width);
+    if entries.is_empty() || width == 0 {
+        return Vec::new();
+    }
+    let count = entries.len();
+    let gaps = count - 1;
+    let full_widths: Vec<usize> = entries
+        .iter()
+        .map(|entry| {
+            bar_entry_width(entry, Some(text::display_width(entry.name)), false)
+        })
+        .collect();
+    let full_total: usize = full_widths.iter().sum();
+    let mut gap = 1usize;
+    let texts: Vec<String> = if full_total + gaps * 2 <= width {
+        gap = 2;
+        entries
+            .iter()
+            .map(|entry| bar_entry_text(entry, Some(entry.name), false))
+            .collect()
+    } else if full_total + gaps <= width {
+        entries
+            .iter()
+            .map(|entry| bar_entry_text(entry, Some(entry.name), false))
+            .collect()
+    } else {
+        let fixed_total: usize = entries
+            .iter()
+            .map(|entry| bar_entry_width(entry, Some(1), false) - 1)
+            .sum::<usize>()
+            + gaps;
+        if width >= fixed_total + count {
+            let budget = width - fixed_total;
+            let natural: Vec<usize> = entries
+                .iter()
+                .map(|entry| text::display_width(entry.name))
+                .collect();
+            let allocated = distribute_name_widths(&natural, budget);
+            entries
+                .iter()
+                .zip(allocated)
+                .map(|(entry, name_width)| {
+                    let name = shorten_name(entry.name, name_width);
+                    bar_entry_text(entry, Some(&name), false)
+                })
+                .collect()
+        } else {
+            let compact_total: usize = entries
+                .iter()
+                .map(|entry| bar_entry_width(entry, None, true))
+                .sum();
+            gap = usize::from(compact_total + gaps <= width);
+            entries
+                .iter()
+                .map(|entry| bar_entry_text(entry, None, true))
+                .collect()
+        }
+    };
+    let mut cells = Vec::with_capacity(count);
+    let mut x = area.x;
+    let right = area.right();
+    for (index, (entry, text)) in entries.into_iter().zip(texts).enumerate() {
+        if x >= right {
+            break;
+        }
+        let text = text::truncate(&text, usize::from(right - x));
+        let w = u16::try_from(text::display_width(&text)).unwrap_or(u16::MAX);
+        cells.push(BarCell {
+            target: entry.target,
+            entry,
+            rect: Rect::new(x, area.y, w, 1),
+            text,
+        });
+        x = x.saturating_add(w);
+        if index + 1 < count {
+            x = x.saturating_add(gap as u16);
+        }
+    }
+    cells
+}
+
+/// Draws the one-row network filter bar across the top of the screen.
+pub fn draw_network_bar(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let cells = bar_cells(app, area);
+    let note_x = cells
+        .last()
+        .map_or(area.x, |cell| cell.rect.right().saturating_add(2));
+    for cell in cells {
+        let style = bar_entry_style(&cell.entry);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(cell.text, style))),
+            cell.rect,
+        );
+    }
+    if app.numbered_networks().is_empty() && note_x < area.right() {
+        let words = match app.connection {
+            Connection::Starting => "starting…",
+            Connection::Live { .. } => "no accounts",
+            Connection::Reconnecting => "reconnecting…",
+            Connection::Failed(_) => "not running",
+        };
+        let rect = Rect::new(
+            note_x,
+            area.y,
+            area.right().saturating_sub(note_x),
+            1,
+        );
+        frame.render_widget(
+            Paragraph::new(text::truncate(words, usize::from(rect.width)))
+                .style(Style::default().fg(Color::DarkGray)),
+            rect,
+        );
+    }
+}
+
+/// The bar entry under a point, using the same layout as `draw_network_bar`.
+pub fn bar_at(app: &App, area: Rect, col: u16, row: u16) -> Option<FilterTarget> {
+    if row < area.y || row >= area.bottom() {
+        return None;
+    }
+    bar_cells(app, area)
+        .into_iter()
+        .find(|cell| col >= cell.rect.x && col < cell.rect.right())
+        .map(|cell| cell.target)
 }
 
 pub fn inbox_title(app: &App) -> String {
@@ -243,61 +510,6 @@ fn view_title(app: &App) -> String {
     }
 }
 
-pub fn draw_networks(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(networks_title(app));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    for (network, number) in app.numbered_networks() {
-        let accounts: Vec<&AccountStatus> = app
-            .accounts
-            .iter()
-            .filter(|account| account.key.network == network)
-            .collect();
-        let link = app
-            .networks
-            .iter()
-            .find(|status| status.network == network)
-            .map_or(Link::SignedOut, |status| status.link);
-        let (symbol, color) = match link {
-            Link::Connected => ("●", Color::Green),
-            Link::Offline => ("○", Color::Yellow),
-            Link::Expired => ("✕", Color::Red),
-            Link::SignedOut => ("·", Color::DarkGray),
-        };
-        let attention: u32 = accounts.iter().map(|account| account.attention).sum();
-        let mark = if app.inbox.network == Some(network) {
-            "*"
-        } else {
-            " "
-        };
-        let mut words = format!("{number}{mark} {symbol} {}", network.label());
-        if attention > 0 {
-            words.push_str(&format!(" {attention}"));
-        }
-        lines.push(Line::from(Span::styled(
-            text::truncate(&words, usize::from(inner.width)),
-            network_style(app, network, color),
-        )));
-    }
-    if lines.is_empty() {
-        let words = match app.connection {
-            Connection::Starting => "starting…",
-            Connection::Live { .. } => "no accounts",
-            Connection::Reconnecting => "reconnecting…",
-            Connection::Failed(_) => "not running",
-        };
-        lines.push(Line::from(Span::styled(
-            text::truncate(words, usize::from(inner.width)),
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
 pub fn draw_inbox(frame: &mut Frame, app: &App, area: Rect) {
     if app.nav.is_inbox() {
         draw_inbox_list(frame, app, area);
@@ -323,15 +535,6 @@ fn point_in_inner(area: Rect, col: u16, row: u16) -> Option<(Rect, usize, usize)
         return None;
     }
     Some((inner, usize::from(col - inner.x), usize::from(row - inner.y)))
-}
-
-/// The network row under a point in the Networks pane, using the same rows and order as
-/// `draw_networks`.
-pub fn network_at(app: &App, area: Rect, col: u16, row: u16) -> Option<Network> {
-    let (_, _, offset) = point_in_inner(area, col, row)?;
-    app.numbered_networks()
-        .get(offset)
-        .map(|(network, _)| *network)
 }
 
 /// The Inbox row index under a point in the conversations pane, using the same top and row
@@ -1962,11 +2165,247 @@ mod tests {
         assert_eq!(app.network_for_number(1), Some(Network::Discord));
         assert_eq!(app.network_for_number(2), Some(Network::Slack));
         assert_eq!(app.network_for_number(0), None);
-        assert_eq!(networks_title(&app), " Networks ");
         assert_eq!(inbox_title(&app), " Inbox ");
         app.inbox.network = Some(Network::Slack);
-        assert_eq!(networks_title(&app), " Networks [2] ");
         assert_eq!(inbox_title(&app), " Inbox · 2 Slack ");
+    }
+
+    fn network_status(network: Network, link: Link) -> protocol::NetworkStatus {
+        protocol::NetworkStatus { network, link }
+    }
+
+    fn bar_screen(
+        app: &App,
+        width: u16,
+        height: u16,
+    ) -> (ratatui::Terminal<ratatui::backend::TestBackend>, String) {
+        use ratatui::Terminal;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = usize::from(buffer.area.width);
+        let screen = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (terminal, screen)
+    }
+
+    fn bar_top_row(screen: &str) -> &str {
+        screen.lines().next().unwrap_or("")
+    }
+
+    fn click(col: u16, row: u16) -> crate::app::Msg {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        crate::app::Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn bar_shows_numbers_names_active_brackets_unread_and_state_colours() {
+        use ratatui::style::Color;
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.accounts = vec![
+            account(Network::Telegram),
+            account(Network::Discord),
+            account(Network::Slack),
+            account(Network::Tiny),
+            account(Network::Mattermost),
+        ];
+        app.accounts[1].unread = true;
+        app.accounts[4].attention = 2;
+        app.networks = vec![
+            network_status(Network::Telegram, Link::Connected),
+            network_status(Network::Discord, Link::Connected),
+            network_status(Network::Slack, Link::Offline),
+            network_status(Network::Tiny, Link::Expired),
+            network_status(Network::Mattermost, Link::SignedOut),
+        ];
+        let discord = row("General", 0, "");
+        app.inbox.rows = vec![discord];
+        app.inbox.loaded = true;
+        app.inbox.selected = 0;
+        app.inbox.network = Some(Network::Slack);
+
+        let (terminal, screen) = bar_screen(&app, 80, 24);
+        let top = bar_top_row(&screen);
+        assert!(top.contains("0 All"), "{top:?}");
+        assert!(top.contains("[3 Slack]"), "{top:?}");
+        assert!(top.contains("2 Discord •"), "{top:?}");
+        assert!(top.contains("5 Mattermost •"), "{top:?}");
+        assert!(top.contains("4 Tiny server"), "{top:?}");
+        // Connection/sign-in state is shown by colour: connected green, the rest red.
+        let buffer = terminal.backend().buffer();
+        let style_at = |needle: &str| {
+            let x = top.find(needle).unwrap_or_else(|| panic!("{needle} in {top:?}"));
+            buffer.cell((x as u16, 0)).unwrap().clone()
+        };
+        assert_eq!(style_at("1 Telegram").fg, Color::Green);
+        let discord_cell = style_at("2 Discord");
+        assert_eq!(discord_cell.fg, Color::Green);
+        // Discord is the highlighted Inbox row: emphasised, but not the active filter.
+        assert!(discord_cell.modifier.contains(Modifier::UNDERLINED));
+        assert!(discord_cell.modifier.contains(Modifier::BOLD));
+        assert_ne!(discord_cell.bg, Color::DarkGray);
+        let slack_cell = style_at("3 Slack");
+        assert_eq!(slack_cell.fg, Color::Red);
+        assert_eq!(slack_cell.bg, Color::DarkGray);
+        assert!(!slack_cell.modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(style_at("4 Tiny").fg, Color::Red);
+        assert_eq!(style_at("5 Mattermost").fg, Color::Red);
+        // The highlighted network moves with the Inbox cursor and the open conversation.
+        app.update(
+            Msg::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('1'),
+                KeyModifiers::NONE,
+            )),
+            Instant::now(),
+        );
+        assert_eq!(app.inbox.network, Some(Network::Telegram));
+    }
+
+    #[test]
+    fn clicking_bar_entries_applies_the_same_filter_as_the_number_keys() {
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = crate::app::FocusState::Focused;
+        app.accounts = vec![
+            account(Network::Discord),
+            account(Network::Slack),
+            account(Network::Tiny),
+        ];
+        app.networks = vec![
+            network_status(Network::Discord, Link::Connected),
+            network_status(Network::Slack, Link::Connected),
+            network_status(Network::Tiny, Link::Connected),
+        ];
+        app.accounts[0].unread = true;
+
+        let (_, screen) = bar_screen(&app, 80, 24);
+        let top = bar_top_row(&screen).to_owned();
+        let now = Instant::now();
+        let col_of = |needle: &str| {
+            top.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {top:?}")) as u16
+        };
+        let slack_col = col_of("Slack");
+        app.update(click(slack_col, 0), now);
+        assert_eq!(app.inbox.network, Some(Network::Slack));
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            ask.request,
+            Request::Inbox {
+                network: Some(Network::Slack),
+                ..
+            }
+        )));
+        // The redraw brackets and highlights Slack; clicking the active one changes nothing.
+        let (_, screen) = bar_screen(&app, 80, 24);
+        let top = bar_top_row(&screen).to_owned();
+        assert!(top.contains("[2 Slack]"), "{top:?}");
+        let slack_col = top.find("Slack").unwrap() as u16;
+        app.update(click(slack_col, 0), now);
+        assert_eq!(app.inbox.network, Some(Network::Slack));
+        assert!(app.drain_requests().is_empty());
+        // 0 All clears the filter.
+        let all_col = top.find("All").unwrap() as u16;
+        app.update(click(all_col, 0), now);
+        assert_eq!(app.inbox.network, None);
+        let asks = app.drain_requests();
+        assert!(asks.iter().any(|ask| matches!(
+            ask.request,
+            Request::Inbox { network: None, .. }
+        )));
+    }
+
+    #[test]
+    fn narrow_bar_shortens_names_without_overlap_and_every_entry_stays_clickable() {
+        let mut app = App::new(48, 12);
+        app.connection = Connection::Live { started: 1 };
+        app.focus = crate::app::FocusState::Focused;
+        app.accounts = Network::ALL
+            .into_iter()
+            .map(account)
+            .collect();
+        for account in &mut app.accounts {
+            account.unread = true;
+        }
+        app.networks = Network::ALL
+            .into_iter()
+            .map(|network| network_status(network, Link::Connected))
+            .collect();
+        app.inbox.network = Some(Network::Discord);
+
+        let (_, screen) = bar_screen(&app, 48, 12);
+        let top = bar_top_row(&screen).to_owned();
+        for number in 0..=8u8 {
+            assert!(top.contains(&number.to_string()), "{number} missing in {top:?}");
+        }
+        assert!(top.contains("[2"), "{top:?}");
+
+        let panes = crate::ui::panes_for(&app);
+        let cells = bar_cells(&app, panes.bar);
+        assert_eq!(cells.len(), 9);
+        assert!(cells.iter().all(|cell| cell.rect.width > 0));
+        for pair in cells.windows(2) {
+            assert!(pair[0].rect.right() <= pair[1].rect.x, "{top:?}");
+        }
+        assert!(cells.last().unwrap().rect.right() <= 48);
+        // Every entry can be hit at its drawn column, including the last one.
+        let now = Instant::now();
+        let mut targets = vec![FilterTarget::All];
+        targets.extend(
+            Network::ALL
+                .into_iter()
+                .map(FilterTarget::Network),
+        );
+        for target in targets {
+            let panes = crate::ui::panes_for(&app);
+            let cells = bar_cells(&app, panes.bar);
+            let cell = cells
+                .iter()
+                .find(|cell| cell.target == target)
+                .expect("entry present after the filter changed");
+            let col = cell.rect.x + cell.rect.width / 2;
+            assert_eq!(bar_at(&app, panes.bar, col, 0), Some(target));
+            let expected = match target {
+                FilterTarget::All => None,
+                FilterTarget::Network(network) => Some(network),
+            };
+            app.update(click(col, 0), now);
+            assert_eq!(app.inbox.network, expected);
+        }
+        // Every width keeps all nine entries within the bar without overlap.
+        for width in 48..=200u16 {
+            app.width = width;
+            let panes = crate::ui::panes_for(&app);
+            let cells = bar_cells(&app, panes.bar);
+            assert_eq!(cells.len(), 9, "width {width}");
+            assert!(cells.iter().all(|cell| cell.rect.width > 0), "width {width}");
+            for pair in cells.windows(2) {
+                assert!(
+                    pair[0].rect.right() <= pair[1].rect.x,
+                    "overlap at width {width}"
+                );
+            }
+            assert!(
+                cells.last().unwrap().rect.right() <= width,
+                "overflow at width {width}"
+            );
+        }
+        // At wider widths the names come back while still fitting the whole bar.
+        app.update(crate::app::Msg::Resize(120, 24), now);
+        let (_, screen) = bar_screen(&app, 120, 24);
+        let top = bar_top_row(&screen).to_owned();
+        assert!(top.contains("Mattermost •"), "{top:?}");
+        assert!(top.contains("Telegram"), "{top:?}");
     }
 
     #[test]
@@ -1976,6 +2415,11 @@ mod tests {
         use std::time::Instant;
 
         let mut app = App::new(80, 24);
+        app.accounts = vec![account(Network::Discord), account(Network::Slack)];
+        app.networks = vec![
+            network_status(Network::Discord, Link::Connected),
+            network_status(Network::Slack, Link::Connected),
+        ];
         let discord = row("General", 0, "");
         let slack_account = AccountKey {
             network: Network::Slack,
@@ -1990,13 +2434,20 @@ mod tests {
         app.inbox.loaded = true;
         app.inbox.selected = 0;
         assert_eq!(emphasised_network(&app), Some(Network::Discord));
-        let focused = network_style(&app, Network::Discord, Color::Green);
-        let rest = network_style(&app, Network::Slack, Color::Green);
+        let entries = bar_entries(&app);
+        let find = |network| {
+            entries
+                .iter()
+                .find(|entry| entry.target == FilterTarget::Network(network))
+                .unwrap()
+        };
+        let focused = bar_entry_style(find(Network::Discord));
+        let rest = bar_entry_style(find(Network::Slack));
         assert!(focused.add_modifier.contains(Modifier::BOLD));
         assert!(focused.add_modifier.contains(Modifier::UNDERLINED));
-        assert_eq!(focused.bg, Some(Color::DarkGray));
+        assert_eq!(focused.fg, Some(Color::Green));
         assert!(!rest.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(rest.bg, None);
+        assert_eq!(rest.fg, Some(Color::Green));
 
         let now = Instant::now();
         app.update(
@@ -2005,12 +2456,19 @@ mod tests {
         );
         assert_eq!(app.inbox.selected, 1);
         assert_eq!(emphasised_network(&app), Some(Network::Slack));
-        assert!(network_style(&app, Network::Slack, Color::Green)
+        let entries = bar_entries(&app);
+        let find = |network| {
+            entries
+                .iter()
+                .find(|entry| entry.target == FilterTarget::Network(network))
+                .unwrap()
+        };
+        assert!(bar_entry_style(find(Network::Slack))
             .add_modifier
-            .contains(Modifier::BOLD));
-        assert!(!network_style(&app, Network::Discord, Color::Green)
+            .contains(Modifier::UNDERLINED));
+        assert!(!bar_entry_style(find(Network::Discord))
             .add_modifier
-            .contains(Modifier::BOLD));
+            .contains(Modifier::UNDERLINED));
 
         app.open = Some(OpenConversation {
             key: discord.key.clone(),
@@ -2028,12 +2486,19 @@ mod tests {
             typists: Vec::new(),
         });
         assert_eq!(emphasised_network(&app), Some(Network::Discord));
-        assert!(network_style(&app, Network::Discord, Color::Green)
+        let entries = bar_entries(&app);
+        let find = |network| {
+            entries
+                .iter()
+                .find(|entry| entry.target == FilterTarget::Network(network))
+                .unwrap()
+        };
+        assert!(bar_entry_style(find(Network::Discord))
             .add_modifier
-            .contains(Modifier::BOLD));
-        assert!(!network_style(&app, Network::Slack, Color::Green)
+            .contains(Modifier::UNDERLINED));
+        assert!(!bar_entry_style(find(Network::Slack))
             .add_modifier
-            .contains(Modifier::BOLD));
+            .contains(Modifier::UNDERLINED));
     }
 
     // --- Phase 2 navigation tests ---

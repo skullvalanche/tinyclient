@@ -265,7 +265,6 @@ impl WatchState {
 struct ColumnDrag {
     divider: ui::Divider,
     start_col: u16,
-    start_networks: u16,
     start_conversations: u16,
     start_thread: u16,
     moved: bool,
@@ -503,7 +502,7 @@ impl App {
         std::mem::take(&mut self.restart_client)
     }
 
-    /// Networks shown in the Networks pane, in pane order, numbered from 1.
+    /// Networks shown in the network bar, in pane order, numbered from 1.
     pub fn numbered_networks(&self) -> Vec<(Network, usize)> {
         Network::ALL
             .into_iter()
@@ -1009,8 +1008,7 @@ impl App {
             self.columns = crate::columns::Columns::default();
             self.save_columns = true;
             let after = ui::panes_for(self);
-            return before.networks.width != after.networks.width
-                || before.conversations.width != after.conversations.width
+            return before.conversations.width != after.conversations.width
                 || before.messages.width != after.messages.width
                 || before.thread.width != after.thread.width
                 || before.thread_replaces != after.thread_replaces;
@@ -1020,7 +1018,6 @@ impl App {
         self.drag = Some(ColumnDrag {
             divider,
             start_col: col,
-            start_networks: panes.networks.width,
             start_conversations: panes.conversations.width,
             start_thread: panes.thread.width,
             moved: false,
@@ -1035,7 +1032,6 @@ impl App {
         };
         let delta = i32::from(col) - i32::from(drag.start_col);
         let start = match drag.divider {
-            ui::Divider::Networks => drag.start_networks,
             ui::Divider::Conversations => drag.start_conversations,
             ui::Divider::Thread => drag.start_thread,
         };
@@ -1045,23 +1041,20 @@ impl App {
         };
         let mut next = self.columns;
         match drag.divider {
-            ui::Divider::Networks => next.networks = target,
             ui::Divider::Conversations => next.conversations = target,
             ui::Divider::Thread => next.thread = target,
         }
         let widths = crate::columns::widths(self.width, next);
         match drag.divider {
-            ui::Divider::Networks => next.networks = widths.0,
-            ui::Divider::Conversations => next.conversations = widths.1,
+            ui::Divider::Conversations => next.conversations = widths.0,
             ui::Divider::Thread => {
-                let (_, thread_w, _) = crate::columns::thread_split(widths.2, next);
+                let (_, thread_w, _) = crate::columns::thread_split(widths.1, next);
                 next.thread = thread_w;
             }
         }
         let before = ui::panes_for(self);
         let after = ui::panes_with_thread(self.width, self.height, next, self.thread.is_some());
-        let changed = before.networks.width != after.networks.width
-            || before.conversations.width != after.conversations.width
+        let changed = before.conversations.width != after.conversations.width
             || before.messages.width != after.messages.width
             || before.thread.width != after.thread.width
             || before.thread_replaces != after.thread_replaces;
@@ -1133,12 +1126,11 @@ impl App {
         if let Some(divider) = ui::divider_at(&panes, col, row) {
             return self.border_press(divider, col, now) || dirty;
         }
-        if point_in(panes.networks, col, row) {
-            if let Some(network) = ui::sidebar::network_at(self, panes.networks, col, row) {
-                let target = if self.inbox.network == Some(network) {
-                    None
-                } else {
-                    Some(network)
+        if point_in(panes.bar, col, row) {
+            if let Some(hit) = ui::sidebar::bar_at(self, panes.bar, col, row) {
+                let target = match hit {
+                    ui::sidebar::FilterTarget::All => None,
+                    ui::sidebar::FilterTarget::Network(network) => Some(network),
                 };
                 return self.set_inbox_filter(target, now) || dirty;
             }
@@ -4202,7 +4194,7 @@ mod tests {
         let _ = app.drain_requests();
         assert_eq!(app.composer_draft(&alpha_key).as_deref(), Some("half typed"));
 
-        // Leaving the conversation and browsing the sidebar keeps it too.
+        // Leaving the conversation and browsing the list views keeps it too.
         app.update(
             Msg::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)),
             now,
@@ -4289,21 +4281,24 @@ mod tests {
     }
 
     #[test]
-    fn mouse_click_filters_a_network_and_clicking_the_active_one_clears_it() {
+    fn mouse_click_on_the_network_bar_filters_like_the_digit_keys() {
         let now = Instant::now();
         let mut app = App::new(100, 30);
         app.connection = Connection::Live { started: 1 };
         app.accounts = vec![account(Network::Slack), account(Network::Discord)];
-        let panes = ui::panes(app.width, app.height);
-        let numbered = app.numbered_networks();
-        let index = numbered
-            .iter()
-            .position(|(network, _)| *network == Network::Discord)
-            .unwrap();
-        let col = panes.networks.x + 2;
-        let row = panes.networks.y + 1 + index as u16;
+        let panes = ui::panes_for(&app);
+        let col_for = |app: &App, wanted: ui::sidebar::FilterTarget| {
+            (panes.bar.x..panes.bar.right())
+                .find(|&col| {
+                    ui::sidebar::bar_at(app, panes.bar, col, panes.bar.y) == Some(wanted)
+                })
+                .expect("entry on the bar")
+        };
+        let row = panes.bar.y;
+        let discord = col_for(&app, ui::sidebar::FilterTarget::Network(Network::Discord));
+        let all = col_for(&app, ui::sidebar::FilterTarget::All);
         let _ = app.drain_requests();
-        app.update(click_msg(col, row), now);
+        app.update(click_msg(discord, row), now);
         assert_eq!(app.inbox.network, Some(Network::Discord));
         let asks = app.drain_requests();
         assert!(asks.iter().any(|ask| matches!(
@@ -4311,8 +4306,14 @@ mod tests {
             Request::Inbox { network: Some(Network::Discord), .. }
         )));
         assert!(no_send_delete_or_direct(&asks));
-        // Clicking the active network again shows all networks.
-        app.update(click_msg(col, row), now);
+        // Clicking the active network again is the same as pressing its digit again: no change.
+        let discord = col_for(&app, ui::sidebar::FilterTarget::Network(Network::Discord));
+        app.update(click_msg(discord, row), now);
+        assert_eq!(app.inbox.network, Some(Network::Discord));
+        assert!(app.drain_requests().is_empty());
+        // Clicking 0 All clears the filter, like pressing 0.
+        let all = col_for(&app, ui::sidebar::FilterTarget::All);
+        app.update(click_msg(all, row), now);
         assert_eq!(app.inbox.network, None);
         let asks = app.drain_requests();
         assert!(asks.iter().any(|ask| matches!(
@@ -4631,24 +4632,18 @@ mod tests {
         app.inbox.loaded = true;
         let _ = app.drain_requests();
         let panes = ui::panes_for(&app);
-        assert_eq!(
-            (panes.networks.width, panes.conversations.width, panes.messages.width),
-            (14, 32, 54)
-        );
+        assert_eq!((panes.conversations.width, panes.messages.width), (32, 68));
         let row = 4;
-        let first = panes.networks.right() - 1;
+        let border = panes.conversations.right() - 1;
         // Pressing the border starts a drag and clicks nothing behind it.
-        assert!(!app.update(click_msg(first, row), now));
+        assert!(!app.update(click_msg(border, row), now));
         assert!(app.open.is_none());
         assert_eq!(app.inbox.selected, 0);
         assert!(app.drain_requests().is_empty());
-        // Dragging right widens Networks, taking width from the message pane.
-        assert!(app.update(drag_msg(first + 6, row), now));
+        // Dragging right widens the conversation list, taking width from the message pane.
+        assert!(app.update(drag_msg(border + 6, row), now));
         let resized = ui::panes_for(&app);
-        assert_eq!(
-            (resized.networks.width, resized.conversations.width, resized.messages.width),
-            (20, 32, 48)
-        );
+        assert_eq!((resized.conversations.width, resized.messages.width), (38, 62));
         assert!(app.open.is_none());
         assert_eq!(app.inbox.selected, 0);
         assert!(app.drain_requests().is_empty());
@@ -4657,37 +4652,29 @@ mod tests {
         let maxed = ui::panes_for(&app);
         assert_eq!(maxed.messages.width, crate::columns::MESSAGES_MIN);
         assert_eq!(
-            maxed.networks.width,
-            100 - crate::columns::CONVERSATIONS_MIN - crate::columns::MESSAGES_MIN
+            maxed.conversations.width,
+            100 - crate::columns::MESSAGES_MIN
         );
         assert!(!app.update(drag_msg(501, row), now), "no width change, no redraw");
         assert!(!app.update(up_msg(501, row), now));
         let saved = app.take_save_columns().expect("saved when the drag ends");
-        assert_eq!(saved.networks, maxed.networks.width);
+        assert_eq!(saved.conversations, maxed.conversations.width);
         assert!(app.take_save_columns().is_none());
 
-        // The second border resizes the conversation list and the message pane.
+        // Dragging left narrows the list to its minimum and keeps the message pane usable.
         let mut app = App::new(100, 30);
         app.connection = Connection::Live { started: 1 };
         let panes = ui::panes_for(&app);
-        let second = panes.conversations.right() - 1;
-        assert!(!app.update(click_msg(second, row), now));
-        assert!(app.update(drag_msg(second - 10, row), now));
+        let border = panes.conversations.right() - 1;
+        assert!(!app.update(click_msg(border, row), now));
+        assert!(app.update(drag_msg(border - 10, row), now));
         let resized = ui::panes_for(&app);
-        assert_eq!(
-            (resized.networks.width, resized.conversations.width, resized.messages.width),
-            (14, 22, 64)
-        );
-        // Dragging past the conversation minimum clamps the list and keeps it usable.
+        assert_eq!((resized.conversations.width, resized.messages.width), (22, 78));
         assert!(app.update(drag_msg(0, row), now));
         let minned = ui::panes_for(&app);
         assert_eq!(minned.conversations.width, crate::columns::CONVERSATIONS_MIN);
-        assert!(minned.networks.width >= crate::columns::NETWORKS_MIN);
         assert!(minned.messages.width >= crate::columns::MESSAGES_MIN);
-        assert_eq!(
-            minned.networks.width + minned.conversations.width + minned.messages.width,
-            100
-        );
+        assert_eq!(minned.conversations.width + minned.messages.width, 100);
         assert!(!app.update(drag_msg(0, row), now), "clamped width did not change");
         app.update(up_msg(0, row), now);
         assert_eq!(
@@ -4699,7 +4686,7 @@ mod tests {
         let mut app = App::new(100, 30);
         app.columns = crate::columns::Columns::new(24, 20);
         let panes = ui::panes_for(&app);
-        let border = panes.networks.right() - 1;
+        let border = panes.conversations.right() - 1;
         assert!(!app.update(click_msg(border, row), now));
         let moved = Msg::Mouse(MouseEvent {
             kind: MouseEventKind::Moved,
@@ -4718,7 +4705,7 @@ mod tests {
         let mut app = App::new(100, 30);
         app.columns = crate::columns::Columns::new(24, 20);
         let panes = ui::panes_for(&app);
-        let border = panes.networks.right() - 1;
+        let border = panes.conversations.right() - 1;
         let row = 3;
         assert!(!app.update(click_msg(border, row), now));
         let dirty = app.update(click_msg(border, row), now + Duration::from_millis(120));
@@ -4736,16 +4723,10 @@ mod tests {
         let (mut app, _key, _) = column_app(120, 30);
         app.columns = crate::columns::Columns::new(30, 50);
         let wide = ui::panes_for(&app);
-        assert_eq!(
-            (wide.networks.width, wide.conversations.width, wide.messages.width),
-            (30, 50, 40)
-        );
+        assert_eq!((wide.conversations.width, wide.messages.width), (50, 70));
         app.update(Msg::Resize(60, 30), now);
         let narrow = ui::panes_for(&app);
-        assert_eq!(
-            (narrow.networks.width, narrow.conversations.width, narrow.messages.width),
-            (28, 12, 20)
-        );
+        assert_eq!((narrow.conversations.width, narrow.messages.width), (40, 20));
         assert_eq!(app.columns, crate::columns::Columns::new(30, 50));
         // Drawing at the narrow width does not touch the stored preference.
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 30)).unwrap();
@@ -4754,10 +4735,7 @@ mod tests {
         // Growing the terminal restores the saved preference.
         app.update(Msg::Resize(120, 30), now);
         let restored = ui::panes_for(&app);
-        assert_eq!(
-            (restored.networks.width, restored.conversations.width, restored.messages.width),
-            (30, 50, 40)
-        );
+        assert_eq!((restored.conversations.width, restored.messages.width), (50, 70));
     }
 
     #[test]
@@ -4775,7 +4753,7 @@ mod tests {
         let wide_lines = app_layout(&app).lines.len();
         let wide_cols = app_layout(&app).boxes[0].cols;
         // Make the conversation list wide enough that the message pane is at its minimum.
-        app.columns = crate::columns::Columns::new(14, 66);
+        app.columns = crate::columns::Columns::new(14, 80);
         let panes = ui::panes_for(&app);
         assert_eq!(panes.messages.width, crate::columns::MESSAGES_MIN);
         let narrow_lines = app_layout(&app).lines.len();

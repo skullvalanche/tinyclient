@@ -37,7 +37,7 @@ composer.
 - Composer drafts are kept per conversation key, and a thread is its own conversation key with
   its own compose box. Text in the thread box is sent only to the thread, never to the parent
   conversation, and the parent's unsent text stays parked with the parent. Opening another
-  conversation (palette jump, network filter, sidebar navigation) parks the half-typed message
+  conversation (palette jump, network filter, list navigation) parks the half-typed message
   with its original conversation, and closes an open thread. Unsent text lasts only while the
   client runs: drafts are never saved to or loaded from chatd. Sending happens only on an
   explicit `Enter` in a composer; paste only inserts text.
@@ -61,7 +61,7 @@ composer.
 | `src/open.rs` | Link/file extraction from a message, scheme and file-type guards, quarantine marking, `/usr/bin/open` launcher seam, chooser state. |
 | `src/time.rs` | Local clock and day labels copied from `gui/time.rs` and `conversation/when.rs`. |
 | `src/ui/mod.rs` | `panes(width, height)`, `draw`, status line and hints, shared layout helpers. |
-| `src/ui/sidebar.rs` | Networks rail, Inbox list, Home, Folders, Spaces, Tree, Threads and Topics views, unread badges, watching rows. |
+| `src/ui/sidebar.rs` | One-row network filter bar across the top, Inbox list, Home, Folders, Spaces, Tree, Threads and Topics views, unread badges, watching rows. |
 | `src/ui/messages.rs` | Conversation header/list, rich message layout, reactions, media boxes, selection highlight, `visible_newest`, paging display, thread root + reply layout. |
 | `src/ui/thread.rs` | Thread pane drawing, sharing the message and composer drawing with the conversation column. |
 | `src/ui/open.rs` | Link/file chooser overlay drawing and shared click geometry. |
@@ -96,8 +96,9 @@ building this.
   Clicking a new person in the palette only opens the visible StartDirect confirmation prompt;
   clicking the same entry again confirms, like the second `Enter`. Clicking a reaction chip or
   a reaction-picker entry sends `React` directly, which is an explicit reaction action.
-- Click a network row in the Networks pane to filter the Inbox to it; click the active network
-  again to show all networks (same `App::set_inbox_filter` as `Option`+number).
+- Click an entry in the network bar across the top to filter the Inbox to it (same
+  `App::set_inbox_filter` as its number key); click `0 All` to show all networks. Clicking the
+  active network again is the same as pressing its number again: it keeps that filter.
 - Click an Inbox row or a navigation row (Home, Folders, Spaces, Tree, Threads, Topics) to
   select and open it through the same path as `Enter`. Headers and empty space do nothing.
 - Click inside the conversation composer or the thread composer to focus that box; the focused
@@ -127,22 +128,24 @@ building this.
 
 ## Column widths
 
-The columns (Networks, the conversation list, the conversation/composer column and, while a
-thread is open, the thread/composer column at the far right) can be resized with the mouse.
-Drag the border between Networks and the list, between the list and the conversation, or between
-the conversation and the thread pane, left or right. Dragging a border never clicks, opens or
-selects anything under it. Minimum widths are 8 cells for Networks, 12 for the conversation
-list, and 20 for each of the conversation and thread columns; a drag clamps at those limits and
-redraws during the drag only when a column width actually changes. When the terminal is too
-narrow for both the conversation and the thread column, the thread takes the conversation
-pane's place and the conversation column is not drawn.
+The columns (the conversation list, the conversation/composer column and, while a thread is
+open, the thread/composer column at the far right) can be resized with the mouse. The network
+bar is a single row across the top and has no resizable width. Drag the border between the list
+and the conversation, or between the conversation and the thread pane, left or right. Dragging
+a border never clicks, opens or selects anything under it. Minimum widths are 12 cells for the
+conversation list and 20 for each of the conversation and thread columns; a drag clamps at
+those limits and redraws during the drag only when a column width actually changes. The width
+the old Networks column used now goes to the message column. When the terminal is too narrow
+for both the conversation and the thread column, the thread takes the conversation pane's
+place and the conversation column is not drawn.
 
-Double-click any border to reset all widths to their defaults (14 for Networks, 32 for the list
-and 44 for the thread pane). The chosen widths are saved when a drag ends in a small file named
-`tui-layout` inside the support directory from `protocol::support_dir()` (so `TINYCLIENT_DIR`
-runs keep their own). Writing happens on a worker thread, not the drawing thread; a missing or
-bad file means the defaults, and an older file without a thread width uses the default thread
-width.
+Double-click the border to reset all widths to their defaults (32 for the list and 44 for the
+thread pane). The chosen widths are saved when a drag ends in a small file named `tui-layout`
+inside the support directory from `protocol::support_dir()` (so `TINYCLIENT_DIR` runs keep
+their own). Writing happens on a worker thread, not the drawing thread; a missing or bad file
+means the defaults. A file saved by the version with the Networks rail, including its
+`networks` width, still loads: that legacy width is kept in the file and ignored for drawing,
+and an older file without a thread width uses the default thread width.
 
 When the terminal window shrinks, the widths are clamped for drawing and hit-testing so every
 column stays usable, without overwriting the saved preference; growing the window restores the
@@ -165,7 +168,7 @@ a conversation); within one pane every key has one meaning.
 | `Ctrl+K` | Open the command palette; while the palette is open, close it. While the picker is open, close the picker and open the palette. |
 | `Ctrl+O` | Open the emoji/sticker/GIF picker for the open conversation (not in the palette). |
 
-### Inbox and navigation list (Networks pane focus is the left rail; the list has focus)
+### Inbox and navigation list (the network bar has no keyboard focus; the list has focus)
 
 | Key | Action |
 |---|---|
@@ -320,13 +323,23 @@ navigation uses, so Space conversations and threads behave the same from both.
 
 ## Networks and inbox filtering
 
-Each signed-in network gets a number in the Networks pane, in pane order from 1, and each Inbox
-row carries the matching number in front. Option+1 through Option+9 filter the Inbox to that
-network; Option+0 clears the filter and shows all networks. Filtering sends `Request::Inbox`
-with its `network` field rather than hiding rows locally, clears the cursor and scroll, reloads
-the first page, refreshes `Watching.rows`, and leaves an open conversation open. The Networks
-pane title and the Inbox title show the active filter, and the filtered network is marked in
-the Networks pane.
+The one-row bar across the top shows `0 All` and each signed-in network with its number, in
+order from 1; each Inbox row carries the matching number in front. The active filter is shown
+with brackets and a highlighted background, and `•` after a network marks unread activity.
+Connection/sign-in state is shown by colour (connected green; offline, expired and signed-out
+red). The network of the highlighted Inbox row (or the open conversation) is bold and
+underlined, which is distinguishable from the active filter's brackets and highlight. When
+the names do not fit the terminal width, names are shortened evenly to keep every entry on
+screen and clickable, and at the narrowest widths only the numbers, bullets and brackets
+remain. The bar has no keyboard focus of its own; its click targets are the same filters as
+the number keys.
+
+Option+1 through Option+9 filter the Inbox to that network; Option+0 clears the filter and
+shows all networks. Plain digits and the iTerm2 Option-composed characters work the same way
+while no text input has focus. Filtering sends `Request::Inbox` with its `network` field rather
+than hiding rows locally, clears the cursor and scroll, reloads the first page, refreshes
+`Watching.rows`, and leaves an open conversation open. The Inbox title also shows the active
+filter. Clicking a bar entry applies its filter; clicking `0 All` clears it.
 
 Real Alt+digit events work in both panes. iTerm2's default Option setting composes characters
 instead of sending Alt: on a US layout Option+1..9 and Option+0 produce `¡ ™ £ ¢ ∞ § ¶ • ª º`,
@@ -343,5 +356,6 @@ picker and the palette those keys are text (see the key table).
   composer draft isolation across jumps/filters/navigation, mouse clicks/wheel/hover
   hit-testing and its safety rules, drag-to-resize column widths, saved-width parsing and
   clamping, opening links and files with their scheme/file-type/masked-link/option-like guards,
-  the chooser, fetch-then-open and failures, and layout with ratatui's `TestBackend`. The demo chatd test in `client.rs` runs when `chatd` has been built beside the
+  the chooser, fetch-then-open and failures, and layout with ratatui's `TestBackend`
+  (including the network bar's content, clicks and narrow-width shortening). The demo chatd test in `client.rs` runs when `chatd` has been built beside the
   test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.

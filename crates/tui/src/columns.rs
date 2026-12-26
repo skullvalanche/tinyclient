@@ -1,11 +1,14 @@
-//! Saved column widths: the Networks rail, the middle conversation list and the thread pane. The
-//! widths are a user preference, clamped for the current terminal width when drawing so
+//! Saved column widths: the middle conversation list and the thread pane. The `networks` field
+//! is kept so files written while the left rail existed still load and new files stay readable;
+//! the rail is now a one-row bar across the top and its old width goes to the message column.
+//! The widths are a user preference, clamped for the current terminal width when drawing so
 //! shrinking the window never overwrites what was chosen. The file is tiny and lives in
 //! `protocol::support_dir`.
 
 use std::path::{Path, PathBuf};
 
 /// Smallest usable widths. The message pane needs room for wrapped text and images.
+/// `NETWORKS_MIN` and `NETWORKS_DEFAULT` only validate and write the legacy saved value.
 pub const NETWORKS_MIN: u16 = 8;
 pub const CONVERSATIONS_MIN: u16 = 12;
 pub const MESSAGES_MIN: u16 = 20;
@@ -54,23 +57,21 @@ impl Columns {
     }
 }
 
-/// Clamps the preference to the terminal: each column keeps its minimum and the message pane gets
-/// whatever is left (at least [`MESSAGES_MIN`] whenever the terminal is wide enough). The saved
-/// preference is not modified.
-pub fn widths(terminal_width: u16, columns: Columns) -> (u16, u16, u16) {
-    let minimum_total = NETWORKS_MIN + CONVERSATIONS_MIN + MESSAGES_MIN;
+/// Clamps the preference to the terminal: both columns keep their minimum and the message pane
+/// gets whatever is left (at least [`MESSAGES_MIN`] whenever the terminal is wide enough). The
+/// saved `networks` width is ignored so the space the left rail freed goes to the message column.
+/// The saved preference is not modified.
+pub fn widths(terminal_width: u16, columns: Columns) -> (u16, u16) {
+    let minimum_total = CONVERSATIONS_MIN + MESSAGES_MIN;
     if terminal_width < minimum_total {
-        let networks = NETWORKS_MIN.min(terminal_width);
-        let conversations = CONVERSATIONS_MIN.min(terminal_width.saturating_sub(networks));
-        let messages = terminal_width.saturating_sub(networks + conversations);
-        return (networks, conversations, messages);
+        let conversations = CONVERSATIONS_MIN.min(terminal_width);
+        let messages = terminal_width.saturating_sub(conversations);
+        return (conversations, messages);
     }
-    let max_networks = terminal_width - CONVERSATIONS_MIN - MESSAGES_MIN;
-    let networks = columns.networks.clamp(NETWORKS_MIN, max_networks);
-    let max_conversations = terminal_width - networks - MESSAGES_MIN;
+    let max_conversations = terminal_width - MESSAGES_MIN;
     let conversations = columns.conversations.clamp(CONVERSATIONS_MIN, max_conversations);
-    let messages = terminal_width - networks - conversations;
-    (networks, conversations, messages)
+    let messages = terminal_width - conversations;
+    (conversations, messages)
 }
 
 /// Splits the right-hand area between the conversation and the thread pane. When there is not
@@ -240,21 +241,30 @@ mod tests {
     }
 
     #[test]
+    fn a_current_file_with_a_networks_width_still_loads_and_frees_that_width() {
+        let old = parse("networks 30\nconversations 50\nthread 44\n").unwrap();
+        assert_eq!(old, Columns::with_thread(30, 50, 44));
+        // The old networks width is not drawn; the message column gets it.
+        assert_eq!(widths(120, old), (50, 70));
+        assert_eq!(widths(120, Columns::default()), (32, 88));
+    }
+
+    #[test]
     fn clamping_keeps_every_column_usable_without_changing_the_preference() {
         let wide = Columns::new(30, 50);
-        assert_eq!(widths(120, wide), (30, 50, 40));
+        assert_eq!(widths(120, wide), (50, 70));
         assert_eq!(wide, Columns::new(30, 50));
         // Shrinking clamps for drawing only.
-        let (net, conv, msg) = widths(60, wide);
-        assert_eq!((net, conv, msg), (28, 12, 20));
+        let (conv, msg) = widths(60, wide);
+        assert_eq!((conv, msg), (40, 20));
         assert_eq!(wide, Columns::new(30, 50));
-        let (net, conv, msg) = widths(48, Columns::default());
-        assert!(net >= NETWORKS_MIN && conv >= CONVERSATIONS_MIN && msg >= MESSAGES_MIN);
-        assert_eq!(net + conv + msg, 48);
-        for width in 48..=200u16 {
-            let (net, conv, msg) = widths(width, Columns::new(5, 500));
-            assert!(net >= NETWORKS_MIN && conv >= CONVERSATIONS_MIN && msg >= MESSAGES_MIN);
-            assert_eq!(net + conv + msg, width);
+        let (conv, msg) = widths(48, Columns::default());
+        assert!(conv >= CONVERSATIONS_MIN && msg >= MESSAGES_MIN);
+        assert_eq!(conv + msg, 48);
+        for width in 32..=200u16 {
+            let (conv, msg) = widths(width, Columns::new(5, 500));
+            assert!(conv >= CONVERSATIONS_MIN && msg >= MESSAGES_MIN);
+            assert_eq!(conv + msg, width);
         }
     }
 }
