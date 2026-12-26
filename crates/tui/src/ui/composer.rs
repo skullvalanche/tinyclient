@@ -158,6 +158,9 @@ struct Entry {
     reply: Option<ReplyTarget>,
     edit: Option<Editing>,
     saved_draft: String,
+    /// Cleared once the box has been used: a row read before chatd took a later draft
+    /// write would otherwise put old text back.
+    adoptable: bool,
     draft_due: Option<Instant>,
     last_typing: Option<Instant>,
     pending_send: Option<PendingSend>,
@@ -176,6 +179,7 @@ impl Entry {
             reply: None,
             edit: None,
             saved_draft: saved,
+            adoptable: true,
             draft_due: None,
             last_typing: None,
             pending_send: None,
@@ -273,6 +277,7 @@ impl Composer {
                 continue;
             }
             entry.draft_due = None;
+            entry.adoptable = false;
             let text = draft_text(entry.editor.text());
             if text != entry.saved_draft {
                 entry.saved_draft = text.clone();
@@ -289,7 +294,8 @@ impl Composer {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
-        if entry.edit.is_some()
+        if !entry.adoptable
+            || entry.edit.is_some()
             || !entry.editor.text().is_empty()
             || !entry.saved_draft.is_empty()
             || !entry.tokens.is_empty()
@@ -1619,6 +1625,7 @@ impl App {
                 reply_to: reply_to.clone(),
             });
             entry.completion = None;
+            entry.adoptable = false;
         }
         self.notice = None;
         self.ask(
@@ -2323,6 +2330,27 @@ mod tests {
             "a\nb\ncline one\nline two\n"
         );
         assert!(app.drain_requests().iter().all(|ask| !matches!(ask.request, Request::Send { .. })));
+    }
+
+    #[test]
+    fn a_stale_row_draft_does_not_refill_the_composer_after_a_send() {
+        let now = Instant::now();
+        let (mut app, key) = open_app("General");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE, now);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        let client_id = app
+            .drain_requests()
+            .into_iter()
+            .find_map(|ask| match ask.request {
+                Request::Send { client_id, .. } => Some(client_id),
+                _ => None,
+            })
+            .expect("a send");
+        app.composer_send_succeeded(&key, &client_id, now);
+        app.composer.adopt_stored_draft(&key, "h");
+        assert_eq!(app.composer_draft(&key).as_deref(), Some(""));
     }
 
     #[test]
