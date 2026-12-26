@@ -170,6 +170,7 @@ pub fn sections() -> Vec<Section> {
                 row("T", vec![plain('T')], "Open the selected message's thread in the thread pane (or start one where allowed)."),
                 row("o", vec![plain('o')], "Open the selected message's link or file; more than one or a risky link opens the chooser."),
                 row("J", vec![plain('J')], "In a read-only preview, ask to join this channel; y, Y or Enter confirms."),
+                row("a", vec![plain('a')], "Open the attach-path prompt for this conversation or thread (with ~ expansion and Tab completion)."),
                 row("s", vec![plain('s')], "Toggle showing spoilers."),
                 row("Enter, i", vec![key(KeyCode::Enter), plain('i')], "Focus this pane's composer (conversation or thread)."),
                 row("Esc, h, Left, Backspace", vec![key(KeyCode::Esc), plain('h'), key(KeyCode::Left), key(KeyCode::Backspace)], "Close the thread pane first if open, otherwise leave the conversation back to the list."),
@@ -207,6 +208,8 @@ pub fn sections() -> Vec<Section> {
                 row("Ctrl+H", vec![ctrl('h')], "Backspace."),
                 row("Ctrl+D, Ctrl+Delete", vec![ctrl('d'), exact(KeyCode::Delete, KeyModifiers::CONTROL)], "Delete right."),
                 row("Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y", vec![ctrl('z'), exact(KeyCode::Char('z'), ctrl_shift), ctrl('y')], "Undo / redo / redo."),
+                row("Ctrl+G", vec![ctrl('g')], "Open the attach-path prompt for this composer (type a path with ~ expansion and Tab completion)."),
+                row("Ctrl+X", vec![ctrl('x')], "Remove the last staged attachment from this composer."),
                 row("Ctrl+C", vec![ctrl('c')], "Quit."),
             ],
         },
@@ -276,6 +279,20 @@ pub fn sections() -> Vec<Section> {
             ],
         },
         Section {
+            title: "Attach path prompt (Ctrl+G, a, or the palette)",
+            rows: vec![
+                row("Printable characters, digits", vec![text()], "Type the file path as text (~ expands to your home directory). ? and digits are text."),
+                row("Tab", vec![key(KeyCode::Tab)], "Complete the path (directory listing runs off the drawing thread)."),
+                row("Enter", vec![key(KeyCode::Enter)], "Attach the path (or insert it as text when opened as Insert path as text)."),
+                row("Ctrl+Enter, Option+Enter", vec![exact(KeyCode::Enter, KeyModifiers::CONTROL), exact(KeyCode::Enter, KeyModifiers::ALT)], "Insert the path into the composer as ordinary text instead of attaching it."),
+                row("Backspace", vec![key(KeyCode::Backspace)], "Delete the last path character."),
+                row("Ctrl+U", vec![ctrl('u')], "Clear the path."),
+                row("Esc", vec![key(KeyCode::Esc)], "Close without attaching or inserting anything."),
+                row("Ctrl+K", vec![ctrl('k')], "Close the prompt and open the command palette."),
+                row("Ctrl+C", vec![ctrl('c')], "Quit."),
+            ],
+        },
+        Section {
             title: "Help (this screen)",
             rows: vec![
                 row("Up / k, Down / j", vec![key(KeyCode::Up), plain('k'), key(KeyCode::Down), plain('j')], "Scroll up / down one line."),
@@ -286,7 +303,7 @@ pub fn sections() -> Vec<Section> {
             ],
         },
         Section {
-            title: "Mouse",
+            title: "Mouse and paste",
             rows: vec![
                 mouse("Click", "Network bar entry filters the Inbox to that network; click 0 All to show all."),
                 mouse("Click", "Apps row opens or closes it; Show N more lists all apps; an app opens that conversation."),
@@ -297,6 +314,7 @@ pub fn sections() -> Vec<Section> {
                 mouse("Click", "A reaction chip toggles that reaction; a reaction-picker entry sends React."),
                 mouse("Click", "A thread line opens that message's thread; a link or file row opens it (masked links show the chooser)."),
                 mouse("Click", "Palette, picker and channel-browser rows choose as Enter does; clicking outside the browser closes it."),
+                mouse("Paste", "A pasted path to an existing file is staged as an attachment in the destination composer; paste never sends."),
                 mouse("Wheel", "Scrolls the pane under the pointer: messages 3 lines, Inbox/navigation 3 rows, palette 1 entry, picker one grid row/item, browser one row."),
                 mouse("Drag border", "Resizes the conversation list or thread column (clamped at the minimum widths); never clicks through."),
                 mouse("Double-click border", "Resets all column widths to their defaults."),
@@ -617,6 +635,12 @@ mod tests {
         assert!(handled);
         assert!(!app.help.open);
         assert_eq!(app.search.query, "?");
+        // In a channel-browser filter box, ? is text too.
+        let mut app = App::new(80, 24);
+        app.browse.open = true;
+        assert!(crate::ui::browse::handle_key(&mut app, question, now));
+        assert!(!app.help.open);
+        assert_eq!(app.browse.query, "?");
     }
 
     #[test]

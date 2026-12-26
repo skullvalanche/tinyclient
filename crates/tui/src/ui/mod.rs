@@ -4,6 +4,7 @@
 //! sit below it, and the status line runs along the bottom. Each pane lives in its own file so
 //! Phase 2 tasks can grow it without touching the others.
 
+pub mod attach;
 pub mod browse;
 pub mod channel;
 pub mod composer;
@@ -213,6 +214,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     browse::draw(frame, app);
     channel::draw(frame, app);
     help::draw(frame, app);
+    attach::draw(frame, app);
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {

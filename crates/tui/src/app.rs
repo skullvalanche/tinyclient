@@ -180,6 +180,7 @@ pub enum Msg {
         result: Result<Box<Response>, ClientError>,
     },
     Paste(String),
+    Attach(crate::attach::Event),
     Mouse(MouseEvent),
 }
 
@@ -359,6 +360,10 @@ pub struct App {
     pub browse: ui::browse::Browser,
     pub help: ui::help::HelpState,
     pub leave_confirm: Option<crate::channel::LeaveConfirm>,
+    pub(crate) attach_prompt: ui::attach::Prompt,
+    pub(crate) attach_jobs: Vec<crate::attach::Job>,
+    pub(crate) attach_worker: Option<std::sync::mpsc::Sender<crate::attach::Job>>,
+    pub(crate) attach_seq: u64,
     launcher: Box<dyn open::Launcher>,
     open_dir: std::path::PathBuf,
     pending_open: HashMap<(AccountKey, String), PendingOpen>,
@@ -402,6 +407,10 @@ impl App {
             browse: ui::browse::Browser::default(),
             help: ui::help::HelpState::default(),
             leave_confirm: None,
+            attach_prompt: ui::attach::Prompt::default(),
+            attach_jobs: Vec::new(),
+            attach_worker: None,
+            attach_seq: 0,
             launcher: default_launcher(),
             open_dir: protocol::support_dir().join("tui-open"),
             pending_open: HashMap::new(),
@@ -707,7 +716,8 @@ impl App {
             && self.open_chooser.is_none()
             && !self.browse.open
             && !self.help.open
-            && self.leave_confirm.is_none();
+            && self.leave_confirm.is_none()
+            && !self.attach_prompt.open;
         let focused = self.focus == FocusState::Focused && readable;
         Watching {
             conversation: self.active_key(),
@@ -805,7 +815,8 @@ impl App {
             || self.open_chooser.is_some()
             || self.browse.open
             || self.help.open
-            || self.leave_confirm.is_some();
+            || self.leave_confirm.is_some()
+            || self.attach_prompt.open;
         let dirty = match msg {
             Msg::Key(key) => self.on_key(key, now),
             Msg::Focus(focused) => self.on_focus(focused, now),
@@ -823,6 +834,7 @@ impl App {
                 true
             }
             Msg::Paste(text) => self.on_paste(text, now),
+            Msg::Attach(event) => self.handle_attach_event(event, now),
             Msg::Mouse(mouse) => self.on_mouse(mouse, now),
             Msg::Media(event) => self.media.on_event(event),
             Msg::Answer { tag, result } => match result {
@@ -836,7 +848,8 @@ impl App {
                 || self.open_chooser.is_some()
                 || self.browse.open
                 || self.help.open
-                || self.leave_confirm.is_some())
+                || self.leave_confirm.is_some()
+                || self.attach_prompt.open)
             && self.open.is_some()
         {
             self.mark_watch_dirty(now);
@@ -861,6 +874,9 @@ impl App {
             if self.composer.has_confirm() && self.on_confirm_key(key) {
                 return true;
             }
+        }
+        if self.attach_prompt.open {
+            return self.attach_prompt_key(key, now) || dirty;
         }
         if self.leave_confirm.is_some() {
             let _ = crate::channel::on_confirm_key(self, key, now);
@@ -1062,6 +1078,7 @@ impl App {
             KeyAction::ChannelStar => crate::channel::perform(self, crate::channel::ActionKind::Star, now) || dirty,
             KeyAction::ChannelMarkRead => crate::channel::perform(self, crate::channel::ActionKind::MarkRead, now) || dirty,
             KeyAction::ChannelLeave => crate::channel::perform(self, crate::channel::ActionKind::Leave, now) || dirty,
+            KeyAction::AttachFile => self.open_attach_prompt(false, now) || dirty,
             KeyAction::Help => {
                 ui::help::open(self);
                 self.mark_watch_dirty(now);
@@ -1188,7 +1205,7 @@ impl App {
     fn on_mouse_click(&mut self, col: u16, row: u16, now: Instant) -> bool {
         let mut dirty = self.notice.take().is_some() || self.status_note.take().is_some();
         self.touch_input(now);
-        if self.help.open || self.leave_confirm.is_some() {
+        if self.help.open || self.leave_confirm.is_some() || self.attach_prompt.open {
             return dirty;
         }
         if self.browse.open {
@@ -1395,7 +1412,7 @@ impl App {
         if self.help.open {
             return ui::help::scroll(self, delta * 3) || dirty;
         }
-        if self.leave_confirm.is_some() {
+        if self.leave_confirm.is_some() || self.attach_prompt.open {
             return dirty;
         }
         if self.browse.open {
@@ -1601,6 +1618,12 @@ impl App {
                 }
                 changed
             }
+            Change::Upload {
+                conversation,
+                client_id,
+                sent,
+                total,
+            } => self.composer_upload_progress(&conversation, &client_id, sent, total),
             Change::Media { account, file } => {
                 let changed = self.media.observe(&account, &file);
                 let settled = self.settle_pending_open(&account, &file);
@@ -2342,6 +2365,7 @@ impl App {
             || self.browse.open
             || self.help.open
             || self.leave_confirm.is_some()
+            || self.attach_prompt.open
         {
             return;
         }

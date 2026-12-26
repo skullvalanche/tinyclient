@@ -50,6 +50,8 @@ pub enum Command {
     NextUnread,
     SearchMessages,
     ChannelAction(crate::channel::ActionKind),
+    AttachFile,
+    InsertPathText,
     Quit,
 }
 
@@ -166,6 +168,22 @@ pub fn commands(app: &App) -> Vec<CommandEntry> {
                     context: "Command".to_owned(),
                     keywords: crate::channel::keywords(&row, kind),
                     command: Command::ChannelAction(kind),
+                });
+            }
+            if app.can_open_attach_prompt(false) {
+                list.push(CommandEntry {
+                    label: "Attach file…".to_owned(),
+                    context: "Command".to_owned(),
+                    keywords: "attach file image path upload paste".to_owned(),
+                    command: Command::AttachFile,
+                });
+            }
+            if app.can_open_attach_prompt(true) {
+                list.push(CommandEntry {
+                    label: "Insert path as text…".to_owned(),
+                    context: "Command".to_owned(),
+                    keywords: "path text insert paste keep as text".to_owned(),
+                    command: Command::InsertPathText,
                 });
             }
         }
@@ -712,6 +730,14 @@ fn pick(app: &mut App, now: Instant) -> bool {
             Command::ChannelAction(kind) => {
                 close(app);
                 crate::channel::perform(app, kind, now)
+            }
+            Command::AttachFile => {
+                close(app);
+                app.open_attach_prompt(false, now)
+            }
+            Command::InsertPathText => {
+                close(app);
+                app.open_attach_prompt(true, now)
             }
             Command::Quit => {
                 close(app);

@@ -9,8 +9,9 @@ confirmation, a command palette (`Ctrl+K`) searches conversations, people, comma
 messages, a message's thread opens in its own resizable pane at the far right with its own
 composer, a Space's public channels can be browsed, previewed read-only and joined after an
 explicit confirmation, the selected or open conversation can be muted, starred, marked read or
-left where its network allows, and `?` opens a scrollable help screen generated from a table
-tested against the real key map.
+left where its network allows, files and images can be staged from pasted paths or a tab-completed
+path prompt and sent from either composer, and `?` opens a scrollable help screen generated from a
+table tested against the real key map.
 
 ## Safety rules
 
@@ -57,7 +58,20 @@ tested against the real key map.
   conversation (palette jump, network filter, list navigation) parks the half-typed message
   with its original conversation, and closes an open thread. Unsent text lasts only while the
   client runs: drafts are never saved to or loaded from chatd. Sending happens only on an
-  explicit `Enter` in a composer; paste only inserts text.
+  explicit `Enter` in a composer; paste only inserts text or stages files, never sends.
+- Attachments belong to their conversation's composer (the thread composer is its own
+  conversation) and never move to another conversation. Nothing is uploaded until `Enter` is
+  pressed on a composer that visibly lists the attachment(s), name and size, and shows the
+  destination (its title and `Sending as` line). A pasted path to an existing file (shell
+  escaped, possibly several) is staged as an attachment instead of text; ordinary text, a
+  missing path, or a mixed paste that is not all existing paths stays text. The path prompt
+  (`Ctrl+G` in a composer, `a` in a conversation, or the palette's `Attach file…`) accepts `~`
+  expansion and Tab completion off the drawing thread, and `Ctrl+Enter`/`Option+Enter` or the
+  palette's `Insert path as text…` keeps a path as ordinary text. Audio and video are sent as
+  plain files when the network allows, with no playback or recording. Failed sends keep their
+  chips for retry or discard; a refusal shows chatd's words. Nothing here reads a file on the
+  drawing thread: size/kind checks and path completion run on the attachment worker, and
+  drawing only shows the staged chip metadata.
 - Typing in the composer, the picker or the palette is text: printable characters, digits,
   the characters iTerm2 composes with Option on a US layout (`¡ ™ £ ¢ ∞ § ¶ • ª º`) and
   Option+digits are inserted into the text/query and never trigger a command or a network
@@ -83,11 +97,12 @@ tested against the real key map.
 | `src/ui/messages.rs` | Conversation header/list, rich message layout, reactions, media boxes, selection highlight, `visible_newest`, paging display, thread root + reply layout. |
 | `src/ui/thread.rs` | Thread pane drawing, sharing the message and composer drawing with the conversation column. |
 | `src/ui/open.rs` | Link/file chooser overlay drawing and shared click geometry. |
-| `src/ui/composer.rs` + `composer/{edit,format,mention}.rs` | Multiline composer (conversation and thread), sending, reply, edit, delete/discard confirmations, mention and `:name:` completion, typing notices, failed send retry, picker choices. The emoji table is shared from `ui/picker/emoji.rs` (one copy). |
+| `src/ui/composer.rs` + `composer/{edit,format,mention}.rs` | Multiline composer (conversation and thread), sending, staged attachment chips and upload progress, reply, edit, delete/discard confirmations, mention and `:name:` completion, typing notices, failed send retry, picker choices. The emoji table is shared from `ui/picker/emoji.rs` (one copy). |
 | `src/ui/picker.rs` + `picker/{emoji,table}.rs` | Emoji, sticker and GIF picker; message selection; reactions; custom emoji drawing from media; the single emoji table and search. |
 | `src/ui/search.rs` | Command palette and message search (`Ctrl+K`), `Find`, `People`, `SearchMessages`, `SearchNetwork`, `StartDirect` confirmation. |
 | `src/ui/help.rs` | `?` help screen: the table of every key binding and mouse action, scrolling, drawing; a test checks the table against `keys::map`. |
 | `src/channel.rs` + `src/ui/channel.rs` | Channel actions on the selected row or open conversation (mute/unmute, star/unstar, mark read, leave), the desktop's capability/kind conditions, the leave confirmation overlay and its explicit `Request::Leave`. |
+| `src/attach.rs` + `src/ui/attach.rs` | File attachment staging: shell-escaped pasted path parsing, `~` expansion, per-network size/count/archive refusals, the attachment worker (size/kind checks, directory completion), the attach-path prompt overlay and drawing. |
 | `src/ui/{signin,settings}.rs` | Reserved for Phase 3. |
 
 All input (keys, focus, resize, pasted text, chatd answers, media events) arrives as `Msg` on
@@ -252,6 +267,7 @@ a conversation); within one pane every key has one meaning.
 | `T` | Open the selected message's thread in the thread pane (or start a thread there when the desktop client allows it for a message with no thread yet). |
 | `o` | Open the selected message's link or file (the newest when none is selected). With more than one link/file (text links, previews/cards, attachments), or a masked/risky link, show the chooser first. |
 | `J` | In a read-only channel preview, ask `Join this channel?`; `y`, `Y` or `Enter` confirms and sends `Join`, any other key cancels. |
+| `a` | Open the attach-path prompt for this conversation or thread (Tab completes, Enter attaches, `Ctrl+Enter`/`Option+Enter` inserts as text). |
 | `m` | Mute/unmute this conversation where its network offers it (Discord, Slack, Teams, Telegram, Tiny). |
 | `*` | Star/unstar this conversation. |
 | `M` | Mark this unread conversation as read explicitly (`MarkRead` with an empty message id). |
@@ -306,6 +322,8 @@ the thread pane. `Ctrl+T` switches focus back to the conversation composer.
 | `Ctrl+H` | Backspace. |
 | `Ctrl+D`, `Ctrl+Delete` | Delete right. |
 | `Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Y` | Undo / redo / redo. |
+| `Ctrl+G` | Open the attach-path prompt for this composer (Tab completes, Enter attaches, `Ctrl+Enter`/`Option+Enter` inserts as text). |
+| `Ctrl+X` | Remove the last staged attachment from this composer. |
 | `Ctrl+O` | Open the emoji/sticker/GIF picker (choice is inserted, or asks to confirm a sticker/GIF). |
 | `Ctrl+K` | Open the command palette (the draft is parked with this conversation or thread). |
 | `Ctrl+T` | Switch focus to the other composer (conversation or thread) while a thread is open. |
@@ -314,6 +332,20 @@ the thread pane. `Ctrl+T` switches focus back to the conversation composer.
 `:name:` completion offers the shared emoji table plus custom emoji from the account's
 Catalog (asked lazily when a `:name:` trigger appears); `@name` completion offers people and
 channels in the conversation.
+
+### Attach path prompt (`Ctrl+G`, `a`, or the palette's `Attach file…` / `Insert path as text…`)
+
+| Key | Action |
+|---|---|
+| Printable characters, digits | Type the path as text (`~` expands to your home directory); `?` is just text here. |
+| `Tab` | Complete the path; the directory listing runs on the attachment worker, not the drawing thread. |
+| `Enter` | Attach the path (or insert it as text when the prompt was opened as Insert path as text). |
+| `Ctrl+Enter`, `Option+Enter` | Insert the path into the composer as ordinary text instead of attaching it. |
+| `Backspace` | Delete the last path character. |
+| `Ctrl+U` | Clear the path. |
+| `Esc` | Close without attaching or inserting anything. |
+| `Ctrl+K` | Close the prompt and open the command palette. |
+| `Ctrl+C` | Quit. |
 
 ### Help screen (`?`)
 
@@ -400,7 +432,9 @@ Commands include `Show all networks`, one `Show <network>` per signed-in network
 `Browse Threads`, `Browse channels`, `Toggle Unread filter`, `Jump to next unread`,
 `Search messages`, the channel actions offered for the selected row or open conversation
 (`Mute notifications`/`Unmute notifications`, `Star conversation`/`Unstar conversation`,
-`Mark as read`, `Leave channel`/`Leave group`) and `Quit`. Channel actions appear only where
+`Mark as read`, `Leave channel`/`Leave group`), `Attach file…` and `Insert path as text…`
+(when a composer is available where file attachment is allowed / text can be inserted) and
+`Quit`. Channel actions appear only where
 the desktop offers them: mute on Discord, Slack, Teams, Telegram and Tiny; star everywhere;
 mark read for an unread conversation; leave for groups (except paired Messages) and
 Telegram/Slack channels. Choosing Leave from the palette opens the same confirmation rather
@@ -465,6 +499,38 @@ replies, edits, deletes, threads and the picker. `J` in the preview opens the vi
 `Join this channel?` confirmation; only `y`, `Y` or `Enter` sends `Request::Join`, and any other
 key cancels.
 
+## Sending files and images
+
+Attaching uses the desktop's path: `Request::Send` with `Outgoing.files` of `OutgoingFile { path,
+name }`; chatd streams the bytes from disk and reports `Change::Upload` progress, which the
+composer shows as `Uploading …`. Bytes never cross the socket and the TUI never reads a file on
+the drawing thread: the attachment worker stats files off-thread for size and kind/existence,
+and completion lists directories there too.
+
+- A pasted path to an existing file (absolute, `~/…`, `./…`, shell-escaped with quotes or
+  backslashes, or several dragged paths together) stages one chip per file in the destination
+  composer. Ordinary text, a missing path, or a paste with any missing path stays ordinary
+  text. A path pasted while the message pane (not composer) is focused still stages in the open
+  conversation's composer; paste never sends.
+- The path prompt opens with `Ctrl+G` in either composer, `a` in a conversation or thread, or
+  the palette's `Attach file…`. It supports `~` expansion and Tab completion with a common
+  prefix and a candidate list. `Ctrl+Enter`/`Option+Enter`, or the palette's `Insert path as
+  text…`, inserts the typed path as ordinary text instead (keeping a path as text).
+- Each chip shows the file's name and size (and any refusal reason in red); `Ctrl+X` removes the
+  last one. Audio and video files are not special: they go as plain files when the network
+  allows, with no playback or recording.
+- Files are admitted within `Capabilities::max_files` clamped to `ATTACHMENTS_LIMIT` (an album
+  in one `Outgoing.files` list) and `Capabilities::max_file_bytes` with the conversation's
+  `max_file_bytes` override; the desktop's refusal wording is used for folders, missing files,
+  size limits and Tiny archives on a scanning server (`file_scan` without `allow_archives`).
+  Networks with `max_file_bytes == 0` refuse attachments and the prompt is not offered. The
+  composer's text is the caption alongside the files; an empty caption with files is allowed.
+  Chatd's own refusals (for example `images_only`, read-only channels or offline file sends)
+  are shown in chatd's words and the chips stay for retry or discard.
+- Attachments are kept per conversation key (the thread composer has its own key), never move
+  to another conversation, and are not drafts: they are never saved to or loaded from chatd.
+  A successful send clears its chips; a refused send keeps them.
+
 ## Test hooks
 
 - `TINYCLIENT_TUI_PANIC=1` panics after the first frame, to check that the terminal is restored.
@@ -479,7 +545,13 @@ key cancels.
   with their scheme/file-type/masked-link/option-like guards,
   the chooser, fetch-then-open and failures, channel actions and their capability/kind
   conditions, explicit MarkRead from an unopened row, the leave confirmation and its
-  no-send-until-confirmed rule, the palette channel commands, the `?` help screen and its
-  table checked against the real key map, and layout with ratatui's `TestBackend`
-  (including the network bar's content, clicks and narrow-width shortening). The demo chatd test in `client.rs` runs when `chatd` has been built beside the
-  test executable (`cargo build -p chatd --no-default-features`), and is skipped otherwise.
+  no-send-until-confirmed rule, the palette channel commands, pasted file paths (single,
+  several, missing, ordinary text, refusals, albums, captions), the path prompt's completion
+  and attach-as-text mode, attachment isolation across conversations and threads, upload
+  progress and failed-send retention, the `?` help screen and its table checked against the
+  real key map, and layout with ratatui's `TestBackend`
+  (including the network bar's content, clicks and narrow-width shortening). The demo chatd
+  test in `client.rs` runs when `chatd` has been built beside the test executable
+  (`cargo build -p chatd --no-default-features`), sends a file through
+  `Request::Send`/`Outgoing.files` against the demo data and checks `Change::Upload` and the
+  stored attachment, and is skipped otherwise.

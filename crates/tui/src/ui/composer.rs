@@ -12,6 +12,7 @@ mod format;
 mod mention;
 
 use crate::app::{App, FocusPane, OpenConversation, Tag};
+use crate::attach::{self, Chip};
 use crate::keys::ComposerAction;
 use crate::text;
 use crate::ui;
@@ -65,6 +66,8 @@ struct PendingSend {
     client_id: String,
     field: String,
     reply_to: Option<String>,
+    attachment_ids: Vec<u64>,
+    uploaded: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +167,7 @@ struct Entry {
     completion: Option<Completion>,
     dismissed_emoji: Option<usize>,
     dismissed_mention: Option<usize>,
+    attachments: Vec<Chip>,
 }
 
 impl Entry {
@@ -179,6 +183,7 @@ impl Entry {
             completion: None,
             dismissed_emoji: None,
             dismissed_mention: None,
+            attachments: Vec::new(),
         }
     }
 }
@@ -327,6 +332,11 @@ fn typing_interval(network: Network) -> Duration {
 }
 
 /// A client id for a send: digits only, at most 25, and never repeated in this process.
+pub(crate) fn next_chip_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) fn next_client_id() -> String {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let micros = SystemTime::now()
@@ -589,13 +599,49 @@ impl App {
     }
 
     pub(crate) fn on_paste(&mut self, pasted: String, now: Instant) -> bool {
-        if self.composer.confirm.is_some() || !self.composer.focused {
+        if self.attach_prompt.open {
+            return crate::ui::attach::paste_into_prompt(self, pasted);
+        }
+        if self.composer.confirm.is_some() {
             return false;
         }
-        let Some(key) = self.ensure_composer_key() else {
+        let focused = self.composer.focused;
+        let key = if focused {
+            let Some(key) = self.ensure_composer_key() else {
+                return false;
+            };
+            key
+        } else if attach::looks_like_paste(&pasted) {
+            let Some(key) = self.active_key() else {
+                return false;
+            };
+            if self.is_preview(&key) {
+                return false;
+            }
+            self.composer
+                .entries
+                .entry(key.clone())
+                .or_insert_with(Entry::new);
+            key
+        } else {
             return false;
         };
         if self.is_preview(&key) {
+            return false;
+        }
+        let editing = self
+            .composer
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.edit.is_some());
+        if !editing && attach::looks_like_paste(&pasted) {
+            self.attach_jobs.push(attach::Job::InspectPaste {
+                target: key,
+                text: pasted,
+            });
+            return true;
+        }
+        if !focused {
             return false;
         }
         let old_text = match self.composer.entries.get(&key) {
@@ -615,6 +661,296 @@ impl App {
         self.recompute_completion(&key);
         self.send_typing_if_due(&key, now);
         true
+    }
+
+    pub(crate) fn next_attach_id(&mut self) -> u64 {
+        self.attach_seq = self.attach_seq.wrapping_add(1);
+        self.attach_seq
+    }
+
+    pub(crate) fn take_attach_jobs(&mut self) -> Vec<attach::Job> {
+        std::mem::take(&mut self.attach_jobs)
+    }
+
+    pub(crate) fn configure_attach_worker(&mut self, tx: std::sync::mpsc::Sender<attach::Job>) {
+        self.attach_worker = Some(tx);
+    }
+
+    pub(crate) fn attach_worker(&self) -> Option<std::sync::mpsc::Sender<attach::Job>> {
+        self.attach_worker.clone()
+    }
+
+    fn attach_entry_for(&mut self, key: &Key) -> &mut Entry {
+        self.composer
+            .entries
+            .entry(key.clone())
+            .or_insert_with(Entry::new)
+    }
+
+    pub(crate) fn can_open_attach_prompt(&self, as_text: bool) -> bool {
+        let Some(key) = self.active_key() else {
+            return false;
+        };
+        let Some(pane) = self.pane_for_key(&key) else {
+            return false;
+        };
+        if !pane.row.joined {
+            return false;
+        }
+        if self
+            .composer
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.edit.is_some())
+        {
+            return false;
+        }
+        if as_text {
+            return true;
+        }
+        let can = self.capabilities_for(&key);
+        attach::attach_allowed(&can, pane.row.max_file_bytes)
+    }
+
+    /// Opens the path prompt (`as_text` inserts the path as ordinary text instead). The
+    /// composer of the active conversation or thread is its destination.
+    pub(crate) fn open_attach_prompt(&mut self, as_text: bool, _now: Instant) -> bool {
+        let Some(key) = self.active_key() else {
+            self.notice = Some("Open a conversation first.".to_owned());
+            return true;
+        };
+        let Some(pane) = self.pane_for_key(&key) else {
+            self.notice = Some("Open a conversation first.".to_owned());
+            return true;
+        };
+        if !pane.row.joined {
+            self.notice = Some("Preview only — join this channel before attaching files.".to_owned());
+            return true;
+        }
+        let editing = self
+            .composer
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.edit.is_some());
+        if editing {
+            self.notice = Some("Finish editing before attaching files.".to_owned());
+            return true;
+        }
+        if !as_text {
+            let can = self.capabilities_for(&key);
+            if !attach::attach_allowed(&can, pane.row.max_file_bytes) {
+                self.notice = Some(format!(
+                    "{} can't take files here.",
+                    key.network.label()
+                ));
+                return true;
+            }
+        }
+        self.composer.open(key.clone());
+        self.composer.focused = true;
+        self.attach_prompt = crate::ui::attach::Prompt {
+            open: true,
+            target: Some(key),
+            as_text,
+            input: String::new(),
+            pending: None,
+            completion_id: 0,
+            completions: Vec::new(),
+        };
+        self.notice = None;
+        true
+    }
+
+    pub(crate) fn attach_prompt_key(&mut self, key: KeyEvent, now: Instant) -> bool {
+        crate::ui::attach::handle_key(self, key, now)
+    }
+
+    pub(crate) fn insert_composer_text_for(&mut self, key: &Key, text: &str, now: Instant) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let inserted = {
+            let Some(entry) = self.composer.entries.get_mut(key) else {
+                return false;
+            };
+            let old_text = entry.editor.text().to_owned();
+            entry.editor.insert(text);
+            let new_text = entry.editor.text().to_owned();
+            if new_text == old_text {
+                return false;
+            }
+            mention::shift(&mut entry.tokens, &old_text, &new_text);
+            true
+        };
+        if inserted {
+            if self.composer.active.as_ref() == Some(key) {
+                self.recompute_completion(key);
+                if self.composer.focused {
+                    self.send_typing_if_due(key, now);
+                }
+            }
+        }
+        inserted
+    }
+
+    fn stage_chips_for(
+        &mut self,
+        key: &Key,
+        found: Vec<(std::path::PathBuf, attach::Found)>,
+        _now: Instant,
+    ) -> bool {
+        if found.is_empty() {
+            return false;
+        }
+        let pane = self.pane_for_key(key).map(|pane| pane.row.clone());
+        if pane.as_ref().is_some_and(|row| !row.joined) {
+            self.notice = Some("Preview only — join this channel before attaching files.".to_owned());
+            return true;
+        }
+        let can = self.capabilities_for(key);
+        let row_max = pane.as_ref().map_or(0, |row| row.max_file_bytes);
+        let network = key.network;
+        if !attach::attach_allowed(&can, row_max) {
+            self.notice = Some(format!("{network} can't take files here.", network = network.label()));
+            return true;
+        }
+        let editing = self
+            .composer
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.edit.is_some());
+        if editing {
+            self.notice = Some("Finish editing before attaching files.".to_owned());
+            return true;
+        }
+        let incoming: Vec<Chip> = found
+            .into_iter()
+            .map(|(path, found)| {
+                let id = next_chip_id();
+                attach::chip_for(id, path, found, &can, network, row_max)
+            })
+            .collect();
+        let most = attach::most(&can);
+        let entry = self.attach_entry_for(key);
+        let room = most.saturating_sub(entry.attachments.len());
+        let left = incoming.len().saturating_sub(room);
+        entry.attachments.extend(incoming.into_iter().take(room));
+        if left > 0 {
+            self.notice = Some(attach::overflow_words(network, &can, left));
+        } else {
+            self.notice = None;
+        }
+        if self.active_key().as_ref() == Some(key) {
+            self.composer.focused = true;
+        }
+        true
+    }
+
+    pub(crate) fn handle_attach_event(&mut self, event: attach::Event, now: Instant) -> bool {
+        match event {
+            attach::Event::PasteInspected {
+                target,
+                text,
+                found,
+            } => {
+                if found.is_empty() {
+                    self.insert_composer_text_for(&target, &text, now)
+                } else {
+                    self.stage_chips_for(&target, found, now)
+                }
+            }
+            attach::Event::PromptInspected { id, target, found } => {
+                if !self.attach_prompt.open
+                    || self.attach_prompt.pending != Some(id)
+                    || self.attach_prompt.target.as_ref() != Some(&target)
+                {
+                    return false;
+                }
+                self.attach_prompt.pending = None;
+                if found.is_empty() {
+                    self.notice = Some("Type a file path first.".to_owned());
+                    return true;
+                }
+                if let Some((path, _)) = found.iter().find(|(_, found)| *found == attach::Found::Missing) {
+                    self.notice = Some(format!("No such file: {}", path.display()));
+                    return true;
+                }
+                crate::ui::attach::close(self);
+                self.stage_chips_for(&target, found, now)
+            }
+            attach::Event::Completed {
+                id,
+                target,
+                completed,
+                candidates,
+            } => {
+                if !self.attach_prompt.open
+                    || self.attach_prompt.completion_id != id
+                    || self.attach_prompt.target.as_ref() != Some(&target)
+                {
+                    return false;
+                }
+                if !completed.is_empty() {
+                    self.attach_prompt.input = completed;
+                }
+                self.attach_prompt.completions = candidates;
+                true
+            }
+        }
+    }
+
+    fn remove_last_attachment(&mut self, key: &Key) -> bool {
+        if self
+            .composer
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.edit.is_some())
+        {
+            self.notice = Some("Finish editing before removing attachments.".to_owned());
+            return true;
+        }
+        let Some(entry) = self.composer.entries.get_mut(key) else {
+            return false;
+        };
+        let removed = entry.attachments.pop().is_some();
+        if removed {
+            self.notice = None;
+        }
+        removed
+    }
+
+    pub(crate) fn composer_upload_progress(
+        &mut self,
+        conversation: &Key,
+        client_id: &str,
+        sent: u64,
+        total: u64,
+    ) -> bool {
+        let Some(entry) = self.composer.entries.get_mut(conversation) else {
+            return false;
+        };
+        let Some(pending) = entry.pending_send.as_mut() else {
+            return false;
+        };
+        if pending.client_id != client_id {
+            return false;
+        }
+        pending.uploaded = Some((sent, total));
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_attach_jobs(&mut self, now: Instant) {
+        loop {
+            let jobs = self.take_attach_jobs();
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                let event = job.run();
+                self.update(crate::app::Msg::Attach(event), now);
+            }
+        }
     }
 
     /// Uses a choice made in the emoji, sticker and GIF picker: an emoji goes into the draft
@@ -887,7 +1223,10 @@ impl App {
     /// `Up` in an empty box: edit my newest message. False when there is nothing to edit.
     fn edit_last_sent(&mut self, key: &Key) -> bool {
         let empty = self.composer.entries.get(key).is_some_and(|entry| {
-            entry.edit.is_none() && entry.pending_send.is_none() && entry.editor.text().is_empty()
+            entry.edit.is_none()
+                && entry.pending_send.is_none()
+                && entry.editor.text().is_empty()
+                && entry.attachments.is_empty()
         });
         if !empty {
             return false;
@@ -1049,6 +1388,8 @@ impl App {
                 }
                 return self.send_composer(now);
             }
+            ComposerAction::AttachPath => return self.open_attach_prompt(false, now),
+            ComposerAction::RemoveAttachment => return self.remove_last_attachment(&key),
             ComposerAction::CompleteAccept => return self.accept_completion(&key, now),
             ComposerAction::CompletePrev => {
                 return if let Some(entry) = self.composer.entries.get_mut(&key) {
@@ -1213,7 +1554,9 @@ impl App {
                 ComposerAction::Cancel
                 | ComposerAction::Send
                 | ComposerAction::CompleteAccept
-                | ComposerAction::CompletePrev => {}
+                | ComposerAction::CompletePrev
+                | ComposerAction::AttachPath
+                | ComposerAction::RemoveAttachment => {}
             }
             let new_text = entry.editor.text().to_owned();
             if new_text != old_text {
@@ -1579,33 +1922,50 @@ impl App {
             self.notice = Some("Preview only — join this channel before sending.".to_owned());
             return true;
         }
-        let (is_editing, pending, field, reply, tokens) = match self.composer.entries.get(&key) {
-            Some(entry) => (
-                entry.edit.is_some(),
-                entry.pending_send.is_some(),
-                entry.editor.text().to_owned(),
-                entry.reply.clone(),
-                entry.tokens.clone(),
-            ),
-            None => return false,
-        };
+        let (is_editing, pending, field, reply, tokens, chips) =
+            match self.composer.entries.get(&key) {
+                Some(entry) => (
+                    entry.edit.is_some(),
+                    entry.pending_send.is_some(),
+                    entry.editor.text().to_owned(),
+                    entry.reply.clone(),
+                    entry.tokens.clone(),
+                    entry.attachments.clone(),
+                ),
+                None => return false,
+            };
         if pending {
             return false;
         }
         if is_editing {
             return self.save_edit(now);
         }
-        if field.trim().is_empty() {
+        if let Some(blocked) = chips.iter().find(|chip| chip.refused.is_some()) {
+            self.notice = Some(format!(
+                "Remove {} to send: {}",
+                blocked.name,
+                blocked.refused.as_deref().unwrap_or("it can't be sent")
+            ));
+            return true;
+        }
+        if field.trim().is_empty() && chips.is_empty() {
             return false;
         }
         let can = self.capabilities_for(&key);
         let (wire, spans) = wire_and_spans(&field, &tokens, &can);
-        if wire.is_empty() {
+        if wire.is_empty() && chips.is_empty() {
             return false;
         }
+        let files: Vec<protocol::OutgoingFile> =
+            chips.iter().filter_map(Chip::outgoing).collect();
+        if files.len() != chips.len() {
+            return false;
+        }
+        let attachment_ids: Vec<u64> = chips.iter().map(|chip| chip.id).collect();
         let reply_to = reply.map(|reply| reply.id);
         let client_id = next_client_id();
         let with = Outgoing {
+            files,
             spans,
             ..Outgoing::default()
         };
@@ -1614,6 +1974,8 @@ impl App {
                 client_id: client_id.clone(),
                 field: field.clone(),
                 reply_to: reply_to.clone(),
+                attachment_ids,
+                uploaded: None,
             });
             entry.completion = None;
         }
@@ -1716,6 +2078,9 @@ impl App {
                 .is_some_and(|pending| pending.client_id == client_id);
             if matches {
                 let pending = entry.pending_send.take().expect("checked");
+                entry
+                    .attachments
+                    .retain(|chip| !pending.attachment_ids.contains(&chip.id));
                 if entry.edit.is_none() && entry.editor.text() == pending.field {
                     entry.editor.set_text("");
                     entry.tokens.clear();
@@ -1827,7 +2192,7 @@ fn restore_edit(entry: &mut Entry, _now: Instant) {
 }
 
 pub fn status_hint() -> &'static str {
-    "Enter send  Shift+Enter newline  Esc done  Ctrl+O emoji  Ctrl+K palette  Ctrl+C quit"
+    "Enter send  Ctrl+G attach  Ctrl+X unstage  Ctrl+O emoji  Ctrl+K palette  Esc done  Ctrl+C quit"
 }
 
 fn draw_block(app: &App, area: Rect, key: Option<&Key>, thread: bool) -> Block<'static> {
@@ -2017,6 +2382,20 @@ fn selected_message_in_pane<'a>(app: &App, pane: &'a OpenConversation) -> Option
     display.last().copied()
 }
 
+fn attachment_line(chip: &Chip, width: usize) -> Line<'static> {
+    let refused = chip.refused.as_deref();
+    let suffix = refused.map_or_else(String::new, |why| format!(" — {why}"));
+    let words = format!("+ {} ({}){}", chip.name, attach::size(chip.bytes), suffix);
+    Line::from(Span::styled(
+        text::truncate(&words, width),
+        Style::default().fg(if refused.is_some() {
+            Color::LightRed
+        } else {
+            Color::Cyan
+        }),
+    ))
+}
+
 fn draw_unfocused(
     frame: &mut Frame,
     app: &App,
@@ -2078,6 +2457,12 @@ fn draw_unfocused(
             text::truncate(words, width),
             Style::default().fg(Color::DarkGray),
         )));
+    }
+    for chip in &entry.attachments {
+        if lines.len() >= height {
+            break;
+        }
+        lines.push(attachment_line(chip, width));
     }
     let draft = entry.editor.text();
     if lines.len() < height && !draft.trim().is_empty() {
@@ -2151,6 +2536,37 @@ fn draw_focused(
             top += 1;
             left -= 1;
         }
+    }
+    if left > 0 {
+        if let Some((sent, total)) = entry.pending_send.as_ref().and_then(|p| p.uploaded) {
+            let label = if total > 0 {
+                format!(
+                    "Uploading {} of {}…",
+                    attach::size(sent.min(total)),
+                    attach::size(total)
+                )
+            } else {
+                format!("Uploading {}…", attach::size(sent))
+            };
+            frame.render_widget(
+                Paragraph::new(text::truncate(&label, width))
+                    .style(Style::default().fg(Color::Yellow)),
+                Rect::new(inner.x, top, inner.width, 1),
+            );
+            top += 1;
+            left -= 1;
+        }
+    }
+    for chip in &entry.attachments {
+        if left == 0 {
+            break;
+        }
+        frame.render_widget(
+            Paragraph::new(attachment_line(chip, width)),
+            Rect::new(inner.x, top, inner.width, 1),
+        );
+        top += 1;
+        left -= 1;
     }
     if left == 0 {
         return;
@@ -2285,6 +2701,7 @@ mod tests {
     use protocol::{
         AccountKey, AccountStatus, Conversation, ConversationKind, Message, Network, Response,
     };
+    use std::path::PathBuf;
     use std::time::Instant;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -2816,6 +3233,400 @@ mod tests {
         )), "the custom emoji goes out as an emoji span: {:?}", sent.1);
     }
 
+
+    fn attach_app(title: &str) -> (App, Key) {
+        let (mut app, key) = open_app(title);
+        app.accounts[0].can = protocol::Capabilities {
+            max_file_bytes: 10_000,
+            max_files: 3,
+            ..protocol::Capabilities::default()
+        };
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, Instant::now());
+        let _ = app.drain_requests();
+        (app, key)
+    }
+
+    fn temp_attach_file(tag: &str, name: &str, bytes: &[u8]) -> (PathBuf, PathBuf) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "tinyclient-tui-composer-attach-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        (path, dir)
+    }
+
+    fn shell_quote(path: &std::path::Path) -> String {
+        format!("'{}'", path.display())
+    }
+
+    fn no_send_requests(app: &mut App) -> bool {
+        app.drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Send { .. } | Request::SetDraft { .. }))
+    }
+
+    #[test]
+    fn pasted_path_is_listed_with_name_and_size_and_only_enter_sends_it() {
+        let now = Instant::now();
+        let (mut app, key) = attach_app("General");
+        let (path, dir) = temp_attach_file("paste", "notes one.txt", b"hello");
+        let quoted = shell_quote(&path);
+        assert!(app.update(Msg::Paste(quoted), now));
+        assert!(no_send_requests(&mut app), "paste never sends");
+        assert!(app.composer.entries.get(&key).unwrap().attachments.is_empty());
+        app.flush_attach_jobs(now);
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert_eq!(entry.attachments.len(), 1);
+        assert_eq!(entry.attachments[0].name, "notes one.txt");
+        assert_eq!(entry.attachments[0].bytes, 5);
+        assert_eq!(entry.attachments[0].refused, None);
+        assert_eq!(entry.editor.text(), "", "the path is a chip, not the draft");
+        assert!(no_send_requests(&mut app), "staging never sends");
+
+        // The composer visibly lists the attachment with its name and size, plus the destination.
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = usize::from(buffer.area.width);
+        let screen: String = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("notes one.txt"), "{screen}");
+        assert!(screen.contains("5 bytes"), "{screen}");
+        assert!(screen.contains("General"), "{screen}");
+        assert!(screen.contains("Sending as Discord"), "{screen}");
+        // Drawing needs no file read: removing the file after staging still draws its name.
+        std::fs::remove_file(&path).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, &app)).unwrap();
+
+        // A caption with the attachment is sent together on Enter.
+        app.update(Msg::Paste("see this".into()), now);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        let send = asks
+            .iter()
+            .find_map(|ask| match &ask.request {
+                Request::Send {
+                    conversation,
+                    text,
+                    with,
+                    ..
+                } => Some((conversation.clone(), text.clone(), with.files.clone())),
+                _ => None,
+            })
+            .expect("Enter sends the attachment");
+        assert_eq!(send.0, key);
+        assert_eq!(send.1, "see this");
+        assert_eq!(send.2.len(), 1);
+        assert_eq!(send.2[0].name, "notes one.txt");
+        assert_eq!(send.2[0].path, path.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ordinary_text_and_missing_paths_stay_text() {
+        let now = Instant::now();
+        let (mut app, key) = attach_app("General");
+        app.update(Msg::Paste("hello world".into()), now);
+        assert_eq!(app.composer.entries.get(&key).unwrap().editor.text(), "hello world");
+        assert!(app.take_attach_jobs().is_empty());
+        let missing = format!("{}/nope/file.txt", std::env::temp_dir().display());
+        app.update(Msg::Paste(missing.clone()), now);
+        app.flush_attach_jobs(now);
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert_eq!(entry.editor.text(), format!("hello world{missing}"));
+        assert!(entry.attachments.is_empty());
+        assert!(no_send_requests(&mut app));
+    }
+
+    #[test]
+    fn multiple_files_paste_as_an_album_and_ctrl_x_removes_them() {
+        let now = Instant::now();
+        let (mut app, key) = attach_app("General");
+        let (audio, dir_a) = temp_attach_file("album-a", "clip.mp3", b"123");
+        let (video, dir_b) = temp_attach_file("album-b", "clip.mp4", b"12345");
+        let pasted = format!("{} {}", shell_quote(&audio), shell_quote(&video));
+        app.update(Msg::Paste(pasted), now);
+        app.flush_attach_jobs(now);
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert_eq!(
+            entry.attachments.iter().map(|chip| chip.name.as_str()).collect::<Vec<_>>(),
+            ["clip.mp3", "clip.mp4"],
+            "audio and video are plain files"
+        );
+        assert!(no_send_requests(&mut app));
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL, now);
+        assert_eq!(app.composer.entries.get(&key).unwrap().attachments.len(), 1);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL, now);
+        assert!(app.composer.entries.get(&key).unwrap().attachments.is_empty());
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL, now);
+        assert!(app.composer.entries.get(&key).unwrap().attachments.is_empty());
+        // Paste again and send both as one message (an album).
+        let pasted = format!("{} {}", shell_quote(&audio), shell_quote(&video));
+        app.update(Msg::Paste(pasted), now);
+        app.flush_attach_jobs(now);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        let files = asks
+            .iter()
+            .find_map(|ask| match &ask.request {
+                Request::Send { with, .. } => Some(with.files.clone()),
+                _ => None,
+            })
+            .expect("send");
+        assert_eq!(files.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn path_prompt_completes_attaches_and_can_insert_the_path_as_text() {
+        let now = Instant::now();
+        let (mut app, key) = attach_app("General");
+        let (alpha, dir) = temp_attach_file("complete", "alpha.txt", b"a");
+        std::fs::write(dir.join("alpine.txt"), b"bb").unwrap();
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL, now);
+        assert!(app.attach_prompt.open);
+        // ? typed in the prompt is text, not help.
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::SHIFT, now);
+        assert!(!app.help.open);
+        assert_eq!(app.attach_prompt.input, "?");
+        app.attach_prompt.input = format!("{}/al", dir.display());
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE, now);
+        app.flush_attach_jobs(now);
+        assert!(app.attach_prompt.input.ends_with("/alp"), "{}", app.attach_prompt.input);
+        assert_eq!(app.attach_prompt.completions.len(), 2);
+        app.attach_prompt.input = format!("{}", alpha.display());
+        // Ctrl+Enter inserts the path as ordinary text instead of attaching it.
+        press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL, now);
+        assert!(!app.attach_prompt.open);
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert!(entry.attachments.is_empty());
+        assert!(entry.editor.text().contains("alpha.txt"));
+        // Enter attaches an existing path; a missing path stays in the prompt with a notice.
+        app.composer.entries.get_mut(&key).unwrap().editor.set_text("");
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL, now);
+        app.attach_prompt.input = format!("{}/missing.txt", dir.display());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        app.flush_attach_jobs(now);
+        assert!(app.attach_prompt.open);
+        assert!(app.notice.as_deref().is_some_and(|w| w.contains("No such file")));
+        app.attach_prompt.input = format!("{}", alpha.display());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        app.flush_attach_jobs(now);
+        assert!(!app.attach_prompt.open);
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert_eq!(entry.attachments.len(), 1);
+        assert_eq!(entry.attachments[0].name, "alpha.txt");
+        assert!(no_send_requests(&mut app));
+        // Palette offers "Insert path as text…" which opens the prompt in text mode.
+        crate::ui::search::open(&mut app);
+        let labels: Vec<String> = crate::ui::search::commands(&app)
+            .into_iter()
+            .map(|entry| entry.label)
+            .collect();
+        assert!(labels.contains(&"Attach file…".to_owned()), "{labels:?}");
+        assert!(labels.contains(&"Insert path as text…".to_owned()), "{labels:?}");
+        crate::ui::search::close(&mut app);
+        app.open_attach_prompt(true, now);
+        assert!(app.attach_prompt.open && app.attach_prompt.as_text);
+        app.attach_prompt.input = format!("{}", alpha.display());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        assert!(app.composer.entries.get(&key).unwrap().editor.text().contains("alpha.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachments_stay_with_their_conversation_and_thread() {
+        let now = Instant::now();
+        let (mut app, key_a) = attach_app("A");
+        let (path, dir) = temp_attach_file("isolation", "file.txt", b"data");
+        app.update(Msg::Paste(shell_quote(&path)), now);
+        let (dir_b,) = {
+            let key_b = Key::new(&app.accounts[0].key, "c2");
+            let row_b = Conversation::new(key_b.clone(), ConversationKind::Direct, "B");
+            app.open_conversation(row_b, now);
+            (key_b,)
+        };
+        // The paste's worker answer still lands in A's composer, never B's.
+        app.flush_attach_jobs(now);
+        assert_eq!(app.composer.entries.get(&key_a).unwrap().attachments.len(), 1);
+        assert!(app
+            .composer
+            .entries
+            .get(&dir_b)
+            .is_none_or(|entry| entry.attachments.is_empty()));
+        assert!(no_send_requests(&mut app));
+
+        // A thread composer is its own conversation: its attachment never goes to the parent.
+        app.open_conversation(
+            Conversation::new(key_a.clone(), ConversationKind::Direct, "A"),
+            now,
+        );
+        let thread_key = Key {
+            id: "thread-1".into(),
+            ..key_a.clone()
+        };
+        let mut thread_row = Conversation::new(thread_key.clone(), ConversationKind::Thread, "A");
+        thread_row.title = "A".into();
+        app.thread = Some(crate::app::ThreadPane {
+            parent: key_a.clone(),
+            pane: OpenConversation {
+                key: thread_key.clone(),
+                row: thread_row,
+                root: None,
+                messages: Vec::new(),
+                last_read: None,
+                older: false,
+                newer: false,
+                loaded: true,
+                loading_newest: false,
+                refresh_newest: false,
+                loading_older: false,
+                offset_from_bottom: 0,
+                typists: Vec::new(),
+            },
+        });
+        app.focus_pane = FocusPane::Thread;
+        app.composer.open(thread_key.clone());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        assert!(app.composer.is_focused_for(&thread_key));
+        app.update(Msg::Paste(shell_quote(&path)), now);
+        app.flush_attach_jobs(now);
+        assert_eq!(
+            app.composer.entries.get(&thread_key).unwrap().attachments.len(),
+            1
+        );
+        assert_eq!(
+            app.composer.entries.get(&key_a).unwrap().attachments.len(),
+            1,
+            "the parent keeps only its own attachment"
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        let asks = app.drain_requests();
+        let sent_to = asks
+            .iter()
+            .find_map(|ask| match &ask.request {
+                Request::Send {
+                    conversation,
+                    with,
+                    ..
+                } if !with.files.is_empty() => Some(conversation.clone()),
+                _ => None,
+            })
+            .expect("thread send");
+        assert_eq!(sent_to, thread_key);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refusals_block_upload_and_chatd_words_keep_the_attachment_for_retry_or_discard() {
+        let now = Instant::now();
+        let (mut app, key) = attach_app("General");
+        app.accounts[0].can.max_file_bytes = 10;
+        let (big, dir) = temp_attach_file("refuse", "big.bin", b"0123456789abcdef");
+        app.update(Msg::Paste(shell_quote(&big)), now);
+        app.flush_attach_jobs(now);
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert_eq!(
+            entry.attachments[0].refused.as_deref(),
+            Some("Too big for Discord · 10 bytes max here")
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        assert!(no_send_requests(&mut app));
+        assert!(app.notice.as_deref().is_some_and(|w| w.contains("big.bin")));
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL, now);
+        assert!(app.composer.entries.get(&key).unwrap().attachments.is_empty());
+
+        // A file within the limit sends; a chatd refusal is shown in its words and keeps the chip.
+        let (ok, dir_ok) = temp_attach_file("refuse-ok", "tiny.txt", b"12345");
+        app.update(Msg::Paste(shell_quote(&ok)), now);
+        app.flush_attach_jobs(now);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        let ask = app.drain_requests().pop().expect("send");
+        assert!(matches!(ask.request, Request::Send { .. }));
+        app.update(
+            Msg::Changes {
+                reset: false,
+                changes: vec![protocol::Change::Upload {
+                    conversation: key.clone(),
+                    client_id: match &ask.tag {
+                        Tag::Send { client_id, .. } => client_id.clone(),
+                        _ => panic!("send tag"),
+                    },
+                    sent: 2,
+                    total: 5,
+                }],
+            },
+            now,
+        );
+        assert!(app
+            .composer
+            .entries
+            .get(&key)
+            .unwrap()
+            .pending_send
+            .as_ref()
+            .is_some_and(|pending| pending.uploaded == Some((2, 5))));
+        app.update(
+            Msg::Answer {
+                tag: ask.tag,
+                result: Ok(Box::new(Response::Error {
+                    code: protocol::ErrorCode::Refused,
+                    detail: "Discord refused that upload.".into(),
+                })),
+            },
+            now,
+        );
+        assert_eq!(app.notice.as_deref(), Some("Discord refused that upload."));
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert_eq!(entry.attachments.len(), 1, "a refused send keeps the attachment");
+        assert!(entry.pending_send.is_none());
+        // Enter sends it again.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE, now);
+        let retry = app.drain_requests().pop().expect("retry send");
+        app.update(
+            Msg::Answer {
+                tag: retry.tag,
+                result: Ok(Box::new(Response::Sent {
+                    message: {
+                        let mut message = Message::plain("m1", "Me", "", 1, true);
+                        message.client_id = Some("m1".into());
+                        message
+                    },
+                })),
+            },
+            now,
+        );
+        let entry = app.composer.entries.get(&key).unwrap();
+        assert!(entry.attachments.is_empty(), "a sent attachment leaves the composer");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_ok);
+    }
+
+    #[test]
+    fn a_network_without_file_capability_refuses_attachments_and_prompt() {
+        let now = Instant::now();
+        let (mut app, key) = attach_app("General");
+        app.accounts[0].can.max_file_bytes = 0;
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL, now);
+        assert!(!app.attach_prompt.open);
+        assert_eq!(app.notice.as_deref(), Some("Discord can't take files here."));
+        let (path, dir) = temp_attach_file("nocap", "a.txt", b"a");
+        app.update(Msg::Paste(shell_quote(&path)), now);
+        app.flush_attach_jobs(now);
+        assert!(app.composer.entries.get(&key).unwrap().attachments.is_empty());
+        assert_eq!(app.notice.as_deref(), Some("Discord can't take files here."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn remapping_follows_a_settled_message_id_in_reply_and_edit_targets() {

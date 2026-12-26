@@ -67,6 +67,8 @@ pub enum ComposerAction {
     SelectAll,
     CompleteAccept,
     CompletePrev,
+    AttachPath,
+    RemoveAttachment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +117,7 @@ pub enum KeyAction {
     ChannelStar,
     ChannelMarkRead,
     ChannelLeave,
+    AttachFile,
     Help,
 }
 
@@ -243,6 +246,7 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::Char('*') => KeyAction::ChannelStar,
             KeyCode::Char('M') => KeyAction::ChannelMarkRead,
             KeyCode::Char('L') => KeyAction::ChannelLeave,
+            KeyCode::Char('a') => KeyAction::AttachFile,
             KeyCode::Char('?') => KeyAction::Help,
             _ => KeyAction::None,
         },
@@ -274,6 +278,8 @@ fn map_composer(key: KeyEvent) -> KeyAction {
             KeyCode::Char('z') if shift => KeyAction::Composer(ComposerAction::Redo),
             KeyCode::Char('z') => KeyAction::Composer(ComposerAction::Undo),
             KeyCode::Char('y') => KeyAction::Composer(ComposerAction::Redo),
+            KeyCode::Char('g') => KeyAction::Composer(ComposerAction::AttachPath),
+            KeyCode::Char('x') => KeyAction::Composer(ComposerAction::RemoveAttachment),
             KeyCode::Enter => KeyAction::Composer(ComposerAction::Newline),
             KeyCode::Home if shift => KeyAction::Composer(ComposerAction::SelectDocStart),
             KeyCode::Home => KeyAction::Composer(ComposerAction::DocStart),

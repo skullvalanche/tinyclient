@@ -460,6 +460,121 @@ mod tests {
         }
         assert!(saw_live, "a live change arrived through Wait");
 
+        // Sending a file against the demo data: the same Request::Send and OutgoingFile shape
+        // the composer builds, chatd's upload progress Change::Upload, then the stored message
+        // with its attachment. The file sits outside the scratch support directory.
+        let upload_file = std::env::temp_dir().join(format!(
+            "tinyclient-tui-demo-attachment-{}.txt",
+            std::process::id()
+        ));
+        let payload = b"demo attachment payload";
+        std::fs::write(&upload_file, payload).unwrap();
+        let client_id = "demo-file-1".to_owned();
+        request(
+            tx.clone(),
+            Tag::Send {
+                conversation: live_key.clone(),
+                client_id: client_id.clone(),
+            },
+            Request::Send {
+                conversation: live_key.clone(),
+                client_id: client_id.clone(),
+                text: "demo attachment caption".into(),
+                reply_to: None,
+                with: protocol::Outgoing {
+                    files: vec![protocol::OutgoingFile {
+                        path: upload_file.to_string_lossy().into_owned(),
+                        name: "demo-attachment.txt".into(),
+                        ..protocol::OutgoingFile::default()
+                    }],
+                    ..protocol::Outgoing::default()
+                },
+            },
+        );
+        let sent = recv_answer(
+            &rx,
+            |tag| matches!(
+                tag,
+                Tag::Send { client_id: id, .. } if id == &client_id
+            ),
+            Duration::from_secs(10),
+        );
+        assert!(
+            matches!(
+                &sent,
+                Response::Sent { message }
+                    if message.attachments.iter().any(|a| a.name == "demo-attachment.txt")
+            ),
+            "the pending file send lists its attachment: {sent:?}"
+        );
+        let mut saw_upload = false;
+        let mut saw_settled = false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && !(saw_upload && saw_settled) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Msg::Changes { changes, .. }) => {
+                    for change in changes {
+                        match change {
+                            Change::Upload {
+                                conversation,
+                                client_id: id,
+                                total,
+                                ..
+                            } if conversation == live_key
+                                && id == client_id
+                                && total == payload.len() as u64 =>
+                            {
+                                saw_upload = true;
+                            }
+                            Change::Messages { conversation } if conversation == live_key => {
+                                saw_settled = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_upload, "the demo reported upload progress for the file");
+        // Read the conversation until the settled message with its attachment is stored.
+        let mut stored = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !stored {
+            request(
+                tx.clone(),
+                Tag::MessagesNewest {
+                    key: live_key.clone(),
+                },
+                Request::Messages {
+                    conversation: live_key.clone(),
+                    page: Page::Newest,
+                    limit: 100,
+                },
+            );
+            let Response::Messages { messages, .. } = recv_answer(
+                &rx,
+                |tag| matches!(tag, Tag::MessagesNewest { .. }),
+                Duration::from_secs(10),
+            ) else {
+                panic!("Messages answered Messages");
+            };
+            stored = messages.iter().any(|message| {
+                message.text == "demo attachment caption"
+                    && message.attachments.iter().any(|attachment| {
+                        attachment.name == "demo-attachment.txt"
+                            && attachment.file.bytes == payload.len() as u64
+                    })
+            });
+            if !stored {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        assert!(stored, "the file message and its attachment were stored by demo chatd");
+        let _ = std::fs::remove_file(&upload_file);
+
         // Kill our chatd by pid; the client says it went away and starts a fresh one.
         if let Some(mut child) = scratch.child.take() {
             let _ = child.kill();

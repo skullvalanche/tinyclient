@@ -6,6 +6,7 @@
 //! going idle, or a debounced `Watch`).
 
 mod app;
+mod attach;
 mod channel;
 mod client;
 mod columns;
@@ -77,6 +78,8 @@ fn run(
         let worker = media::spawn_worker(picker, tx.clone());
         app.configure_media(font, worker);
     }
+    let attach_worker = attach::spawn_worker(tx.clone());
+    app.configure_attach_worker(attach_worker);
     spawn_input(tx.clone());
     client::start(tx.clone());
     let mut dirty = true;
@@ -154,6 +157,11 @@ fn run(
 fn flush_requests(app: &mut App, tx: &mpsc::Sender<Msg>) {
     for ask in app.drain_requests() {
         client::request(tx.clone(), ask.tag, ask.request);
+    }
+    if let Some(worker) = app.attach_worker() {
+        for job in app.take_attach_jobs() {
+            let _ = worker.send(job);
+        }
     }
     if app.take_restart_client() {
         client::start(tx.clone());
