@@ -63,6 +63,7 @@ Press **`?`** for the full list. `q` quits from the lists and messages; `Ctrl+C`
 | `1`–`9`, `0` | Show one network, or all (also with `Option`) |
 | `u` | All / unread |
 | `n`, `f`, `s`, `t` | Home, Folders, Spaces, Threads (from a list) |
+| `I` | Back to the Inbox (from a list) |
 | `b` | Browse a Space's public channels (Slack and Teams only) |
 
 ### Messages

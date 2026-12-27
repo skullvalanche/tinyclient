@@ -142,7 +142,7 @@ pub fn sections() -> Vec<Section> {
                 row("s", vec![plain('s')], "Browse Spaces."),
                 row("t", vec![plain('t')], "Browse Threads."),
                 row("b", vec![plain('b')], "Browse public channels in the Space whose tree is open (or selected)."),
-                row("i", vec![plain('i')], "Back to Inbox view."),
+                row("I", vec![plain('I')], "Back to Inbox view."),
                 row("Esc, h, Left, Backspace", vec![key(KeyCode::Esc), plain('h'), key(KeyCode::Left), key(KeyCode::Backspace)], "Back one navigation view, close the open conversation, or fold an open Apps row back."),
                 row("1–9, Option+1–Option+9, ¡ ™ £ ¢ ∞ § ¶ • ª", filter_combos[2..].to_vec(), "Filter the Inbox to that numbered network."),
                 row("0, Option+0, º", filter_combos[..2].to_vec(), "Clear the network filter and show all networks."),

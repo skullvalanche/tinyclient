@@ -202,7 +202,7 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             KeyCode::Char('G') | KeyCode::End => KeyAction::SelectLast,
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => KeyAction::OpenSelected,
             KeyCode::Char(' ') => KeyAction::ToggleCollapse,
-            KeyCode::Char('i') => KeyAction::GoInbox,
+            KeyCode::Char('I') => KeyAction::GoInbox,
             KeyCode::Char('u') => KeyAction::ToggleInboxFilter,
             KeyCode::Char('n') => KeyAction::BrowseHome,
             KeyCode::Char('f') => KeyAction::BrowseFolders,
@@ -490,7 +490,7 @@ mod tests {
             (KeyCode::Char('f'), KeyAction::BrowseFolders),
             (KeyCode::Char('s'), KeyAction::BrowseSpaces),
             (KeyCode::Char('t'), KeyAction::BrowseThreads),
-            (KeyCode::Char('i'), KeyAction::GoInbox),
+            (KeyCode::Char('I'), KeyAction::GoInbox),
             (KeyCode::Char(' '), KeyAction::ToggleCollapse),
         ] {
             assert_eq!(map(key(code, KeyModifiers::NONE), KeyContext::Inbox), action);

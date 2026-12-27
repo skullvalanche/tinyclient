@@ -246,7 +246,7 @@ a conversation); within one pane every key has one meaning.
 | `*` | Star/unstar the selected conversation (`Star`). |
 | `M` | Mark the selected unread conversation as read explicitly (`MarkRead` with an empty message id; works on an unopened row). |
 | `L` | Leave the selected conversation after a confirmation naming it and its network (groups except paired Messages, and Telegram/Slack channels). |
-| `i` | Back to Inbox view. |
+| `I` | Back to Inbox view. |
 | `Esc`, `h`, `Left`, `Backspace` | Back one navigation view, close the open conversation, or fold an open Apps row back when in the Inbox. |
 | `1`–`9`, `Option+1`–`Option+9` | Filter the Inbox to that network (numbered in tab order) (`Option` is optional; the iTerm2-composed `¡ ™ £ ¢ ∞ § ¶ • ª` count as the same digits). |
 | `0`, `Option+0`, `º` | Clear the network filter and show all networks. |
@@ -443,7 +443,7 @@ the desktop offers them: mute on Discord, Slack, Teams, Telegram and Tiny; star 
 mark read for an unread conversation; leave for groups (except paired Messages) and
 Telegram/Slack channels. Choosing Leave from the palette opens the same confirmation rather
 than sending immediately. The status line also names `n home`, `f folders`, `s spaces` and
-`b channels` in the Inbox/list pane, `Esc back  i Inbox  … b channels` while browsing a view,
+`b channels` in the Inbox/list pane, `Esc back  I Inbox  … b channels` while browsing a view,
 and `? help` where `?` opens help. Conversations and channels from `Find` open through
 `App::open_key`, the same path navigation uses, so Space conversations and threads behave the
 same from both; an unjoined channel opens a read-only preview through `PreviewChannel` where

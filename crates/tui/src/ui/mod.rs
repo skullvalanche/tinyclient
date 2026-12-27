@@ -298,7 +298,7 @@ pub(crate) fn right_words(app: &App) -> (String, Style) {
     }
     let hint = match app.key_context() {
         KeyContext::Inbox if !app.nav.is_inbox() => {
-            "j/k move  Enter open  Esc back  i Inbox  n home  f folders  s spaces  b channels  t threads  ? help  q quit"
+            "j/k move  Enter open  Esc back  I Inbox  n home  f folders  s spaces  b channels  t threads  ? help  q quit"
         }
         KeyContext::Inbox => {
             "j/k move  Enter open  n home  f folders  s spaces  b channels  u unread  Ctrl+K  Option+1-9 filter  Option+0 all  r retry  ? help  q quit"
