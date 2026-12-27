@@ -191,6 +191,7 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
     }
     match context {
         KeyContext::Inbox => match key.code {
+            KeyCode::Char(':') if !text_input => KeyAction::OpenPalette,
             KeyCode::Char('q') => KeyAction::Quit,
             KeyCode::Char('r') => KeyAction::Retry,
             KeyCode::Char('j') | KeyCode::Down => KeyAction::SelectNext,
@@ -217,6 +218,7 @@ fn map_with_text_input(key: KeyEvent, context: KeyContext, text_input: bool) -> 
             _ => KeyAction::None,
         },
         KeyContext::Conversation => match key.code {
+            KeyCode::Char(':') if !text_input => KeyAction::OpenPalette,
             KeyCode::Char('q') => KeyAction::Quit,
             KeyCode::Char('r') => KeyAction::Retry,
             KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => KeyAction::Back,
@@ -348,6 +350,16 @@ mod tests {
                 KeyAction::Quit
             );
         }
+    }
+
+    #[test]
+    fn colon_opens_the_command_palette_except_where_it_is_text() {
+        let colon = key(KeyCode::Char(':'), KeyModifiers::SHIFT);
+        for context in [KeyContext::Inbox, KeyContext::Conversation] {
+            assert_eq!(map(colon, context), KeyAction::OpenPalette);
+            assert_eq!(map_with_text_input(colon, context, true), KeyAction::None);
+        }
+        assert_ne!(map(colon, KeyContext::Composer), KeyAction::OpenPalette);
     }
 
     #[test]

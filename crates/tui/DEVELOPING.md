@@ -223,7 +223,7 @@ a conversation); within one pane every key has one meaning.
 | Key | Action |
 |---|---|
 | `Ctrl+C` | Quit (while a confirmation prompt is showing, it still quits). |
-| `Ctrl+K` | Open the command palette; while the palette is open, close it. While the picker is open, close the picker and open the palette. |
+| `Ctrl+K` | Open the command palette (`:` too, outside text fields); while the palette is open, close it. While the picker is open, close the picker and open the palette. |
 | `Ctrl+O` | Open the emoji/sticker/GIF picker for the open conversation (not in the palette). |
 | `?` | Open the help screen where keys are not text (Inbox, conversation or thread pane). In a composer, the palette, a channel-browser filter or a search box it is just text. |
 

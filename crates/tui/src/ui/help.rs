@@ -124,6 +124,7 @@ pub fn sections() -> Vec<Section> {
                 row("Ctrl+K", vec![ctrl('k')], "Open the command palette; close it when open; from the picker, close it and open the palette."),
                 row("Ctrl+O", vec![ctrl('o')], "Open the emoji/sticker/GIF picker for the open conversation (not in the palette)."),
                 row("Ctrl+T", vec![ctrl('t')], "While a thread is open, switch focus between the conversation composer and the thread composer."),
+                row(":", vec![plain(':')], "Open the command palette where keys are not text (Inbox, conversation or thread pane)."),
                 row("?", vec![plain('?')], "Open this help where keys are not text (Inbox, conversation or thread pane). In a composer, the palette, a filter box or a search box it is just text."),
             ],
         },

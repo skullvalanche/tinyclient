@@ -59,7 +59,7 @@ Press **`?`** for the full list. `q` quits from the lists and messages; `Ctrl+C`
 | `j` / `k`, arrows | Move in a list, or scroll messages |
 | `Enter` | Open the selected conversation |
 | `Esc` | Back, or close what is open |
-| `Ctrl+K` | Command palette: jump to a conversation or person, search messages, run commands |
+| `Ctrl+K` or `:` | Command palette: jump to a conversation or person, search messages, run commands |
 | `1`–`9`, `0` | Show one network, or all (also with `Option`) |
 | `u` | All / unread |
 | `n`, `f`, `s`, `t` | Home, Folders, Spaces, Threads (from a list) |
