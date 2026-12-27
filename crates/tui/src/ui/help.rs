@@ -310,6 +310,7 @@ pub fn sections() -> Vec<Section> {
                 mouse("Click", "Apps row opens or closes it; Show N more lists all apps; an app opens that conversation."),
                 mouse("Click", "All or Unread on the Inbox title line chooses that Inbox filter."),
                 mouse("Click", "An Inbox or navigation row selects and opens it; headers and empty space do nothing."),
+                mouse("Click", "The bottom line of the list pane switches between the Inbox and Home."),
                 mouse("Click", "A composer focuses that box; it never sends and never cancels a confirmation."),
                 mouse("Click", "A message line selects it and focuses that pane; a covered spoiler reveals spoilers."),
                 mouse("Click", "A reaction chip toggles that reaction; a reaction-picker entry sends React."),
