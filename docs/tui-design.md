@@ -19,7 +19,7 @@ First target: iTerm2 on macOS, run locally, no tmux. SSH and tmux are not goals.
 
 ## Shape
 
-A new workspace crate, `crates/tui`, binary `tinyclient-tui`, depending on `protocol` and not on
+A new workspace crate, `crates/tui`, binary `tinytui`, depending on `protocol` and not on
 `chatd` or `tinyclient`. The only edits outside it are the workspace `members` line and
 `Cargo.lock`. This keeps rebasing on upstream cheap.
 

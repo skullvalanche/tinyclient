@@ -1,4 +1,4 @@
-# tinyclient-tui
+# tinytui
 
 A terminal client for tinyclient. It shows the same accounts and messages as the desktop app, in
 iTerm2, with a keyboard and mouse. It talks to tinyclient's background service, `chatd`, which
@@ -20,13 +20,13 @@ From the repository root:
 
 ```sh
 cargo build --release -p tinyclient-tui
-TINYCLIENT_CHATD=/Applications/tinyclient.app/Contents/MacOS/chatd ./target/release/tinyclient-tui
+TINYCLIENT_CHATD=/Applications/tinyclient.app/Contents/MacOS/chatd ./target/release/tinytui
 ```
 
 `TINYCLIENT_CHATD` says which `chatd` to start if none is running. An alias saves typing:
 
 ```sh
-alias tt='TINYCLIENT_CHATD=/Applications/tinyclient.app/Contents/MacOS/chatd /path/to/tinyclient-tui'
+alias tt='TINYCLIENT_CHATD=/Applications/tinyclient.app/Contents/MacOS/chatd /path/to/tinytui'
 ```
 
 If the client reports different versions, rebuild it from the source matching your desktop app,
@@ -38,7 +38,7 @@ To try it with made-up data, without touching your accounts:
 cargo build -p chatd -p tinyclient-tui
 export TINYCLIENT_DIR=/tmp/tt-demo
 ./target/debug/chatd --seed-demo=live &
-./target/debug/tinyclient-tui
+./target/debug/tinytui
 ```
 
 ## The screen

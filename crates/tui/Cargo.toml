@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "tinyclient-tui"
+name = "tinytui"
 path = "src/main.rs"
 
 [dependencies]

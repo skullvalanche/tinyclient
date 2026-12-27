@@ -1,4 +1,4 @@
-//! tinyclient-tui: the terminal client. Terminal setup and restore, the event loop, and the one
+//! tinytui: the terminal client. Terminal setup and restore, the event loop, and the one
 //! channel every input reaches `App::update` on.
 //!
 //! Idle writes nothing and uses no timer: the loop blocks on the channel until a key, a chatd
@@ -35,7 +35,7 @@ use std::thread;
 use std::time::Instant;
 
 fn main() -> io::Result<()> {
-    protocol::crash::install_panic_hook("tinyclient-tui");
+    protocol::crash::install_panic_hook("tinytui");
     time::init();
     // Query the terminal before input starts reading from stdin, as ratatui-image requires.
     let picker = media::query_picker();

@@ -1,4 +1,4 @@
-# Developing tinyclient-tui
+# Developing tinytui
 
 Using the client is covered in [README.md](README.md). This is the reference for behaviour, safety
 rules and code layout. The client talks to `chatd` through `crates/protocol` only.
