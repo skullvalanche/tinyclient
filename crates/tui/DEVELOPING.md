@@ -74,7 +74,7 @@ rules and code layout. The client talks to `chatd` through `crates/protocol` onl
 | File | Owns |
 |---|---|
 | `src/main.rs` | Terminal setup and restore (also on panic), panicked/driven test hook, input and client threads, the channel loop, synchronized output (mode 2026) around every draw, media worker. |
-| `src/client.rs` | Socket calls, chatd launch and restart budget, the `Status` / `Wait` thread, one thread per request, error classes. Nothing here draws. |
+| `src/client.rs` | Socket calls, chatd launch and restart budget, the `Status` / `Wait` thread, one thread per request, error classes. With no `TINYCLIENT_CHATD` and no chatd beside the executable, `use_installed_chatd` (macOS) points that variable at the installed app's. Nothing here draws. |
 | `src/app.rs` | `App` state, `Msg`, `Tag` (what an answer belongs to), `update`, timers, watching, `MarkRead` gate, request outbox, palette/picker/composer/nav wiring. |
 | `src/keys.rs` | `KeyContext`, `KeyAction`, `ComposerAction`, `map`. |
 | `src/text.rs` | Wrapping, widths, `message_lines`/`rich_lines` for `Message.spans`, spoilers, custom emoji slots and file rows. |

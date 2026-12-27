@@ -174,6 +174,12 @@ mute, star, leave. An incoming call shows a one-line notice and offers nothing e
 
 Compare against `docs/parity.md` and list what is still missing.
 
+### Phase 4: standalone
+
+Once Phase 3 sign-in works, drop the reliance on the desktop app so that someone can install and
+use `tinytui` alone: ship `chatd` and whatever it needs to run with it, instead of borrowing the
+installed app's.
+
 ## Testing
 
 Never against real data while developing:

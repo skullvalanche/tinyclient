@@ -37,6 +37,7 @@ use std::time::Instant;
 fn main() -> io::Result<()> {
     protocol::crash::install_panic_hook("tinytui");
     time::init();
+    client::use_installed_chatd();
     // Query the terminal before input starts reading from stdin, as ratatui-image requires.
     let picker = media::query_picker();
     let mut terminal = ratatui::try_init()?;

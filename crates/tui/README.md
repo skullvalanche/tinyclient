@@ -20,14 +20,12 @@ From the repository root:
 
 ```sh
 cargo build --release -p tinyclient-tui
-TINYCLIENT_CHATD=/Applications/tinyclient.app/Contents/MacOS/chatd ./target/release/tinytui
+./target/release/tinytui
 ```
 
-`TINYCLIENT_CHATD` says which `chatd` to start if none is running. An alias saves typing:
-
-```sh
-alias tt='TINYCLIENT_CHATD=/Applications/tinyclient.app/Contents/MacOS/chatd /path/to/tinytui'
-```
+If no `chatd` is running, `tinytui` starts one: the file named in `TINYCLIENT_CHATD`, else a
+`chatd` beside `tinytui`, else the one inside `tinyclient.app` in `/Applications` or
+`~/Applications`.
 
 If the client reports different versions, rebuild it from the source matching your desktop app,
 or quit and reopen tinyclient.
@@ -126,6 +124,11 @@ Logos appear when your iTerm2 profile's font is named as a Nerd Font. To choose 
 
 Sign-in and sign-out, settings, presence and status, profiles, member lists, pins, polls,
 scheduled send, and per-file options such as spoiler or alt text.
+
+## Roadmap
+
+- Sign in from the terminal, then stop relying on the desktop app, so that `tinytui` is all you
+  need to install.
 
 ## Known limitations
 

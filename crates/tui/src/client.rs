@@ -11,6 +11,7 @@
 use crate::app::{Msg, StatusData, Stopped, Tag};
 use protocol::{chat_sock_path, read_frame, write_frame, ChatStream, Request, Response};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -102,6 +103,26 @@ pub fn ask(request: &Request) -> Result<Response, ClientError> {
 /// This process's id in `Wait` and `Watch`, so chatd keeps its entry apart from other shells.
 pub fn id() -> String {
     format!("tui-{}", std::process::id())
+}
+
+/// With no `TINYCLIENT_CHATD` and no chatd beside this executable, points that variable at the
+/// installed desktop app's chatd. Call before any thread starts.
+pub fn use_installed_chatd() {
+    if !cfg!(target_os = "macos") || protocol::launch::chatd_path().is_some() {
+        return;
+    }
+    let mut applications = vec![PathBuf::from("/Applications")];
+    applications.extend(std::env::var_os("HOME").map(|home| Path::new(&home).join("Applications")));
+    if let Some(chatd) = installed_chatd(&applications) {
+        std::env::set_var(protocol::launch::CHATD_ENV, chatd);
+    }
+}
+
+fn installed_chatd(applications: &[PathBuf]) -> Option<PathBuf> {
+    applications
+        .iter()
+        .map(|dir| dir.join("tinyclient.app/Contents/MacOS/chatd"))
+        .find(|chatd| chatd.is_file())
 }
 
 /// Starts the connection thread. Call it again only after `Msg::Stopped`: the thread exits when
@@ -280,6 +301,21 @@ fn wait_loop(events: &Sender<Msg>, since: &mut u64, client: &str) -> WaitEnd {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_installed_apps_chatd_is_found_in_the_first_folder_that_has_one() {
+        let root = std::env::temp_dir().join(format!("tinyclient-tui-installed-{}", std::process::id()));
+        let (system, user) = (root.join("system"), root.join("user"));
+        let dirs = [system.clone(), user.clone()];
+        assert_eq!(super::installed_chatd(&dirs), None);
+        for dir in [&user, &system] {
+            let macos = dir.join("tinyclient.app/Contents/MacOS");
+            std::fs::create_dir_all(&macos).unwrap();
+            std::fs::write(macos.join("chatd"), b"").unwrap();
+            assert_eq!(super::installed_chatd(&dirs), Some(macos.join("chatd")));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
     use crate::app::Tag;
     use protocol::{Change, InboxFilter, Page};
