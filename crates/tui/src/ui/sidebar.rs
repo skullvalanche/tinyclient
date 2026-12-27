@@ -950,6 +950,20 @@ fn network_mark(app: &App, network: Network) -> (&'static str, Color) {
     (icons::mark(network, app.nerd_icons), icons::color(network))
 }
 
+/// Put before a row's title: a muted row is also dimmed, but the selection hides that.
+fn row_marks(conversation: &Conversation) -> String {
+    let heart = if conversation.starred { "♥ " } else { "" };
+    let muted = if conversation.muted { "⊘ " } else { "" };
+    format!("{heart}{muted}")
+}
+
+/// A conversation's title as the message pane heads it.
+pub(crate) fn titled(conversation: &Conversation) -> String {
+    let heart = if conversation.starred { " ♥" } else { "" };
+    let muted = if conversation.muted { " ⊘ muted" } else { "" };
+    format!("{}{heart}{muted}", conversation.title)
+}
+
 fn inbox_line(
     conversation: &Conversation,
     mark: Option<(&'static str, Color)>,
@@ -965,7 +979,7 @@ fn inbox_line(
     } else {
         conversation.title.as_str()
     };
-    let mut words = format!("{badge}{title}");
+    let mut words = format!("{badge}{}{title}", row_marks(conversation));
     if !conversation.preview.is_empty() {
         words.push_str(" — ");
         words.push_str(&conversation.preview);
@@ -1298,9 +1312,10 @@ fn nav_line(app: &App, row: &NavRow, width: usize) -> Line<'static> {
                 row.title.as_str()
             };
             format!(
-                "{indent}{}{}{}",
+                "{indent}{}{}{}{}",
                 kind_glyph(row.kind),
                 badge_prefix(&badge),
+                row_marks(row),
                 title
             )
         }
@@ -2592,6 +2607,19 @@ mod tests {
             inbox_line(&conversation, None, 80).to_string(),
             "3 Yusuf Demirci — hello there"
         );
+    }
+
+    #[test]
+    fn a_favourite_or_muted_row_and_its_open_title_say_so() {
+        let mut conversation = row("general", 0, "");
+        assert_eq!(inbox_line(&conversation, None, 80).to_string(), "general");
+        assert_eq!(titled(&conversation), "general");
+        conversation.starred = true;
+        assert_eq!(inbox_line(&conversation, None, 80).to_string(), "♥ general");
+        assert_eq!(titled(&conversation), "general ♥");
+        conversation.muted = true;
+        assert_eq!(inbox_line(&conversation, None, 80).to_string(), "♥ ⊘ general");
+        assert_eq!(titled(&conversation), "general ♥ ⊘ muted");
     }
 
     #[test]

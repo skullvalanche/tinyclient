@@ -25,6 +25,8 @@ rules and code layout. The client talks to `chatd` through `crates/protocol` onl
   or `Enter` sends `Request::Leave`, and any other key cancels without sending. The explicit
   `M`/palette `Mark as read` sends `MarkRead` with an empty message id and may mark an unopened
   conversation; the automatic `MarkRead` guards above are unchanged.
+- A starred row is marked `♥` and a muted one `⊘` (`row_marks`, `titled` in `src/ui/sidebar.rs`);
+  dimming alone does not show on the selected or open row.
 
 - An unjoined public channel opens only as a read-only preview through `PreviewChannel` (where
   the account's `browse_channels` capability allows it). A preview never sends `MarkRead` and

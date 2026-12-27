@@ -671,7 +671,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     let title = app
         .open
         .as_ref()
-        .map_or_else(|| "Messages".to_owned(), |pane| pane.row.title.clone());
+        .map_or_else(|| "Messages".to_owned(), |pane| crate::ui::sidebar::titled(&pane.row));
     draw_pane(frame, app, area, app.open.as_ref(), &title);
 }
 
@@ -680,7 +680,7 @@ pub fn draw_thread(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let title = text::truncate(
-        &format!("Thread · {}", thread.pane.row.title),
+        &format!("Thread · {}", crate::ui::sidebar::titled(&thread.pane.row)),
         usize::from(area.width.saturating_sub(4)).max(1),
     );
     draw_pane(frame, app, area, Some(&thread.pane), &title);

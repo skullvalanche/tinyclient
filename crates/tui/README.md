@@ -97,6 +97,8 @@ Press **`?`** for the full list. `q` quits from the lists and messages; `Ctrl+C`
 
 `m` mute, `*` star, `M` mark as read, `L` leave (asks first; Enter means yes). Each appears only
 where the network allows it.
+A starred conversation shows `♥` in the lists and beside its name above the messages; a muted one
+shows `⊘`.
 
 ## Mouse
 
