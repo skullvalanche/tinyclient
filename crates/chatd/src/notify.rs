@@ -1318,7 +1318,7 @@ fn due(hub: &Arc<Hub>, notes: &mut Notes, values: &Values) {
 fn open(hub: &Hub, conversation: &Key) {
     notifier::allow_foreground();
     hub.changed(protocol::Change::Open { conversation: conversation.clone() });
-    if hub.shell_asked().is_some_and(|at| at.elapsed() < SHELL_ALIVE) {
+    if hub.shell_asked().elapsed() < SHELL_ALIVE {
         return;
     }
     let Ok(exe) = std::env::current_exe() else { return };

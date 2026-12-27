@@ -176,6 +176,8 @@ struct Live {
     clients: BTreeMap<String, ClientWatch>,
     /// The merged view of `clients`, kept so adapters see the same `Arc` until it changes.
     watching: Arc<Watching>,
+    /// When the desktop app last asked `Wait` or `Watch`.
+    desktop_asked: Instant,
     /// Uploads, by message, and when their progress was last told.
     uploads: HashMap<(Key, String), Instant>,
     /// Rows whose preview was asked of their network.
@@ -332,6 +334,7 @@ impl Hub {
                 presence: HashMap::new(),
                 clients: BTreeMap::new(),
                 watching: Arc::default(),
+                desktop_asked: Instant::now(),
                 uploads: HashMap::new(),
                 previews: HashSet::new(),
                 slowmode: HashMap::new(),
@@ -650,9 +653,9 @@ impl Hub {
         }
     }
 
-    /// When any shell last asked `Wait`: one asking within its long poll is up.
-    pub fn shell_asked(&self) -> Option<Instant> {
-        lock(&self.live).clients.values().map(|entry| entry.asked).max()
+    /// When the desktop app last asked `Wait`: one asking within its long poll is up.
+    pub fn shell_asked(&self) -> Instant {
+        lock(&self.live).desktop_asked
     }
 
     // Changes.
@@ -731,6 +734,9 @@ impl Hub {
     fn watch_at(&self, mut watching: Watching, now: Instant) -> bool {
         let client = std::mem::take(&mut watching.client);
         let mut live = lock(&self.live);
+        if client.is_empty() {
+            live.desktop_asked = now;
+        }
         expire(&mut live, now);
         let changed = if watching == Watching::default() {
             live.clients.remove(&client).is_some()
@@ -765,11 +771,14 @@ impl Hub {
     /// Keeps `client`'s entry alive while it waits; an expired entry stays gone until it watches.
     fn refresh_asked(&self, client: &str, now: Instant) {
         let mut live = lock(&self.live);
-        let expired = expire(&mut live, now);
+        if client.is_empty() {
+            live.desktop_asked = now;
+        }
+        // Refreshed before expiring, so a late wait still keeps its own entry.
         if let Some(entry) = live.clients.get_mut(client) {
             entry.asked = now;
         }
-        if expired {
+        if expire(&mut live, now) {
             sync_watching(&mut live);
         }
     }
@@ -1186,6 +1195,18 @@ mod tests {
         let merged = hub.watching_at(t + Duration::from_secs(6));
         assert_eq!(merged.conversation, Some(key("b")));
         assert!(!merged.focused);
+    }
+
+    #[test]
+    fn only_the_desktop_app_counts_as_a_window_that_is_up() {
+        let hub = hub();
+        let start = hub.shell_asked();
+        let t = start + Duration::from_secs(100);
+        hub.watch_at(watch("tui-1", "b", true), t);
+        hub.refresh_asked("tui-1", t);
+        assert_eq!(hub.shell_asked(), start);
+        hub.refresh_asked("", t);
+        assert_eq!(hub.shell_asked(), t, "a desktop wait counts even with nothing watched");
     }
 
     #[test]
