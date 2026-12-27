@@ -60,7 +60,7 @@ Press **`?`** for the full list. `q` quits from the lists and messages; `Ctrl+C`
 | `Enter` | Open the selected conversation |
 | `Esc` | Back, or close what is open |
 | `Ctrl+K` or `:` | Command palette: jump to a conversation or person, search messages, run commands |
-| `1`–`9`, `0` | Show one network, or all (also with `Option`) |
+| `1`–`9`, `0` | Show one network, or all (also with `Option`). In Home and other lists, a number moves the list to that network; `0` returns to the Inbox |
 | `u` | All / unread |
 | `n`, `f`, `s`, `t` | Home, Folders, Spaces, Threads (from a list) |
 | `I` | Back to the Inbox (from a list) |

@@ -370,7 +370,7 @@ fn bar_entries(app: &App) -> Vec<BarEntry> {
         mark: "All",
         name: "",
         unread: false,
-        active: app.inbox.network.is_none(),
+        active: app.nav.is_inbox() && app.inbox.network.is_none(),
         emphasised: false,
         link: None,
     }];
@@ -394,7 +394,7 @@ fn bar_entries(app: &App) -> Vec<BarEntry> {
             mark: icons::mark(network, app.nerd_icons),
             name: network.label(),
             unread,
-            active: app.inbox.network == Some(network),
+            active: app.nav.view.network().or(app.inbox.network) == Some(network),
             emphasised: emphasised == Some(network),
             link: Some(link),
         });
@@ -1919,6 +1919,27 @@ impl App {
         true
     }
 
+    /// A network chosen in the bar or by number while a browse view is up: that view moves to
+    /// it. There is no browse view of all networks, so choosing All goes to the Inbox.
+    pub(crate) fn nav_follow_network(&mut self, network: Option<Network>, now: Instant) -> bool {
+        if self.nav.is_inbox() {
+            return false;
+        }
+        let Some(network) = network else {
+            return self.nav_go_inbox(now);
+        };
+        if self.nav.view.network() == Some(network) {
+            return false;
+        }
+        let view = match self.nav.view {
+            View::Folders { .. } => View::Folders { network },
+            View::Spaces { .. } => View::Spaces { network, folder: None },
+            _ => View::Home { network, folder: None, shelf: Shelf::Main },
+        };
+        self.enter_top(view, now);
+        true
+    }
+
     pub(crate) fn nav_browse_folders(&mut self, now: Instant) -> bool {
         let Some(network) = self.active_browse_network() else {
             return false;
@@ -2614,6 +2635,48 @@ mod tests {
 
         app.update(click(2, link), now);
         assert!(app.nav.is_inbox());
+    }
+
+    #[test]
+    fn choosing_a_network_moves_home_and_folders_to_it() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.accounts = vec![account(Network::Discord), account(Network::Slack)];
+        app.nav_browse_home(now);
+        let home = |app: &App| match &app.nav.view {
+            View::Home { network, .. } => Some(*network),
+            _ => None,
+        };
+        let active = |app: &App| {
+            bar_entries(app)
+                .iter()
+                .filter(|entry| entry.active)
+                .map(|entry| entry.target)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(home(&app), Some(Network::Discord));
+        assert_eq!(active(&app), vec![FilterTarget::Network(Network::Discord)]);
+
+        app.set_inbox_filter(Some(Network::Slack), now);
+        assert_eq!(home(&app), Some(Network::Slack));
+        assert_eq!(app.inbox.network, Some(Network::Slack));
+        assert_eq!(active(&app), vec![FilterTarget::Network(Network::Slack)]);
+
+        // The same network the Inbox already filters to still moves Home.
+        app.nav_browse_home(now);
+        assert_eq!(home(&app), Some(Network::Discord));
+        app.set_inbox_filter(Some(Network::Slack), now);
+        assert_eq!(home(&app), Some(Network::Slack));
+
+        app.nav_browse_folders(now);
+        app.set_inbox_filter(Some(Network::Discord), now);
+        assert_eq!(app.nav.view, View::Folders { network: Network::Discord });
+
+        app.set_inbox_filter(None, now);
+        assert!(app.nav.is_inbox(), "Home has no all-networks view");
+        assert_eq!(app.inbox.network, None);
+        assert_eq!(active(&app), vec![FilterTarget::All]);
     }
 
     #[test]

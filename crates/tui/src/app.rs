@@ -590,8 +590,9 @@ impl App {
     }
 
     pub(crate) fn set_inbox_filter(&mut self, network: Option<Network>, now: Instant) -> bool {
+        let moved = self.nav_follow_network(network, now);
         if self.inbox.network == network {
-            return false;
+            return moved;
         }
         self.inbox.network = network;
         self.reset_inbox_page();

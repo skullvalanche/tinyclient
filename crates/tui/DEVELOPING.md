@@ -146,6 +146,9 @@ building this.
 - The list pane ends with a rule and a link to the other view (`draw_view_link`): `→ Home` in the
   Inbox, `→ Inbox` elsewhere; clicking it does what `n` or `I` does. Rows use `list_area`, which
   leaves those two lines out.
+- In Home and the other browse views a network choice (bar, number key or palette) moves the view
+  to that network (`nav_follow_network`; Folders and Spaces stay what they are, others go to
+  Home), and `All` returns to the Inbox. The bar highlights the view's network.
 - Click an entry in the network bar across the top to filter the Inbox to it (same
   `App::set_inbox_filter` as its number key); click `All` to show all networks. Clicking the
   active network again is the same as pressing its number again: it keeps that filter.
