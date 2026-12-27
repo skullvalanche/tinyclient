@@ -339,7 +339,7 @@ impl World {
                 "no change: {what}; chatd said: {}",
                 self.stderr()
             );
-            let Response::Changes { seq, changes, .. } = self.ask(Request::Wait { since }) else {
+            let Response::Changes { seq, changes, .. } = self.ask(Request::Wait { since, client: String::new() }) else {
                 panic!("no changes");
             };
             since = seq;

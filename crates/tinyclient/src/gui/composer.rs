@@ -9482,7 +9482,7 @@ mod tests {
         tray.pop();
         assert!(attach::blocker(&tray).is_none());
 
-        let Ok(Response::Changes { seq, .. }) = ask(&Request::Wait { since: 0 }) else { panic!("changes") };
+        let Ok(Response::Changes { seq, .. }) = ask(&Request::Wait { since: 0, client: String::new() }) else { panic!("changes") };
         let client = client_id();
         let with = protocol::Outgoing { files: tray.iter().filter_map(Staged::outgoing).collect(), ..protocol::Outgoing::default() };
         let send = Request::Send { conversation: open.key.clone(), client_id: client.clone(), text: "Last night on camera 2".into(), reply_to: None, with };
@@ -9495,7 +9495,7 @@ mod tests {
         let started = Instant::now();
         let mut settled = None;
         while started.elapsed() < Duration::from_secs(20) && settled.is_none() {
-            let Ok(Response::Changes { seq, changes, .. }) = ask(&Request::Wait { since }) else { panic!("changes") };
+            let Ok(Response::Changes { seq, changes, .. }) = ask(&Request::Wait { since, client: String::new() }) else { panic!("changes") };
             since = seq;
             for change in changes {
                 if let Change::Upload { client_id, sent, total, .. } = change {

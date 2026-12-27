@@ -1565,6 +1565,9 @@ pub struct Watching {
     /// threshold). Teams sends `user.activity: active` only while both `focused` and `active` hold.
     #[serde(default, skip_serializing_if = "is_false")]
     pub active: bool,
+    /// Which shell this is, so several can watch at once. Empty is the desktop app.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client: String,
 }
 
 /// One hit of a message search: where the message is, and enough of it to choose by.
@@ -1682,6 +1685,9 @@ pub enum Request {
     /// This is how the shell hears about everything without polling. Start from `Status.seq`.
     Wait {
         since: u64,
+        /// Which shell is waiting; empty is the desktop app.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        client: String,
     },
 
     /// The conversations I am in that I would answer, starred first, then newest first; for
@@ -5965,6 +5971,41 @@ pub fn media_process_needed(active_calls: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_watching_and_wait_without_client_decode_and_an_empty_client_is_not_sent() {
+        let old = serde_json::json!({"people": [], "focused": true});
+        let watching: super::Watching = serde_json::from_value(old.clone()).unwrap();
+        assert!(watching.client.is_empty());
+        assert_eq!(serde_json::to_value(&watching).unwrap().get("client"), None);
+        let named = super::Watching { client: "tui-42".into(), ..watching };
+        assert_eq!(serde_json::to_value(&named).unwrap()["client"], "tui-42");
+
+        let old = serde_json::json!({"op": "wait", "since": 7});
+        let wait: super::Request = serde_json::from_value(old).unwrap();
+        assert!(matches!(wait, super::Request::Wait { since: 7, ref client } if client.is_empty()));
+        assert_eq!(serde_json::to_value(&wait).unwrap().get("client"), None);
+        let named = super::Request::Wait { since: 7, client: "tui-42".into() };
+        assert_eq!(serde_json::to_value(&named).unwrap()["client"], "tui-42");
+
+        // An older chatd ignores fields it does not know, so a named shell still speaks to it.
+        #[derive(serde::Deserialize)]
+        struct OlderWatching {
+            #[serde(default)]
+            #[allow(dead_code)]
+            people: Vec<super::Key>,
+        }
+        #[derive(serde::Deserialize)]
+        struct OlderWait {
+            since: u64,
+        }
+        let current = super::Request::Watch(super::Watching { client: "tui-42".into(), ..Default::default() });
+        serde_json::from_value::<OlderWatching>(serde_json::to_value(&current).unwrap()).unwrap();
+        serde_json::from_value::<OlderWatching>(serde_json::to_value(&named).unwrap()).unwrap();
+        let wait = serde_json::json!({"op": "wait", "since": 7, "client": "tui-42"});
+        let older: OlderWait = serde_json::from_value(wait).unwrap();
+        assert_eq!(older.since, 7);
+    }
+
     #[test]
     fn members_pending_is_explicit_and_old_complete_responses_still_decode() {
         let mut value = serde_json::json!({"op": "members", "conversation": {

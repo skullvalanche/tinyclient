@@ -1049,15 +1049,18 @@ impl Chat {
             known.collect()
         };
         let typists = watching.conversation.as_ref().map_or_else(Vec::new, |open| self.hub.typists(open));
+        let before = self.hub.watching();
+        self.hub.watch(watching);
+        let after = self.hub.watching();
         // Focus alone is chatd's own business (notifications): the networks are not told again.
         // `active` (focus + recent input) IS compared so Teams can send `user.activity` heartbeats.
-        let mut before = (*self.hub.watching()).clone();
-        before.focused = watching.focused;
-        let for_networks = before != watching;
-        if self.hub.watch(watching) && for_networks {
-            let watching = self.hub.watching();
+        let mut was = (*before).clone();
+        let mut now = (*after).clone();
+        was.focused = false;
+        now.focused = false;
+        if was != now {
             for adapter in lock(&self.adapters).values() {
-                adapter.command(Command::Watch(watching.clone()));
+                adapter.command(Command::Watch(after.clone()));
             }
         }
         Response::Watching {
@@ -4533,8 +4536,8 @@ impl Chat {
         match request {
             Request::Ping => Response::Pong,
             Request::Status => self.status(),
-            Request::Wait { since } => {
-                let (seq, reset, changes) = self.hub.wait(since, WAIT);
+            Request::Wait { since, client } => {
+                let (seq, reset, changes) = self.hub.wait(&client, since, WAIT);
                 Response::Changes { seq, reset, changes }
             }
 
@@ -9575,6 +9578,52 @@ mod tests {
     use crate::adapters::Command;
     use crate::store::{ConversationRow, PersonRow, Store};
     use protocol::{AccountKey, ConversationKind, Key, Link, MediaFile, MediaKind, Message, Network, Outgoing};
+
+    #[test]
+    fn two_shells_watches_merge_both_people_and_rows_and_focus_picks_the_conversation() {
+        let chat = super::Chat::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let account = AccountKey { network: Network::Telegram, account: "7001".into() };
+        let a = Key::new(&account, "conversation-a");
+        let b = Key::new(&account, "conversation-b");
+        let shared = Key::new(&account, "shared-person");
+        let only_a = Key::new(&account, "person-a");
+        let only_b = Key::new(&account, "person-b");
+        let row_a = Key::new(&account, "row-a");
+        let row_b = Key::new(&account, "row-b");
+        let watch = |client: &str, conversation: &Key, people: Vec<Key>, row: Key, focused: bool| protocol::Watching {
+            client: client.into(),
+            conversation: Some(conversation.clone()),
+            people,
+            rows: vec![row],
+            focused,
+            ..protocol::Watching::default()
+        };
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(2));
+        chat.watch(watch("desktop", &a, vec![only_a.clone(), shared.clone()], row_a.clone(), false));
+        pause();
+        chat.watch(watch("tui-1", &b, vec![only_b.clone(), shared.clone()], row_b.clone(), true));
+
+        let merged = chat.hub.watching();
+        assert_eq!(merged.conversation, Some(b.clone()), "the focused shell picks the conversation");
+        assert!(merged.focused);
+        assert_eq!(merged.people, vec![only_b.clone(), shared.clone(), only_a.clone()]);
+        assert_eq!(merged.rows, vec![row_b.clone(), row_a.clone()]);
+
+        pause();
+        chat.watch(watch("desktop", &a, vec![only_a.clone(), shared.clone()], row_a.clone(), true));
+        let merged = chat.hub.watching();
+        assert_eq!(merged.conversation, Some(a.clone()), "focusing the desktop picks its conversation");
+        assert_eq!(merged.people, vec![only_a.clone(), shared.clone(), only_b.clone()]);
+        assert_eq!(merged.rows, vec![row_a.clone(), row_b.clone()]);
+
+        pause();
+        chat.watch(watch("tui-1", &b, vec![only_b.clone(), shared.clone()], row_b.clone(), false));
+        pause();
+        chat.watch(watch("desktop", &a, vec![only_a, shared], row_a, false));
+        let merged = chat.hub.watching();
+        assert_eq!(merged.conversation, Some(a), "the last-focused shell still decides when neither is focused");
+        assert!(!merged.focused);
+    }
 
     #[test]
     fn a_missing_error_names_the_call() {

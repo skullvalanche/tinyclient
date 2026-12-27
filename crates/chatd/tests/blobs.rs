@@ -228,7 +228,7 @@ impl Daemon {
     fn landed(&self, mut since: u64, id: &str) -> MediaFile {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
-            let Response::Changes { seq, changes, .. } = self.ask(Request::Wait { since }) else {
+            let Response::Changes { seq, changes, .. } = self.ask(Request::Wait { since, client: String::new() }) else {
                 panic!("wait did not answer with changes");
             };
             since = seq;

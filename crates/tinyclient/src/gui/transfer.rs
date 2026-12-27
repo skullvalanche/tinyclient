@@ -602,7 +602,7 @@ impl Sheet {
                     since = seq().await;
                     continue;
                 };
-                let Ok(Response::Changes { seq, reset, changes }) = ask_async(Request::Wait { since: from }).await else {
+                let Ok(Response::Changes { seq, reset, changes }) = ask_async(Request::Wait { since: from, client: String::new() }).await else {
                     since = None;
                     continue;
                 };

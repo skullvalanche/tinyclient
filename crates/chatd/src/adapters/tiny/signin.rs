@@ -881,7 +881,7 @@ pub(crate) fn prove_reauth_account_ux() -> Result<(), String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let mut done = false;
     while std::time::Instant::now() < deadline {
-        let (seq, _, changes) = hub.wait(since, Duration::from_millis(150));
+        let (seq, _, changes) = hub.wait("", since, Duration::from_millis(150));
         since = seq;
         for change in changes {
             if let Change::SignIn {
@@ -1043,7 +1043,7 @@ mod tests {
     fn next_step(hub: &Hub, since: &mut u64) -> SignInStep {
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
-            let (seq, _, changes) = hub.wait(*since, Duration::from_millis(200));
+            let (seq, _, changes) = hub.wait("", *since, Duration::from_millis(200));
             *since = seq;
             for change in changes {
                 if let Change::SignIn { network: Network::Tiny, step } = change {

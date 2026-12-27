@@ -102,10 +102,22 @@ socket: they push `Ask { tag, request }` into an outbox; `main.rs` drains it int
 `Msg::Answer { tag, result }`. Panes read `App` and draw. No socket call, file read or image
 decode happens on the drawing thread.
 
-Watch requests are debounced in `App` (`WATCH_QUIET` 200 ms, at most `WATCH_LATEST` 1 s) so the
-event loop has no polling timer. `App::next_deadline` only reports deadlines that are genuinely
-pending: typing expiry, the 5-minute `active` idle drop, the pending watch send, composer
+Watch requests are debounced in `App` (`WATCH_QUIET` 200 ms, at most `WATCH_LATEST` 1 s), and an
+unchanged watch is re-sent only at `WATCH_REFRESH` (45 s), so the event loop has no polling timer.
+`App::next_deadline` only reports deadlines that are genuinely pending: typing expiry, the
+5-minute `active` idle drop, the pending watch send, the 45-second watch re-assert, composer
 typing and the picker/palette search debounce.
+
+Each TUI process sends `client: "tui-<pid>"` on `Watch` and `Wait`, so `chatd` keeps its entry
+apart from the desktop app's (the desktop sends no `client`). Its `Wait` loop refreshes the entry
+every 30 s, well inside chatd's 90 s TTL, and `WATCH_REFRESH` re-sends an unchanged `Watch` after
+45 s so an entry lost to sleep or a chatd restart comes back. On a clean exit the TUI sends an
+empty `Watch` with its id to drop the entry at once. Running both together, the focused or
+last-focused client decides which conversation and server get live extras; the other still
+receives messages. This needs a `chatd` built from this branch, not the one inside
+`/Applications/tinyclient.app`. Against an older `chatd` this relies on serde ignoring the unknown
+`client` field; that older `chatd` still keeps one global watch, so the two clients overwrite each
+other there.
 
 ## Network marks
 

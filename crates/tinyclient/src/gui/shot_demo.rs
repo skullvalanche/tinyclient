@@ -1265,7 +1265,7 @@ pub fn answer(request: &Request) -> std::io::Result<Response> {
         // Nothing ever changes: the wait runs out and is asked again, as a quiet chatd's does.
         // The loopback call changes by itself (its picture, its clock): say so a few times a second
         // while it runs. Otherwise only the simulated call (live) changes anything.
-        Request::Wait { since } => {
+        Request::Wait { since, .. } => {
             if DEMO_CALL.lock().unwrap_or_else(|p| p.into_inner()).is_some() || DEMO_CALL_ENDED.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 return Ok(Response::Changes { seq: since + 1, reset: false, changes: vec![protocol::Change::Status] });

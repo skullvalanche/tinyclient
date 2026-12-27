@@ -2966,7 +2966,7 @@ fn sending_typing_presence_and_people_go_through_slack() {
     world.fake.push(ALPHA, json!({"type": "user_typing", "channel": "C0GEN", "user": "U0ANA"}));
     let mut since = seq;
     let typist = world.until("Ana typing", || {
-        let Response::Changes { seq, changes, .. } = world.ask(Request::Wait { since }) else {
+        let Response::Changes { seq, changes, .. } = world.ask(Request::Wait { since, client: String::new() }) else {
             panic!("no changes");
         };
         since = seq;
@@ -2978,7 +2978,7 @@ fn sending_typing_presence_and_people_go_through_slack() {
     assert_eq!((typist.id.as_str(), typist.name.as_str()), ("U0ANA", "Ana"));
     let left = typist.until - now();
     assert!((1..=6).contains(&left), "the line lasts as long as Slack's own: {left} s");
-    let watching = |people: Vec<Key>| match world.ask(Request::Watch(Watching { space: None, conversation: Some(general.clone()), people, members: None, rows: Vec::new(), focused: false, active: false })) {
+    let watching = |people: Vec<Key>| match world.ask(Request::Watch(Watching { space: None, conversation: Some(general.clone()), people, members: None, rows: Vec::new(), focused: false, active: false, client: String::new() })) {
         Response::Watching { people, typists } => (people, typists),
         other => panic!("{other:?}"),
     };
@@ -3037,7 +3037,7 @@ fn sending_typing_presence_and_people_go_through_slack() {
     // The shell is told when the search is over, and the same search is not made twice.
     let over = |account: AccountKey| Change::Searched { account, query: "zoe".to_owned() };
     world.until("both workspaces to say the search is over, found or not", || {
-        let Response::Changes { changes, .. } = world.ask(Request::Wait { since: seq }) else {
+        let Response::Changes { changes, .. } = world.ask(Request::Wait { since: seq, client: String::new() }) else {
             panic!("no changes");
         };
         (changes.contains(&over(alpha("").account())) && changes.contains(&over(beta("").account()))).then_some(())
@@ -3089,7 +3089,7 @@ fn sending_typing_presence_and_people_go_through_slack() {
     world.fake.push(ALPHA, json!({"type": "member_left_channel", "user": "U0BOT", "channel": "C0GEN", "channel_type": "C", "team": "T01ALPHA"}));
     let mut since = seq;
     world.until("the member list to change", || {
-        let Response::Changes { seq, changes, .. } = world.ask(Request::Wait { since }) else {
+        let Response::Changes { seq, changes, .. } = world.ask(Request::Wait { since, client: String::new() }) else {
             panic!("no changes");
         };
         since = seq;
@@ -7760,7 +7760,7 @@ fn slack_slash_commands_builtins_unknown_handoff_completion_and_ephemeral() {
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Response::Changes { seq, changes, .. } = ask_sock(Request::Wait { since }) {
+            if let Response::Changes { seq, changes, .. } = ask_sock(Request::Wait { since, client: String::new() }) {
                 since = seq;
                 for change in changes {
                     if let Change::Ephemeral { conversation, message } = change {
@@ -7869,7 +7869,7 @@ fn slack_slash_commands_builtins_unknown_handoff_completion_and_ephemeral() {
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Response::Changes { seq, changes, .. } = ask_sock(Request::Wait { since }) {
+            if let Response::Changes { seq, changes, .. } = ask_sock(Request::Wait { since, client: String::new() }) {
                 since = seq;
                 for ch in changes {
                     if let Change::Ephemeral { conversation, message } = ch {

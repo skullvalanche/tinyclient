@@ -207,6 +207,7 @@ impl WatchSet {
                 let mut seen = HashSet::new();
                 self.rows.values().flatten().filter(|row| seen.insert(*row)).take(ROWS_WATCHED).cloned().collect()
             },
+            client: String::new(),
         }
     }
 

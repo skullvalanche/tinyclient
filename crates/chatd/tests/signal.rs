@@ -230,7 +230,7 @@ impl World {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             assert!(Instant::now() < deadline, "no change: {what}; chatd said: {}", self.stderr());
-            let Response::Changes { seq, changes, .. } = self.ask(Request::Wait { since }) else {
+            let Response::Changes { seq, changes, .. } = self.ask(Request::Wait { since, client: String::new() }) else {
                 panic!("no changes");
             };
             since = seq;

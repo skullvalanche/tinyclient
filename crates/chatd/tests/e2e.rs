@@ -167,7 +167,7 @@ impl Daemon {
         while Instant::now() < deadline {
             let mut stream = ChatStream::connect(&socket).unwrap();
             stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))).unwrap();
-            write_frame(&mut stream, &Request::Wait { since }).unwrap();
+            write_frame(&mut stream, &Request::Wait { since, client: String::new() }).unwrap();
             let Ok(Response::Changes { seq, changes, .. }) = read_frame(&mut stream) else {
                 break;
             };
@@ -441,7 +441,7 @@ fn a_waiting_shell_is_woken_by_a_change_and_not_before() {
     let socket = chatd.dir.join("chat.sock");
     let waiter = std::thread::spawn(move || {
         let mut stream = ChatStream::connect(&socket).unwrap();
-        write_frame(&mut stream, &Request::Wait { since: seq }).unwrap();
+        write_frame(&mut stream, &Request::Wait { since: seq, client: String::new() }).unwrap();
         let woken: Response = read_frame(&mut stream).unwrap();
         (woken, Instant::now())
     });
@@ -463,7 +463,7 @@ fn a_waiting_shell_is_woken_by_a_change_and_not_before() {
     assert!(changes.contains(&Change::Conversation { conversation }), "{changes:?}");
 
     // A shell that outlived a restart, or fell too far behind, is told to start over at once.
-    let stale = chatd.ask(Request::Wait { since: 7 });
+    let stale = chatd.ask(Request::Wait { since: 7, client: String::new() });
     assert!(matches!(stale, Response::Changes { reset: true, .. }), "{stale:?}");
 }
 
@@ -1290,7 +1290,7 @@ fn settings_are_kept_refused_when_unknown_and_acted_on_at_once() {
     assert_eq!(chatd.ask(set(KEEP_DAYS, Some("7"))), Response::Ok);
     // Windows are told: by the change itself, or, when the prune it set off already emptied
     // the change log, by the reset that has them read everything again, settings included.
-    let Response::Changes { reset, changes, .. } = chatd.ask(Request::Wait { since: seq }) else {
+    let Response::Changes { reset, changes, .. } = chatd.ask(Request::Wait { since: seq, client: String::new() }) else {
         panic!("wait did not answer with changes");
     };
     assert!(reset || changes.contains(&Change::Settings), "{changes:?}");

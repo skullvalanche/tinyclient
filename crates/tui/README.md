@@ -129,8 +129,11 @@ scheduled send, and per-file options such as spoiler or alt text.
 
 ## Known limitations
 
-- Running the desktop window and this client together can upset notifications and live updates,
-  because `chatd` follows what only one of them is looking at.
+- Running the desktop window and this client together: the focused or last-focused client decides
+  which conversation and server get live extras; the other still receives messages. This needs a
+  `chatd` built from this branch (per-client watching), not the one inside
+  `/Applications/tinyclient.app`; against that older `chatd` the two still overwrite each other's
+  watching state.
 - Muting on Tiny may not last; the desktop app keeps Tiny mutes itself.
 
 ## Developing

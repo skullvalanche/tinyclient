@@ -289,7 +289,7 @@ impl Running {
     }
 
     fn told_tiny(&self, since: u64) -> bool {
-        let (_, _, changes) = self.hub.wait(since, Duration::ZERO);
+        let (_, _, changes) = self.hub.wait("", since, Duration::ZERO);
         changes.iter().any(|change| matches!(change, Change::Tiny { account } if *account == self.account))
     }
 

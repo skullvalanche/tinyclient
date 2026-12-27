@@ -2383,7 +2383,7 @@ fn typing_appears_expires_and_is_paced_on_the_way_out() {
 
     let heard = now();
     world.discord.push("TYPING_START", json!({"channel_id": "3001", "user_id": "2001", "timestamp": heard}));
-    let typists = wait("the typing line", || match world.ask(Request::Wait { since: seq }) {
+    let typists = wait("the typing line", || match world.ask(Request::Wait { since: seq, client: String::new() }) {
         Response::Changes { changes, .. } => changes.into_iter().find_map(|change| match change {
             Change::Typing { conversation, typists } if conversation == dm && !typists.is_empty() => Some(typists),
             _ => None,
@@ -7380,7 +7380,7 @@ fn discord_buttons_selects_and_modals_round_trip() {
         }),
         Response::Ok
     );
-    let modal = wait("interaction modal change", || match world.ask(Request::Wait { since: seq }) {
+    let modal = wait("interaction modal change", || match world.ask(Request::Wait { since: seq, client: String::new() }) {
         Response::Changes { changes, .. } => changes.into_iter().find_map(|change| match change {
             protocol::Change::InteractionModal { conversation, modal } if conversation == channel => Some(modal),
             _ => None,
@@ -7428,7 +7428,7 @@ fn discord_buttons_selects_and_modals_round_trip() {
         }),
         Response::Ok
     );
-    let failed_reason = wait("interaction failure change", || match world.ask(Request::Wait { since: seq2 }) {
+    let failed_reason = wait("interaction failure change", || match world.ask(Request::Wait { since: seq2, client: String::new() }) {
         Response::Changes { changes, .. } => changes.into_iter().find_map(|change| match change {
             protocol::Change::InteractionFailed { conversation, action_id, reason, .. }
                 if conversation == channel && action_id == "fail_me" =>
@@ -11306,7 +11306,7 @@ fn scheduled_events_list_interest_and_gateway_updates() {
             "channel_id": "4201"
         }),
     );
-    match world.ask(Request::Wait { since: seq }) {
+    match world.ask(Request::Wait { since: seq, client: String::new() }) {
         Response::Changes { changes, .. } => {
             assert!(
                 changes.iter().any(|c| c == &Change::Events { space: space.clone() }),
@@ -13534,7 +13534,7 @@ fn a_bots_embeds_keep_their_links_author_pictures_time_and_every_embed() {
 
 /// Whether a change like `wanted` has been told since `seq`.
 fn told(world: &World, seq: u64, wanted: &Change) -> bool {
-    match world.ask(Request::Wait { since: seq }) {
+    match world.ask(Request::Wait { since: seq, client: String::new() }) {
         Response::Changes { changes, .. } => changes.contains(wanted),
         other => panic!("{other:?}"),
     }

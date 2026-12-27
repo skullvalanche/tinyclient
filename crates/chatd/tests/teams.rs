@@ -2454,7 +2454,7 @@ fn people_are_searched_watched_and_called_through_the_official_app() {
     assert_eq!((seen.key.id.as_str(), seen.presence), (ANA, Presence::Busy));
     assert_eq!(seen.activity.as_ref().map(|activity| activity.kind), Some(protocol::ActivityKind::InMeeting));
     // Her note rides with the presence itself, read for its words.
-    let Response::Changes { changes, .. } = world.ask(Request::Wait { since: seq }) else {
+    let Response::Changes { changes, .. } = world.ask(Request::Wait { since: seq, client: String::new() }) else {
         panic!("no changes");
     };
     let told = changes.into_iter().find_map(|change| match change {

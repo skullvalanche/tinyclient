@@ -168,7 +168,7 @@ impl Shell {
                     }
                     let mut since = seq;
                     loop {
-                        match crate::client::ask_async(Request::Wait { since }).await {
+                        match crate::client::ask_async(Request::Wait { since, client: String::new() }).await {
                             Ok(Response::Changes { seq, reset, changes }) => {
                                 since = seq;
                                 let applied = this.update(cx, |this, cx| {

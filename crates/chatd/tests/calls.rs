@@ -307,7 +307,7 @@ fn a_join_is_drawn_as_a_call_only_once_the_voice_server_admits_us_and_a_refusal_
     );
 
     // The shell was told, with the whole call, without asking.
-    let (_, _, changes) = hub.wait(seq, Duration::from_millis(10));
+    let (_, _, changes) = hub.wait("", seq, Duration::from_millis(10));
     assert!(changes.iter().any(|change| matches!(change,
         Change::Call { call: Some(call), .. } if call.state == CallState::Joined && call.input == "tone")));
 
@@ -522,7 +522,7 @@ fn a_second_voice_session_for_a_call_that_is_up_moves_the_call_and_keeps_it() {
         (1, pid),
         "the same mediad carried it over"
     );
-    let (_, _, changes) = hub.wait(seq, Duration::from_millis(10));
+    let (_, _, changes) = hub.wait("", seq, Duration::from_millis(10));
     assert!(
         changes
             .iter()
@@ -646,7 +646,7 @@ fn the_microphone_test_outside_a_call_meters_ten_times_a_second_and_its_mediad_l
     let began = Instant::now();
     while levels.len() < 5 {
         assert!(began.elapsed() < PATIENCE, "no levels");
-        let (seq, _, changes) = hub.wait(since, Duration::from_millis(200));
+        let (seq, _, changes) = hub.wait("", since, Duration::from_millis(200));
         since = seq;
         levels.extend(changes.iter().filter_map(|change| match change {
             Change::Meter { level: Some(level) } => Some(*level),
@@ -661,7 +661,7 @@ fn the_microphone_test_outside_a_call_meters_ten_times_a_second_and_its_mediad_l
     assert!(hub.calls.test_microphone(&hub, false, false).is_ok());
     until("the test mediad to exit", || mediads() == 0);
     assert!(stopped.elapsed() < Duration::from_secs(3), "gone {:?} after the test ended", stopped.elapsed());
-    let (_, _, changes) = hub.wait(since, Duration::from_millis(10));
+    let (_, _, changes) = hub.wait("", since, Duration::from_millis(10));
     assert!(changes.iter().any(|change| matches!(change, Change::Meter { level: None })), "the meter is told it is over");
     let _ = std::fs::remove_dir_all(dir);
 }

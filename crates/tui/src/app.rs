@@ -29,6 +29,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const WATCH_QUIET: Duration = Duration::from_millis(200);
 /// However long changes keep coming, chatd hears within this.
 pub const WATCH_LATEST: Duration = Duration::from_secs(1);
+/// chatd lapses the TUI's watch entry after 90 s without Watch or Wait. Waits refresh it normally;
+/// this re-sends an unchanged watch so an entry lost to sleep or a chatd restart comes back.
+pub const WATCH_REFRESH: Duration = Duration::from_secs(45);
 /// After this long without input while focused, `Watching.active` drops to false.
 pub const IDLE_AFTER: Duration = Duration::from_secs(5 * 60);
 
@@ -288,6 +291,7 @@ struct WatchState {
     sent: Option<Watching>,
     changed_at: Option<Instant>,
     due: Option<Instant>,
+    sent_at: Option<Instant>,
 }
 
 impl WatchState {
@@ -295,6 +299,7 @@ impl WatchState {
         self.sent = None;
         self.changed_at = None;
         self.due = None;
+        self.sent_at = None;
     }
 }
 
@@ -372,6 +377,8 @@ pub struct App {
     watch: WatchState,
     read: ReadState,
     started: u64,
+    /// This shell's id in `Watch` and `Wait`, so chatd keeps its entry apart from the desktop's.
+    pub(crate) client: String,
 }
 
 impl App {
@@ -419,6 +426,7 @@ impl App {
             watch: WatchState::default(),
             read: ReadState::default(),
             started: 0,
+            client: crate::client::id(),
         }
     }
 
@@ -727,6 +735,7 @@ impl App {
             rows,
             focused,
             active: self.is_active(now) && readable,
+            client: self.client.clone(),
         }
     }
 
@@ -741,6 +750,7 @@ impl App {
             return;
         }
         self.watch.sent = Some(wanted.clone());
+        self.watch.sent_at = Some(now);
         let conversation = wanted.conversation.clone();
         self.ask(Tag::Watch { conversation }, Request::Watch(wanted));
     }
@@ -764,6 +774,9 @@ impl App {
         }
         if let Some(due) = self.watch.due {
             consider(due);
+        }
+        if let Some(at) = self.watch.sent_at {
+            consider(at + WATCH_REFRESH);
         }
         if let Some(at) = self.picker.next_deadline() {
             consider(at);
@@ -794,6 +807,10 @@ impl App {
         }
         if search::tick(self, now) {
             dirty = true;
+        }
+        if self.watch.sent_at.is_some_and(|at| now.saturating_duration_since(at) >= WATCH_REFRESH) {
+            self.watch.sent = None;
+            self.watch.due = Some(now);
         }
         if self.watch.due.is_some_and(|due| due <= now) {
             self.send_watch(now);
@@ -3905,6 +3922,43 @@ mod tests {
             can: Default::default(),
             send_as: Vec::new(),
         }
+    }
+
+    #[test]
+    fn watch_carries_the_shell_id_and_is_reasserted_before_chatds_ttl() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.mark_watch_dirty(now);
+        let sent_at = now + Duration::from_secs(1);
+        app.on_timer(sent_at);
+        let asks = app.drain_requests();
+        let first = asks
+            .iter()
+            .find_map(|ask| match &ask.request {
+                Request::Watch(watching) => Some(watching.clone()),
+                _ => None,
+            })
+            .expect("first watch");
+        assert_eq!(first.client, app.client);
+        assert!(first.client.starts_with("tui-"));
+
+        // Unchanged watching is not resent until the refresh deadline.
+        app.on_timer(sent_at + WATCH_REFRESH - Duration::from_millis(1));
+        assert!(app
+            .drain_requests()
+            .iter()
+            .all(|ask| !matches!(ask.request, Request::Watch(_))));
+        app.on_timer(sent_at + WATCH_REFRESH);
+        let asks = app.drain_requests();
+        let again = asks
+            .iter()
+            .find_map(|ask| match &ask.request {
+                Request::Watch(watching) => Some(watching.clone()),
+                _ => None,
+            })
+            .expect("watch reasserted");
+        assert_eq!(again, first);
     }
 
     #[test]

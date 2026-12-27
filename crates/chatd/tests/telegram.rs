@@ -297,7 +297,7 @@ impl World {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             assert!(Instant::now() < deadline, "no change: {what}; chatd said: {}", self.stderr());
-            let Response::Changes { seq, changes, .. } = self.ask(Request::Wait { since }) else {
+            let Response::Changes { seq, changes, .. } = self.ask(Request::Wait { since, client: String::new() }) else {
                 panic!("no changes");
             };
             since = seq;
@@ -1147,7 +1147,7 @@ fn a_message_whose_own_time_has_passed_is_nowhere_and_one_still_alive_leaves_the
     let deadline = Instant::now() + Duration::from_secs(20);
     while !messages_changed || !preview_changed {
         assert!(Instant::now() < deadline, "expiry did not announce messages and sidebar preview: {messages_changed}, {preview_changed}");
-        let Response::Changes { seq, changes, .. } = world.ask(Request::Wait { since }) else {
+        let Response::Changes { seq, changes, .. } = world.ask(Request::Wait { since, client: String::new() }) else {
             panic!("no changes");
         };
         since = seq;
@@ -4981,7 +4981,7 @@ fn a_call_discard_with_need_rating_prompts_and_sends_set_call_rating() {
     world.steer("call-rate");
     let mut cursor = since;
     let prompt = world.until("Change::CallRating prompt", || {
-        match world.ask(Request::Wait { since: cursor }) {
+        match world.ask(Request::Wait { since: cursor, client: String::new() }) {
             Response::Changes { seq, changes, .. } => {
                 cursor = seq;
                 changes.into_iter().find_map(|change| match change {
@@ -5091,7 +5091,7 @@ fn a_fifty_megabyte_video_streams_first_bytes_moov_and_alt_quality_without_downl
     let mut cursor = world.status().1;
     let mut wait_progress = |wanted_id: &str, min_loaded: u64| -> (String, u64, u64, bool) {
         world.until(&format!("MediaProgress for {wanted_id} >= {min_loaded}"), || {
-            match world.ask(Request::Wait { since: cursor }) {
+            match world.ask(Request::Wait { since: cursor, client: String::new() }) {
                 Response::Changes { seq, changes, .. } => {
                     cursor = seq;
                     changes.into_iter().find_map(|change| match change {

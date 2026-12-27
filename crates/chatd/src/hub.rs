@@ -3,9 +3,9 @@ use crate::store::Store;
 use protocol::settings::Values;
 use protocol::{
     clip, AccountKey, Activity, Capabilities, Change, Key, Keychain, Link, Network, Occupants,
-    Presence, Typist, Watching, OCCUPANTS_LIMIT,
+    Presence, Typist, Watching, OCCUPANTS_LIMIT, ROWS_WATCHED, WATCH_LIMIT,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +19,8 @@ const PRESENCES: usize = 2_000;
 const OCCUPIED: usize = 256;
 /// The shell's `Watch` lapses when it has not asked `Wait` for this long.
 const WATCH_TTL: Duration = Duration::from_secs(90);
+/// How many shells' `Watch` states are kept; past this the least recently asked is dropped.
+const CLIENTS: usize = 8;
 /// A keychain read that takes longer than this is macOS asking the user.
 pub const KEYCHAIN_PROMPT: Duration = Duration::from_secs(1);
 /// Upload progress is told at most this often per message.
@@ -154,14 +156,26 @@ struct Reading {
     denied: Vec<Network>,
 }
 
+/// One shell's watch, by its client id (empty for the desktop app).
+struct ClientWatch {
+    /// Its `Watching`, with `client` cleared.
+    watching: Watching,
+    asked: Instant,
+    /// When it last changed its watch, or first appeared.
+    changed: Instant,
+    /// When it last became focused; kept after it loses focus.
+    focused_at: Option<Instant>,
+}
+
 /// What is known only while it is true: never stored, bounded, gone at restart.
 struct Live {
     typing: HashMap<Key, Vec<Typist>>,
     occupants: HashMap<Key, Occupants>,
     voice_status: HashMap<Key, (String, String)>,
     presence: HashMap<Key, Shown>,
+    clients: BTreeMap<String, ClientWatch>,
+    /// The merged view of `clients`, kept so adapters see the same `Arc` until it changes.
     watching: Arc<Watching>,
-    asked: Instant,
     /// Uploads, by message, and when their progress was last told.
     uploads: HashMap<(Key, String), Instant>,
     /// Rows whose preview was asked of their network.
@@ -170,6 +184,74 @@ struct Live {
     slowmode: HashMap<Key, i64>,
     /// Join requests waiting in a conversation, as its network last said (`updatePendingJoinRequests`).
     pending_requests: HashMap<Key, u32>,
+}
+
+/// Drops shells that have not asked `Watch` or `Wait` within [`WATCH_TTL`].
+fn expire(live: &mut Live, now: Instant) -> bool {
+    let before = live.clients.len();
+    live.clients
+        .retain(|_, entry| now.saturating_duration_since(entry.asked) <= WATCH_TTL);
+    live.clients.len() != before
+}
+
+fn retain_presence(live: &mut Live, watching: &Watching) {
+    let Live { presence, .. } = live;
+    presence.retain(|person, shown| shown.owned || watching.people.contains(person));
+}
+
+/// Brings the cached merged view and presence in step with `live.clients`.
+fn sync_watching(live: &mut Live) {
+    let merged = merge(&live.clients);
+    if *live.watching != merged {
+        live.watching = Arc::new(merged);
+    }
+    let watching = live.watching.clone();
+    retain_presence(live, &watching);
+}
+
+/// One merged view of every shell's watch: the primary shell decides the single-valued fields
+/// and comes first in the unions of people and rows.
+fn merge(clients: &BTreeMap<String, ClientWatch>) -> Watching {
+    let focused = clients
+        .iter()
+        .filter(|(_, entry)| entry.watching.focused)
+        .max_by_key(|(_, entry)| (entry.focused_at, entry.changed))
+        .map(|(id, _)| id.as_str());
+    let was_focused = clients
+        .iter()
+        .filter(|(_, entry)| entry.focused_at.is_some())
+        .max_by_key(|(_, entry)| (entry.focused_at, entry.changed))
+        .map(|(id, _)| id.as_str());
+    let changed = clients
+        .iter()
+        .max_by_key(|(_, entry)| (entry.changed, entry.asked))
+        .map(|(id, _)| id.as_str());
+    let Some(primary) = focused.or(was_focused).or(changed) else {
+        return Watching::default();
+    };
+    let mut merged = clients[primary].watching.clone();
+    merged.client.clear();
+    let mut people = Vec::new();
+    let mut seen_people = HashSet::new();
+    let mut rows = Vec::new();
+    let mut seen_rows = HashSet::new();
+    let order = std::iter::once(primary).chain(clients.keys().map(String::as_str).filter(|id| *id != primary));
+    for id in order {
+        let entry = &clients[id];
+        for person in &entry.watching.people {
+            if people.len() < WATCH_LIMIT && seen_people.insert(person.clone()) {
+                people.push(person.clone());
+            }
+        }
+        for row in &entry.watching.rows {
+            if rows.len() < ROWS_WATCHED && seen_rows.insert(row.clone()) {
+                rows.push(row.clone());
+            }
+        }
+    }
+    merged.people = people;
+    merged.rows = rows;
+    merged
 }
 
 /// What the socket server and the adapters share: the store, each account's link, what changed,
@@ -248,8 +330,8 @@ impl Hub {
                 occupants: HashMap::new(),
                 voice_status: HashMap::new(),
                 presence: HashMap::new(),
+                clients: BTreeMap::new(),
                 watching: Arc::default(),
-                asked: Instant::now(),
                 uploads: HashMap::new(),
                 previews: HashSet::new(),
                 slowmode: HashMap::new(),
@@ -568,9 +650,9 @@ impl Hub {
         }
     }
 
-    /// When a shell last asked `Wait`: one asking within its long poll is up.
-    pub fn shell_asked(&self) -> Instant {
-        lock(&self.live).asked
+    /// When any shell last asked `Wait`: one asking within its long poll is up.
+    pub fn shell_asked(&self) -> Option<Instant> {
+        lock(&self.live).clients.values().map(|entry| entry.asked).max()
     }
 
     // Changes.
@@ -623,9 +705,10 @@ impl Hub {
     }
 
     /// Blocks until something has changed since `since`, or `limit` passes. Answers the new `seq`,
-    /// whether the caller must read everything again, and what changed.
-    pub fn wait(&self, since: u64, limit: Duration) -> (u64, bool, Vec<Change>) {
-        lock(&self.live).asked = Instant::now();
+    /// whether the caller must read everything again, and what changed. Only `client`'s own
+    /// watch entry is kept alive.
+    pub fn wait(&self, client: &str, since: u64, limit: Duration) -> (u64, bool, Vec<Change>) {
+        self.refresh_asked(client, Instant::now());
         let changes = lock(&self.changes);
         let (changes, _) = self
             .moved
@@ -640,17 +723,55 @@ impl Hub {
 
     // What the shell has on screen.
 
-    /// Replaces what the shell watches. True if it is different from before.
+    /// Replaces what one shell watches. True if its watch changed or its entry went.
     pub fn watch(&self, watching: Watching) -> bool {
+        self.watch_at(watching, Instant::now())
+    }
+
+    fn watch_at(&self, mut watching: Watching, now: Instant) -> bool {
+        let client = std::mem::take(&mut watching.client);
         let mut live = lock(&self.live);
-        live.asked = Instant::now();
-        if *live.watching == watching {
-            return false;
+        expire(&mut live, now);
+        let changed = if watching == Watching::default() {
+            live.clients.remove(&client).is_some()
+        } else {
+            if !live.clients.contains_key(&client) && live.clients.len() >= CLIENTS {
+                if let Some(oldest) = live.clients.iter().min_by_key(|(_, entry)| entry.asked).map(|(id, _)| id.clone()) {
+                    live.clients.remove(&oldest);
+                }
+            }
+            let (previous, previous_focus) = live
+                .clients
+                .get(&client)
+                .map_or((None, None), |entry| (Some(entry.watching.clone()), entry.focused_at));
+            let edited = previous.as_ref() != Some(&watching);
+            let focused_at = match (watching.focused, previous.as_ref().is_some_and(|old| old.focused)) {
+                (true, true) => previous_focus.or(Some(now)),
+                (true, false) => Some(now),
+                (false, _) => previous_focus,
+            };
+            let changed_at = if edited {
+                now
+            } else {
+                live.clients.get(&client).map_or(now, |entry| entry.changed)
+            };
+            live.clients.insert(client, ClientWatch { watching, asked: now, changed: changed_at, focused_at });
+            edited
+        };
+        sync_watching(&mut live);
+        changed
+    }
+
+    /// Keeps `client`'s entry alive while it waits; an expired entry stays gone until it watches.
+    fn refresh_asked(&self, client: &str, now: Instant) {
+        let mut live = lock(&self.live);
+        let expired = expire(&mut live, now);
+        if let Some(entry) = live.clients.get_mut(client) {
+            entry.asked = now;
         }
-        let Live { presence, watching: held, .. } = &mut *live;
-        presence.retain(|person, shown| shown.owned || watching.people.contains(person));
-        *held = Arc::new(watching);
-        true
+        if expired {
+            sync_watching(&mut live);
+        }
     }
 
     /// What the shell has on screen, or nothing when it has gone away without saying so.
@@ -670,10 +791,13 @@ impl Hub {
     }
 
     pub fn watching(&self) -> Arc<Watching> {
+        self.watching_at(Instant::now())
+    }
+
+    fn watching_at(&self, now: Instant) -> Arc<Watching> {
         let mut live = lock(&self.live);
-        if live.asked.elapsed() > WATCH_TTL && *live.watching != Watching::default() {
-            live.watching = Arc::default();
-            live.presence.retain(|_, shown| shown.owned);
+        if expire(&mut live, now) {
+            sync_watching(&mut live);
         }
         live.watching.clone()
     }
@@ -994,5 +1118,150 @@ impl Hub {
         for conversation in emptied {
             self.changed(Change::Occupants { conversation, occupants: Occupants::default() });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use protocol::Presence;
+    use std::path::Path;
+
+    fn key(id: &str) -> Key {
+        Key { network: Network::Telegram, account: "7001".into(), id: id.into() }
+    }
+
+    fn hub() -> Hub {
+        Hub::new(Store::open(Path::new(":memory:")).unwrap())
+    }
+
+    fn watch(client: &str, conversation: &str, focused: bool) -> Watching {
+        Watching {
+            client: client.into(),
+            conversation: Some(key(conversation)),
+            people: vec![key("shared"), key(conversation)],
+            rows: vec![key(conversation)],
+            focused,
+            ..Watching::default()
+        }
+    }
+
+    #[test]
+    fn watch_merges_clients_and_priority_follows_focus_then_last_focus_then_change() {
+        let hub = hub();
+        let t = Instant::now();
+        hub.watch_at(watch("a", "a", false), t);
+        let mut b = watch("b", "b", false);
+        b.people = vec![key("only-b"), key("shared")];
+        hub.watch_at(b.clone(), t + Duration::from_secs(1));
+
+        let merged = hub.watching_at(t + Duration::from_secs(2));
+        assert_eq!(merged.conversation, Some(key("b")), "the most recently changed watch is primary");
+        assert!(merged.client.is_empty());
+        assert_eq!(merged.people, vec![key("only-b"), key("shared"), key("a")]);
+        assert_eq!(merged.rows, vec![key("b"), key("a")]);
+
+        // Focus moves the primary to the focused client and puts its people first.
+        hub.watch_at(watch("a", "a", true), t + Duration::from_secs(3));
+        let merged = hub.watching_at(t + Duration::from_secs(3));
+        assert_eq!(merged.conversation, Some(key("a")));
+        assert!(merged.focused);
+        assert_eq!(merged.people, vec![key("shared"), key("a"), key("only-b")]);
+
+        // Two focused clients: the one focused last wins.
+        hub.watch_at(watch("b", "b", true), t + Duration::from_secs(4));
+        let merged = hub.watching_at(t + Duration::from_secs(4));
+        assert_eq!(merged.conversation, Some(key("b")));
+        assert!(merged.focused);
+
+        // Only one focused again: it wins despite having been focused earlier.
+        hub.watch_at(watch("b", "b", false), t + Duration::from_secs(5));
+        let merged = hub.watching_at(t + Duration::from_secs(5));
+        assert_eq!(merged.conversation, Some(key("a")));
+        assert!(merged.focused);
+
+        // None focused: the client that was focused most recently decides.
+        hub.watch_at(watch("a", "a", false), t + Duration::from_secs(6));
+        let merged = hub.watching_at(t + Duration::from_secs(6));
+        assert_eq!(merged.conversation, Some(key("b")));
+        assert!(!merged.focused);
+    }
+
+    #[test]
+    fn a_clients_wait_keeps_only_its_own_entry_and_expiry_drops_its_state() {
+        let hub = hub();
+        let t = Instant::now();
+        hub.watch_at(watch("desktop", "a", true), t);
+        hub.watch_at(watch("tui-1", "b", false), t + Duration::from_secs(1));
+        let person = key("a");
+        hub.set_presence(person.clone(), Presence::Online, "", false);
+
+        // The TUI waits; the desktop does not, so the desktop expires at 90 s.
+        hub.refresh_asked("tui-1", t + Duration::from_secs(80));
+        let merged = hub.watching_at(t + Duration::from_secs(91));
+        assert_eq!(merged.conversation, Some(key("b")));
+        assert!(!merged.people.contains(&person), "the expired client's people are gone from the union");
+        assert!(lock(&hub.live).presence.get(&person).is_none(), "presence follows the merged people");
+        assert_eq!(lock(&hub.live).clients.len(), 1);
+
+        // The TUI's wait does not resurrect the desktop, and the TUI's own expiry empties everything.
+        hub.refresh_asked("desktop", t + Duration::from_secs(92));
+        assert_eq!(lock(&hub.live).clients.len(), 1);
+        assert_eq!(hub.watching_at(t + Duration::from_secs(172)).conversation, None);
+        assert!(lock(&hub.live).clients.is_empty());
+    }
+
+    #[test]
+    fn at_most_eight_clients_are_kept_and_the_least_recently_asked_goes() {
+        let hub = hub();
+        let t = Instant::now();
+        for i in 0..8 {
+            hub.watch_at(watch(&format!("c{i}"), &format!("conversation-{i}"), false), t + Duration::from_secs(i));
+        }
+        assert_eq!(lock(&hub.live).clients.len(), 8);
+
+        // A wait from c0 makes c1 the least recently asked one to drop.
+        hub.refresh_asked("c0", t + Duration::from_secs(20));
+        hub.watch_at(watch("c8", "conversation-8", false), t + Duration::from_secs(21));
+        let live = lock(&hub.live);
+        assert_eq!(live.clients.len(), 8);
+        assert!(live.clients.contains_key("c0"));
+        assert!(!live.clients.contains_key("c1"));
+        drop(live);
+        assert_eq!(hub.watching_at(t + Duration::from_secs(21)).conversation, Some(key("conversation-8")));
+
+        // An empty watch drops its entry at once.
+        hub.watch_at(Watching { client: "c8".into(), ..Watching::default() }, t + Duration::from_secs(22));
+        assert!(!lock(&hub.live).clients.contains_key("c8"));
+        assert_eq!(lock(&hub.live).clients.len(), 7);
+    }
+
+    #[test]
+    fn merged_people_and_rows_are_truncated_to_the_wire_limits() {
+        let hub = hub();
+        let t = Instant::now();
+        let a = Watching {
+            client: "a".into(),
+            people: (0..WATCH_LIMIT).map(|i| key(&format!("p{i}"))).collect(),
+            rows: (0..ROWS_WATCHED).map(|i| key(&format!("r{i}"))).collect(),
+            ..Watching::default()
+        };
+        let mut b = Watching {
+            client: "b".into(),
+            people: vec![key("extra")],
+            rows: vec![key("extra-row")],
+            ..Watching::default()
+        };
+        hub.watch_at(a.clone(), t);
+        hub.watch_at(b.clone(), t + Duration::from_secs(1));
+        // b is primary and already fills the people limit.
+        b.people = (0..WATCH_LIMIT).map(|i| key(&format!("q{i}"))).collect();
+        hub.watch_at(b, t + Duration::from_secs(2));
+        let merged = hub.watching_at(t + Duration::from_secs(2));
+        assert_eq!(merged.people.len(), WATCH_LIMIT);
+        assert_eq!(merged.rows.len(), ROWS_WATCHED);
+        assert_eq!(merged.people[0], key("q0"));
+        assert_eq!(merged.rows[0], key("extra-row"));
     }
 }

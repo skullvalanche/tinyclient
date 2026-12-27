@@ -99,13 +99,18 @@ pub fn ask(request: &Request) -> Result<Response, ClientError> {
     ask_within(request, Some(READ))
 }
 
+/// This process's id in `Wait` and `Watch`, so chatd keeps its entry apart from other shells.
+pub fn id() -> String {
+    format!("tui-{}", std::process::id())
+}
+
 /// Starts the connection thread. Call it again only after `Msg::Stopped`: the thread exits when
 /// it gives up, so a retry starts a fresh one.
-pub fn start(events: Sender<Msg>) {
+pub fn start(events: Sender<Msg>, client: String) {
     let _ = thread::Builder::new()
         .name("tinyclient-tui-chatd".into())
         .stack_size(512 * 1024)
-        .spawn(move || connect(events));
+        .spawn(move || connect(events, client));
 }
 
 /// Runs one request on its own thread and sends its answer to the event loop.
@@ -164,7 +169,7 @@ fn sleep(duration: Duration) {
     thread::sleep(duration);
 }
 
-fn connect(events: Sender<Msg>) {
+fn connect(events: Sender<Msg>, client: String) {
     let mut restarts = Restarts::default();
     let mut launched = None;
 
@@ -196,7 +201,7 @@ fn connect(events: Sender<Msg>) {
                     return;
                 }
                 let mut since = seq;
-                match wait_loop(&events, &mut since) {
+                match wait_loop(&events, &mut since, &client) {
                     WaitEnd::Closed => return,
                     WaitEnd::Stopped(why) => {
                         let _ = events.send(Msg::Stopped(why));
@@ -250,9 +255,10 @@ enum WaitEnd {
     Closed,
 }
 
-fn wait_loop(events: &Sender<Msg>, since: &mut u64) -> WaitEnd {
+fn wait_loop(events: &Sender<Msg>, since: &mut u64, client: &str) -> WaitEnd {
     loop {
-        match ask_within(&Request::Wait { since: *since }, Some(READ)) {
+        let request = Request::Wait { since: *since, client: client.to_owned() };
+        match ask_within(&request, Some(READ)) {
             Ok(Response::Changes { seq, reset, changes }) => {
                 *since = seq;
                 // A wait that timed out with nothing new wakes nobody and draws nothing.
@@ -383,7 +389,7 @@ mod tests {
         }
 
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
-        start(tx.clone());
+        start(tx.clone(), id());
         let status = recv_status(&rx, Duration::from_secs(10)).expect("status arrived");
         assert!(!status.accounts.is_empty(), "demo accounts are listed");
 

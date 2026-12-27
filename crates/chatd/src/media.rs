@@ -3002,7 +3002,7 @@ pub fn prove_call_leave_clears() -> Result<(), String> {
     let store = crate::store::Store::open(std::path::Path::new(":memory:")).map_err(|err| err.to_string())?;
     let hub = Hub::new(store);
     let told = |since: u64| {
-        let (_, _, changes) = hub.wait(since, Duration::ZERO);
+        let (_, _, changes) = hub.wait("", since, Duration::ZERO);
         changes.into_iter().rev().find_map(|change| match change {
             Change::Call { call, .. } => Some(call),
             _ => None,
@@ -3089,7 +3089,7 @@ mod tests {
 
     /// The call the shell was last told of, among what changed after `since`.
     fn told(hub: &Hub, since: u64) -> Option<Option<Call>> {
-        let (_, _, changes) = hub.wait(since, Duration::ZERO);
+        let (_, _, changes) = hub.wait("", since, Duration::ZERO);
         changes.into_iter().rev().find_map(|change| match change {
             Change::Call { call, .. } => Some(call),
             _ => None,

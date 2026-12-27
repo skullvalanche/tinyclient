@@ -81,7 +81,7 @@ fn run(
     let attach_worker = attach::spawn_worker(tx.clone());
     app.configure_attach_worker(attach_worker);
     spawn_input(tx.clone());
-    client::start(tx.clone());
+    client::start(tx.clone(), app.client.clone());
     let mut dirty = true;
     let mut last_layout: Option<(u16, u16, u16, bool)> = None;
     loop {
@@ -151,6 +151,11 @@ fn run(
             }
         }
     }
+    if app.quit {
+        // Drop this shell's watch entry at once rather than waiting for chatd's TTL.
+        let empty = protocol::Watching { client: app.client.clone(), ..protocol::Watching::default() };
+        let _ = client::ask_within(&protocol::Request::Watch(empty), Some(std::time::Duration::from_millis(500)));
+    }
     Ok(())
 }
 
@@ -164,7 +169,7 @@ fn flush_requests(app: &mut App, tx: &mpsc::Sender<Msg>) {
         }
     }
     if app.take_restart_client() {
-        client::start(tx.clone());
+        client::start(tx.clone(), app.client.clone());
     }
     if let Some(columns) = app.take_save_columns() {
         columns::save_off_thread(columns);

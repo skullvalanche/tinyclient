@@ -196,7 +196,7 @@ fn a_voice_message_plays_to_the_end_and_leaves_no_process() {
     assert_eq!(ended.at, ended.duration);
     until_no_mediad();
     // The shell was told by changes alone, the whole value each time.
-    let (_, _, changes) = world.hub.wait(since, Duration::ZERO);
+    let (_, _, changes) = world.hub.wait("", since, Duration::ZERO);
     let told: Vec<&Change> = changes.iter().filter(|change| matches!(change, Change::Playback { .. })).collect();
     assert_eq!(told.len(), 1, "one entry, replaced each time: {told:?}");
     assert!(matches!(told[0], Change::Playback { playback: Some(Playback { state: PlayState::Ended, .. }) }));

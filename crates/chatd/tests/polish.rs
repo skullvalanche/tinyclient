@@ -89,7 +89,7 @@ impl Daemon {
         while Instant::now() < deadline {
             let mut stream = ChatStream::connect(&self.dir.join("chat.sock")).unwrap();
             stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))).unwrap();
-            write_frame(&mut stream, &Request::Wait { since }).unwrap();
+            write_frame(&mut stream, &Request::Wait { since, client: String::new() }).unwrap();
             let Ok(Response::Changes { seq, changes, .. }) = read_frame(&mut stream) else {
                 break;
             };
