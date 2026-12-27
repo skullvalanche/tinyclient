@@ -640,7 +640,7 @@ impl App {
         if panes.too_small {
             0
         } else {
-            usize::from(ui::inner(panes.conversations).height)
+            usize::from(ui::sidebar::list_area(panes.conversations).height)
         }
     }
 
@@ -1283,6 +1283,14 @@ impl App {
             return dirty;
         }
         if point_in(panes.conversations, col, row) {
+            if ui::sidebar::view_link_at(panes.conversations, col, row) {
+                let changed = if self.nav.is_inbox() {
+                    self.nav_browse_home(now)
+                } else {
+                    self.nav_go_inbox(now)
+                };
+                return changed || dirty;
+            }
             if self.nav.is_inbox() {
                 if let Some(target) =
                     ui::sidebar::inbox_filter_at(self, panes.conversations, col, row)

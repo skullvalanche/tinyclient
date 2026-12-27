@@ -783,6 +783,7 @@ pub fn draw_inbox(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         draw_nav(frame, app, area);
     }
+    draw_view_link(frame, app, area);
 }
 
 fn list_top(scroll: usize, len: usize) -> usize {
@@ -793,8 +794,50 @@ fn list_top(scroll: usize, len: usize) -> usize {
     }
 }
 
-fn point_in_inner(area: Rect, col: u16, row: u16) -> Option<(Rect, usize, usize)> {
-    let inner = super::inner(area);
+/// Rows at the bottom of the list pane kept for the rule and the link to the other view.
+const FOOTER_ROWS: u16 = 2;
+
+/// Where the list pane's rows go: inside the border, above the link to the other view. A pane
+/// too short for both keeps the whole inside for rows.
+pub(crate) fn list_area(pane: Rect) -> Rect {
+    let mut inner = super::inner(pane);
+    if inner.height > FOOTER_ROWS {
+        inner.height -= FOOTER_ROWS;
+    }
+    inner
+}
+
+/// The line the link to the other view is on, when the pane is tall enough to have one.
+fn link_row(pane: Rect) -> Option<Rect> {
+    let inner = super::inner(pane);
+    (inner.height > FOOTER_ROWS && inner.width > 0)
+        .then(|| Rect::new(inner.x, inner.bottom() - 1, inner.width, 1))
+}
+
+/// Whether a point is on the link to the other view.
+pub fn view_link_at(pane: Rect, col: u16, row: u16) -> bool {
+    link_row(pane)
+        .is_some_and(|link| row == link.y && col >= link.x && col < link.right())
+}
+
+fn draw_view_link(frame: &mut Frame, app: &App, pane: Rect) {
+    let Some(link) = link_row(pane) else {
+        return;
+    };
+    let rule = "─".repeat(usize::from(link.width));
+    frame.render_widget(
+        Paragraph::new(rule).style(Style::default().fg(Color::DarkGray)),
+        Rect::new(link.x, link.y - 1, link.width, 1),
+    );
+    let words = if app.nav.is_inbox() { "→ Home" } else { "→ Inbox" };
+    frame.render_widget(
+        Paragraph::new(text::truncate(words, usize::from(link.width))),
+        link,
+    );
+}
+
+fn point_in_list(area: Rect, col: u16, row: u16) -> Option<(Rect, usize, usize)> {
+    let inner = list_area(area);
     if inner.width == 0 || inner.height == 0 {
         return None;
     }
@@ -810,7 +853,7 @@ pub fn inbox_row_at(app: &App, area: Rect, col: u16, row: u16) -> Option<usize> 
     if !app.nav.is_inbox() {
         return None;
     }
-    let (_, _, offset) = point_in_inner(area, col, row)?;
+    let (_, _, offset) = point_in_list(area, col, row)?;
     let rows = inbox_rows(app);
     let top = list_top(app.inbox.scroll, rows.len());
     let index = top + offset;
@@ -823,7 +866,7 @@ pub fn nav_row_at(app: &App, area: Rect, col: u16, row: u16) -> Option<usize> {
     if app.nav.is_inbox() {
         return None;
     }
-    let (_, _, offset) = point_in_inner(area, col, row)?;
+    let (_, _, offset) = point_in_list(area, col, row)?;
     let rows = nav_rows(app);
     let top = list_top(app.nav.scroll, rows.len());
     let index = top + offset;
@@ -833,7 +876,7 @@ pub fn nav_row_at(app: &App, area: Rect, col: u16, row: u16) -> Option<usize> {
 fn draw_inbox_list(frame: &mut Frame, app: &App, area: Rect) {
     let (title, _) = inbox_header(app);
     let block = Block::bordered().title(title);
-    let inner = block.inner(area);
+    let inner = list_area(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
@@ -1361,7 +1404,7 @@ fn nav_empty_words(app: &App) -> String {
 fn draw_nav(frame: &mut Frame, app: &App, area: Rect) {
     let title = view_title(app);
     let block = Block::bordered().title(title);
-    let inner = block.inner(area);
+    let inner = list_area(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
@@ -1401,7 +1444,7 @@ fn nav_height(app: &App) -> usize {
     if panes.too_small {
         0
     } else {
-        usize::from(super::inner(panes.conversations).height)
+        usize::from(list_area(panes.conversations).height)
     }
 }
 
@@ -2544,6 +2587,33 @@ mod tests {
         assert_eq!(shape(&app)[10], "+3");
         app.inbox.apps_all = true;
         assert_eq!(shape(&app).len(), 1 + 1 + 11);
+    }
+
+    #[test]
+    fn the_list_pane_ends_with_a_link_to_the_other_view() {
+        let now = Instant::now();
+        let mut app = App::new(80, 24);
+        app.connection = Connection::Live { started: 1 };
+        app.accounts = vec![account(Network::Discord)];
+        app.inbox.loaded = true;
+        app.inbox.rows = (0..40).map(|i| row(&format!("chat{i}"), 0, "")).collect();
+        let area = crate::ui::panes_for(&app).conversations;
+        let link = area.bottom() - 2;
+        let line = |app: &App, y: u16| {
+            let (_, screen) = bar_screen(app, 80, 24);
+            screen.lines().nth(usize::from(y)).unwrap_or("").to_owned()
+        };
+        assert!(line(&app, link).contains("→ Home"), "{:?}", line(&app, link));
+        assert!(line(&app, link - 1).contains("───"), "{:?}", line(&app, link - 1));
+        assert_eq!(inbox_row_at(&app, area, 2, link), None, "the link is not a list row");
+        assert_eq!(inbox_row_at(&app, area, 2, link - 1), None, "nor is the rule above it");
+
+        app.update(click(2, link), now);
+        assert!(!app.nav.is_inbox());
+        assert!(line(&app, link).contains("→ Inbox"), "{:?}", line(&app, link));
+
+        app.update(click(2, link), now);
+        assert!(app.nav.is_inbox());
     }
 
     #[test]

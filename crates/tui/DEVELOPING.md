@@ -143,6 +143,9 @@ building this.
   Clicking a new person in the palette only opens the visible StartDirect confirmation prompt;
   clicking the same entry again confirms, like the second `Enter`. Clicking a reaction chip or
   a reaction-picker entry sends `React` directly, which is an explicit reaction action.
+- The list pane ends with a rule and a link to the other view (`draw_view_link`): `→ Home` in the
+  Inbox, `→ Inbox` elsewhere; clicking it does what `n` or `I` does. Rows use `list_area`, which
+  leaves those two lines out.
 - Click an entry in the network bar across the top to filter the Inbox to it (same
   `App::set_inbox_filter` as its number key); click `All` to show all networks. Clicking the
   active network again is the same as pressing its number again: it keeps that filter.

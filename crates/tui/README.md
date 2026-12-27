@@ -103,6 +103,9 @@ shows `⊘`.
 
 ## Mouse
 
+The bottom line of the list pane switches view: `→ Home` from the Inbox (the network of the
+highlighted row), `→ Inbox` from any other list.
+
 Click tabs, conversations, messages, reactions, thread counts, links and files. The wheel scrolls
 whatever is under the pointer. To select text, hold `Option` while dragging.
 
