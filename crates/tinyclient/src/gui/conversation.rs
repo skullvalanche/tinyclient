@@ -370,6 +370,16 @@ fn reads_as_it_lands(opened: bool, pinned: bool, window_active: bool, divider: b
     opened && pinned && window_active && !divider
 }
 
+/// The rank the pane starts as already told to the network. What was read before opening is
+/// not told again, unless the marker is already the newest message: a badge can outlive the
+/// marker (Mattermost counts replies kept in their own conversation), and opening at the bottom
+/// has to be able to report the newest message again to clear it.
+fn read_watermark(last_read: Option<&str>, messages: &[Message]) -> Option<(i64, u32, u8, i64, usize, String)> {
+    let newest = messages.last().map(|message| message.id.as_str());
+    let id = last_read.filter(|id| Some(*id) != newest)?;
+    messages.iter().find(|message| message.id == id).map(|message| message.rank())
+}
+
 const SCREENSHOTS: bool = cfg!(feature = "gui-shot");
 
 /// What to do with a file once it is on disk.
@@ -1568,12 +1578,13 @@ impl Pane {
         let marker_known = self.open.as_ref().is_some_and(|open| open.marker_known);
         let was_empty = self.window.messages.is_empty();
         let opened = marker_known && !was_empty;
-        if let Some(open) = self.open.as_mut().filter(|open| !open.marker_known) {
-            open.last_read = last_read;
-            open.marker_known = true;
-            // What was read before opening is not told to the network again.
-            let read = open.last_read.as_deref().and_then(|id| messages.iter().find(|message| message.id == id));
-            self.read.sent = read.map(|message| message.rank());
+        if self.open.as_ref().is_some_and(|open| !open.marker_known) {
+            if let Some(open) = self.open.as_mut() {
+                open.last_read = last_read;
+                open.marker_known = true;
+            }
+            let marker = self.open.as_ref().and_then(|open| open.last_read.clone());
+            self.read.sent = read_watermark(marker.as_deref(), &messages);
         }
         self.older_failed = None;
         self.history_miss = None;
@@ -1933,7 +1944,12 @@ impl Pane {
                 self.uploads.insert(client_id.clone(), (*sent, *total));
                 cx.notify();
             }
-            Change::Media { account, file } if *account == key.account() => self.landed(file, true, cx),
+            Change::Media { account, file } if *account == key.account() => {
+                self.landed(file, true, cx);
+                if let Some(picking) = self.picker.as_ref() {
+                    picking.picker.update(cx, |picker, cx| picker.media_landed(file, cx));
+                }
+            }
             Change::MediaProgress { account, id, path, loaded, total, complete } if *account == key.account() => {
                 self.stream_progress.insert(id.clone(), (path.clone(), *loaded, *total, *complete));
                 cx.notify();
@@ -5134,6 +5150,22 @@ mod tests {
         assert!(!reads_as_it_lands(true, true, false, false));
         // A line from the opening stays put until the user leaves.
         assert!(!reads_as_it_lands(true, true, true, true));
+    }
+
+    #[test]
+    fn a_marker_at_the_newest_message_can_still_be_reported_to_clear_a_badge() {
+        let said = |id: &str, sent: i64| Message::plain(id, "Mara", "hi", sent, false);
+        let messages = [said("1", 100), said("2", 200)];
+        // An older marker is seeded: only what is newer is told, and scrolling up past the
+        // marker cannot clear unread messages below it.
+        assert_eq!(read_watermark(Some("1"), &messages).map(|rank| rank.5), Some("1".into()));
+        // The marker is already the newest message: nothing is seeded, so opening at the bottom
+        // reports it once and a badge the network kept past the marker still clears.
+        assert_eq!(read_watermark(Some("2"), &messages), None);
+        // No marker, or one not in the page: nothing was read before opening.
+        assert_eq!(read_watermark(None, &messages), None);
+        assert_eq!(read_watermark(Some("gone"), &messages), None);
+        assert_eq!(read_watermark(Some("2"), &[]), None);
     }
 
     #[test]

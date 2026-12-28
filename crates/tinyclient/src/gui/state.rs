@@ -4,6 +4,7 @@
 
 use super::app::{self, service::Service};
 use super::autostart;
+use super::composer::picker::catalog::EmojiCatalog;
 use super::input::{InputEvent, InputKey, TextInput};
 use super::layout::{self, Slots};
 use super::sidebar::{self, pages::PAGE, Mode};
@@ -317,6 +318,9 @@ pub struct Shell {
     pub(super) crashed: Option<u64>,
     /// The last launch's open conversation and sidebar mode, until the first answer applies them.
     pub(super) restore: Option<(Option<(Key, String)>, Mode)>,
+    /// The custom emoji catalog of each account and Space any surface has shown, shared by the
+    /// full picker and the composer's `:` completion.
+    pub(super) emoji_catalogs: HashMap<(AccountKey, Option<Key>), Entity<EmojiCatalog>>,
     /// The window's frame as last drawn, for the prefs.
     pub(super) frame: Cell<Option<(f32, f32, f32, f32)>>,
     /// The prefs as last written, so a frame that changed nothing writes nothing.
@@ -416,6 +420,7 @@ impl Shell {
             service: Service::new(!cfg!(feature = "gui-shot") || std::env::args().any(|arg| arg == "--start-chatd")),
             crashed: app::crash::relaunched_after(),
             restore: Some((prefs.open.clone(), prefs.mode.clone())),
+            emoji_catalogs: HashMap::new(),
             frame: Cell::new(prefs.frame),
             saved_prefs: RefCell::new(String::new()),
             settling: None,
@@ -802,7 +807,19 @@ impl Shell {
                 }
             }
             match change {
-                Change::Media { account, file } => self.media_landed(account, file, cx),
+                Change::Media { account, file } => {
+                    self.media_landed(account, file, cx);
+                    let catalogs: Vec<Entity<EmojiCatalog>> = self
+                        .emoji_catalogs
+                        .iter()
+                        .filter(|((held, _), _)| held == account)
+                        .map(|(_, catalog)| catalog.clone())
+                        .collect();
+                    for catalog in catalogs {
+                        let file = file.clone();
+                        catalog.update(cx, |catalog, cx| catalog.media_landed(&file, cx));
+                    }
+                }
                 Change::Call { call, ring } => {
                     if let Some(snapshot) = &mut self.snapshot {
                         snapshot.call = call.clone();
@@ -1269,6 +1286,17 @@ impl Shell {
     }
 
     // Media.
+
+    /// The one custom emoji catalog for `account` and `space`, made on first use.
+    pub(super) fn emoji_catalog(&mut self, account: AccountKey, space: Option<Key>, cx: &mut Context<Self>) -> Entity<EmojiCatalog> {
+        let key = (account.clone(), space.clone());
+        if let Some(catalog) = self.emoji_catalogs.get(&key) {
+            return catalog.clone();
+        }
+        let catalog = cx.new(|_| EmojiCatalog::new(account, space));
+        self.emoji_catalogs.insert(key, catalog.clone());
+        catalog
+    }
 
     /// Where a file is on disk: as its row said, or as it landed since.
     pub(super) fn media_path(&self, account: &Key, file: Option<&MediaFile>) -> Option<PathBuf> {

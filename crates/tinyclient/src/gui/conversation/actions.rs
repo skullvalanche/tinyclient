@@ -15,8 +15,9 @@ use crate::gui::components::{
 use crate::gui::theme::{self, Type};
 use crate::gui::time;
 use gpui::{
-    anchored, canvas, deferred, div, point, prelude::*, px, AnyElement, Bounds, ClipboardItem, Context, Div, ElementId, Entity,
-    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Stateful, Subscription, Window,
+    anchored, canvas, deferred, div, point, prelude::*, px, AnyElement, App, Bounds, ClipboardItem, Context, Div, Edges, Element,
+    ElementId, Entity, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, Length, MouseButton, MouseDownEvent, Pixels,
+    Point, Position, SharedString, Stateful, Style, Subscription, Window,
 };
 use protocol::{
     AppCommand, Capabilities, CommandKind, ConversationKind, ConversationRights, ErrorCode, Message, MessageKind, Network,
@@ -106,6 +107,83 @@ pub(super) fn toolbar_offset(row_top: f32, viewport_top: f32) -> f32 {
         -TOOLBAR_RISE
     } else {
         (viewport_top - row_top).max(0.)
+    }
+}
+
+/// Lays the hover toolbar out at its row's top-right corner, then shifts it up or down during
+/// prepaint: above the row where there is room, else down to the viewport's top edge. The row's
+/// final position and the list's clipped viewport are not known until prepaint.
+struct ToolbarRise {
+    child: Option<AnyElement>,
+}
+
+impl IntoElement for ToolbarRise {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for ToolbarRise {
+    type RequestLayoutState = Option<LayoutId>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let child = self.child.as_mut().map(|child| child.request_layout(window, cx));
+        let style = Style {
+            display: gpui::Display::Flex,
+            position: Position::Absolute,
+            inset: Edges { top: px(0.).into(), right: px(16.).into(), bottom: Length::Auto, left: Length::Auto },
+            ..Default::default()
+        };
+        (window.request_layout(style, child, cx), child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        child_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (Some(child), Some(_)) = (self.child.as_mut(), *child_layout) else {
+            return;
+        };
+        let viewport = window.content_mask().bounds;
+        let offset = toolbar_offset(f32::from(bounds.top()), f32::from(viewport.top()));
+        window.with_element_offset(point(px(0.), px(offset)), |window| child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(child) = self.child.as_mut() {
+            child.paint(window, cx);
+        }
     }
 }
 
@@ -1248,25 +1326,6 @@ impl Pane {
         true
     }
 
-    /// Where this row's toolbar sits. Above the row when the rise stays in the viewport,
-    /// and at the viewport's top edge inside the row when it would not.
-    fn toolbar_rise(&self, message: &Message) -> f32 {
-        let seen = self.seen.borrow();
-        let row = seen.iter().find(|(ix, _)| {
-            self.items
-                .get(*ix)
-                .and_then(Item::message)
-                .is_some_and(|row| row.id == message.id)
-        });
-        match row {
-            Some((_, bounds)) => toolbar_offset(
-                f32::from(bounds.top()),
-                f32::from(self.list.viewport_bounds().top()),
-            ),
-            None => -TOOLBAR_RISE,
-        }
-    }
-
     /// The toolbar of the row under the pointer: one instance, straddling the row's top edge.
     pub(super) fn toolbar(&self, message: &Rc<Message>, cx: &mut Context<Self>) -> Option<AnyElement> {
         // Not while text is being selected: it would sit under the drag. Never over a menu or
@@ -1282,9 +1341,6 @@ impl Pane {
         // On a touch screen a tooltip has no pointer to rest under: it is dropped there.
         let phone = crate::gui::phone::active();
         let mut bar = div()
-            .absolute()
-            .top(px(self.toolbar_rise(message)))
-            .right(px(16.))
             .h(px(30.))
             .p(px(2.))
             .rounded(px(theme::R_CARD))
@@ -1354,7 +1410,7 @@ impl Pane {
                     this.open_menu(more.clone(), event.position(), window, cx);
                 })),
         );
-        Some(bar.into_any_element())
+        Some(ToolbarRise { child: Some(bar.into_any_element()) }.into_any_element())
     }
 
     // Requests.
@@ -3443,7 +3499,8 @@ impl Pane {
         self.close_picker(cx);
         let custom = self.custom_emoji();
         let (rules, account, space) = (self.rules().cloned(), self.key().map(protocol::Key::account), self.space(cx));
-        let picker = cx.new(|cx| Picker::new(custom, rules, account, space, window, cx));
+        let shell = self.shell.clone();
+        let picker = cx.new(|cx| Picker::new(custom, rules, account, space, shell, window, cx));
         let listening = cx.subscribe_in(&picker, window, |this, _, event: &PickerEvent, window, cx| {
             let picked = this.picker.as_ref().map(|picking| (picking.message.clone(), picking.burst));
             match (event, picked) {
@@ -5216,6 +5273,11 @@ mod tests {
             Bounds::from_corners(point(px(0.), px(0.)), point(px(800.), px(80.))),
         )];
         assert_eq!(toolbar_offset(0., 0.), 0.);
+        // Clear of the viewport, the toolbar rises its full height; scrolled partly off the
+        // top, it stays at the viewport's top edge.
+        assert_eq!(toolbar_offset(24., 0.), -TOOLBAR_RISE);
+        assert_eq!(toolbar_offset(100., 0.), -TOOLBAR_RISE);
+        assert_eq!(toolbar_offset(-40., 0.), 40.);
         assert_eq!(
             pointed_row(point(px(700.), px(10.)), viewport, &flush, Some(0)),
             Some(0)

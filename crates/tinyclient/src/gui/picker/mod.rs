@@ -14,6 +14,7 @@
 //! closes, ⇧Return chooses and keeps it open; F stars the chosen GIF or sticker (`kept`), or on
 //! Discord writes the account's favourite list. A right-click there does the same.
 
+pub mod catalog;
 pub mod emoji;
 mod kept;
 #[allow(dead_code)]
@@ -28,11 +29,14 @@ use crate::gui::components::{glyph, menu, menu_item, placed, segment, segmented,
 use crate::gui::input::{self, InputEvent, InputGrid, InputKey, TextInput};
 use crate::gui::people::ask_later;
 use crate::gui::phone::{self, tokens};
+use crate::gui::state::Shell;
 use crate::gui::theme::{self, Type};
+use catalog::EmojiCatalog;
 use emoji::{Cell, Custom, Row, Sections, TONES};
 use gpui::{
     canvas, div, list, prelude::*, px, uniform_list, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    ListAlignment, ListOffset, ListState, ObjectFit, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window,
+    ListAlignment, ListOffset, ListState, ObjectFit, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window,
 };
 use kept::List as Kept;
 use images::{Images, Loaded, Picture};
@@ -144,6 +148,8 @@ pub struct Setup {
     pub open: Tab,
     /// Ask the account's custom emoji.
     pub custom: bool,
+    /// The window's shell, whose shared catalog holds the account's custom emoji.
+    pub shell: Option<WeakEntity<Shell>>,
     /// Custom emoji already known with their files: a reaction's conversation has shown them.
     pub known: Vec<(String, MediaFile)>,
     pub reacting: bool,
@@ -210,21 +216,6 @@ impl Catalog {
     }
 }
 
-/// One page of the Emoji catalog into the customs shown: the first page replaces what was
-/// there, later pages append past anything already shown. Catalogs page a few hundred at a
-/// time and search reads everything loaded, so the remaining pages are asked for at once.
-fn emoji_page(customs: &mut Vec<Custom>, page: Vec<Custom>, more: bool) {
-    if !more {
-        *customs = page;
-        return;
-    }
-    for custom in page {
-        if !customs.iter().any(|held| held.id == custom.id && held.name == custom.name) {
-            customs.push(custom);
-        }
-    }
-}
-
 pub struct Picker {
     setup: Setup,
     tab: Tab,
@@ -233,6 +224,11 @@ pub struct Picker {
     /// [`WIDTH`] in a popover; a phone's sheet makes it the window's width.
     width: f32,
     customs: Vec<Custom>,
+    /// The shared custom emoji catalog, once this picker has a scope to show it from, and the
+    /// list revision and load state last copied from it.
+    emoji_catalog: Option<Entity<EmojiCatalog>>,
+    catalog_revision: u64,
+    catalog_loaded: bool,
     recent: Vec<String>,
     rows: Vec<Row>,
     sections: Sections,
@@ -242,7 +238,6 @@ pub struct Picker {
     hovered: Option<Cell>,
     /// The keyboard's cell, by (row, column).
     selected: Option<(usize, usize)>,
-    custom_asked: bool,
     /// A refresh (the footer's button) is paging the catalog in again.
     custom_refreshing: bool,
     gifs: Catalog,
@@ -257,7 +252,7 @@ pub struct Picker {
     /// The GIF and sticker grid: rows of one height under labels of another.
     items_list: ListState,
     images: Images,
-    /// Files asked for once, so a still that has not landed is not asked again each frame.
+    /// GIF and sticker files asked for once, so one that has not landed is not asked again each frame.
     fetched: HashSet<String>,
     scroll: UniformListScrollHandle,
     /// A right-click on Discord: favourite or unfavourite this emoji or sticker.
@@ -281,6 +276,7 @@ impl Picker {
         rules: Option<ReactionRules>,
         account: Option<AccountKey>,
         space: Option<Key>,
+        shell: WeakEntity<Shell>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Picker {
@@ -291,6 +287,7 @@ impl Picker {
             tabs: vec![Tab::Emoji],
             open: Tab::Emoji,
             custom: false,
+            shell: Some(shell),
             known,
             reacting: true,
             rules: None,
@@ -319,11 +316,126 @@ impl Picker {
         self.setup.custom = rules.custom != EmojiScope::None && self.setup.account.is_some();
         self.setup.space = if rules.custom == EmojiScope::Space { space } else { None };
         self.setup.rules = Some(rules);
-        if self.setup.custom && !self.custom_asked {
-            self.custom_asked = true;
-            self.ask(Tab::Emoji, String::new(), None, false, cx);
+        if self.setup.custom {
+            self.bind_catalog(cx);
+        } else {
+            self.emoji_catalog = None;
         }
         self.requery(cx);
+    }
+
+    /// Binds the shared catalog for the picker's account and Space, if it shows custom emoji.
+    fn bind_catalog(&mut self, cx: &mut Context<Self>) {
+        if !self.setup.custom {
+            return;
+        }
+        let Some(account) = self.setup.account.clone() else {
+            return;
+        };
+        let space = self.setup.space.clone();
+        let Some(shell) = self.setup.shell.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        let catalog = shell.update(cx, |shell, cx| shell.emoji_catalog(account, space, cx));
+        if self.emoji_catalog.as_ref() == Some(&catalog) {
+            catalog.update(cx, |catalog, cx| catalog.ensure(cx));
+            self.catalog_revision = u64::MAX;
+            self.sync_catalog(&catalog, cx);
+            return;
+        }
+        if self.emoji_catalog.is_some() {
+            self.customs.clear();
+        }
+        let listening = cx.observe(&catalog, |this, catalog, cx| this.catalog_changed(&catalog, cx));
+        self._listening.push(listening);
+        self.emoji_catalog = Some(catalog.clone());
+        self.catalog_revision = u64::MAX;
+        self.catalog_loaded = false;
+        catalog.update(cx, |catalog, cx| catalog.ensure(cx));
+        self.sync_catalog(&catalog, cx);
+    }
+
+    fn catalog_changed(&mut self, catalog: &Entity<EmojiCatalog>, cx: &mut Context<Self>) {
+        if self.emoji_catalog.as_ref() != Some(catalog) {
+            return;
+        }
+        self.sync_catalog(catalog, cx);
+    }
+
+    /// Reads the shared catalog again: from the network with `refresh`, else from chatd's cache.
+    fn reload_catalog(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        self.bind_catalog(cx);
+        if let Some(catalog) = self.emoji_catalog.clone() {
+            catalog.update(cx, |catalog, cx| match refresh {
+                true => catalog.refresh(cx),
+                false => catalog.reload(cx),
+            });
+        }
+        cx.notify();
+    }
+
+    /// Copies the shared catalog into what this picker draws; a changed list is searched and
+    /// sectioned again, a picture that landed needs only its path and a redraw.
+    fn sync_catalog(&mut self, catalog: &Entity<EmojiCatalog>, cx: &mut Context<Self>) {
+        let (structural, next, loading, loaded, revision) = {
+            let catalog = catalog.read(cx);
+            let structural = catalog.revision() != self.catalog_revision || catalog.has_loaded() != self.catalog_loaded;
+            let next = if structural {
+                let mut next = catalog.customs().to_vec();
+                if self.setup.rules.as_ref().is_some_and(|rules| rules.custom != EmojiScope::All) {
+                    next.retain(|custom| !custom.id.is_empty());
+                }
+                next
+            } else {
+                Vec::new()
+            };
+            (structural, next, catalog.loading(), catalog.has_loaded(), catalog.revision())
+        };
+        let mut requery = false;
+        if structural {
+            self.catalog_revision = revision;
+            self.catalog_loaded = loaded;
+            if !next.is_empty() || loaded {
+                let same = self.customs.len() == next.len()
+                    && self.customs.iter().zip(&next).all(|(held, now)| {
+                        held.name == now.name
+                            && held.id == now.id
+                            && held.pack == now.pack
+                            && held.animated == now.animated
+                            && held.file.as_ref().map(|file| file.id.as_str()) == now.file.as_ref().map(|file| file.id.as_str())
+                    });
+                self.customs = next;
+                requery = !same;
+            }
+        } else {
+            let catalog = catalog.read(cx);
+            let only_shown = self.setup.rules.as_ref().is_some_and(|rules| rules.custom != EmojiScope::All);
+            let mut paths = catalog.customs().iter().filter(|now| !only_shown || !now.id.is_empty()).peekable();
+            for held in &mut self.customs {
+                while let Some(now) = paths.peek() {
+                    let same_file = held.file.as_ref().map(|file| file.id.as_str()) == now.file.as_ref().map(|file| file.id.as_str());
+                    if held.name == now.name && held.id == now.id && same_file {
+                        if let (Some(held_file), Some(now_file)) = (held.file.as_mut(), now.file.as_ref()) {
+                            if now_file.path.is_some() && held_file.path != now_file.path {
+                                held_file.path = now_file.path.clone();
+                            }
+                        }
+                        paths.next();
+                        break;
+                    }
+                    paths.next();
+                }
+            }
+        }
+        if self.custom_refreshing && !loading {
+            self.custom_refreshing = false;
+            cx.emit(PickerEvent::Refreshed);
+        }
+        if self.tab == Tab::Emoji && requery {
+            self.requery(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn tones(&self) -> bool {
@@ -385,6 +497,9 @@ impl Picker {
             height: HEIGHT,
             width: WIDTH,
             customs,
+            emoji_catalog: None,
+            catalog_revision: 0,
+            catalog_loaded: false,
             recent: emoji::recent(),
             rows: Vec::new(),
             sections: Vec::new(),
@@ -393,7 +508,6 @@ impl Picker {
             choosing_tone: false,
             hovered: None,
             selected: None,
-            custom_asked: false,
             custom_refreshing: false,
             gifs: Catalog::new(),
             stickers: Catalog::new(),
@@ -481,12 +595,9 @@ impl Picker {
             input.set_text("", cx);
         });
         match tab {
-            Tab::Emoji if self.setup.custom && !self.custom_asked => {
-                self.custom_asked = true;
-                self.ask(Tab::Emoji, String::new(), None, false, cx);
-            }
-            Tab::Gifs if self.gifs.query.is_empty() && self.gifs.items.is_empty() && !self.gifs.asking => self.ask(Tab::Gifs, String::new(), None, false, cx),
-            Tab::Stickers if self.stickers.items.is_empty() && !self.stickers.asking => self.ask(Tab::Stickers, String::new(), None, false, cx),
+            Tab::Emoji if self.setup.custom => self.bind_catalog(cx),
+            Tab::Gifs if self.gifs.query.is_empty() && self.gifs.items.is_empty() && !self.gifs.asking => self.ask(Tab::Gifs, String::new(), None, cx),
+            Tab::Stickers if self.stickers.items.is_empty() && !self.stickers.asking => self.ask(Tab::Stickers, String::new(), None, cx),
             _ => {}
         }
         self.requery(cx);
@@ -523,7 +634,7 @@ impl Picker {
                 let wanted = gif_query(&query);
                 if self.gifs.change_query(wanted) {
                     if wanted.is_empty() {
-                        self.ask(Tab::Gifs, String::new(), None, false, cx);
+                        self.ask(Tab::Gifs, String::new(), None, cx);
                     } else {
                         let wanted = wanted.to_owned();
                         let revision = self.gifs.revision;
@@ -531,7 +642,7 @@ impl Picker {
                             cx.background_executor().timer(QUIET).await;
                             let _ = this.update(cx, |this, cx| {
                                 if this.gifs.revision == revision {
-                                    this.ask(Tab::Gifs, wanted, None, false, cx);
+                                    this.ask(Tab::Gifs, wanted, None, cx);
                                 }
                             });
                         }));
@@ -562,31 +673,23 @@ impl Picker {
         }
     }
 
-/// Refresh only asks the adapter to refetch on the first page; later pages paginate that snapshot.
-fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
-    refresh && cursor.is_none()
-}
-
-/// One `Catalog` request. A GIF answer for a query no longer typed is dropped. `refresh`
-    /// asks the network again on the first page (`cursor.is_none()`); later pages paginate the
-    /// refreshed snapshot without re-invalidating the adapter's source cache.
-    fn ask(&mut self, tab: Tab, query: String, cursor: Option<String>, refresh: bool, cx: &mut Context<Self>) {
+    /// One GIF or sticker `Catalog` request. An answer for a query no longer typed is dropped.
+    fn ask(&mut self, tab: Tab, query: String, cursor: Option<String>, cx: &mut Context<Self>) {
         let Some(account) = self.setup.account.clone() else {
             return;
         };
-        let space = if tab == Tab::Emoji { self.setup.space.clone() } else { None };
         let request = Request::Catalog {
             account,
             kind: tab.kind(),
-            space,
+            space: None,
             query: query.clone(),
             cursor: cursor.clone(),
-            refresh: Self::catalog_request_refresh(refresh, cursor.as_deref()),
+            refresh: false,
         };
-        let revision = if tab == Tab::Emoji { 0 } else { self.catalog(tab).begin() };
+        let revision = self.catalog(tab).begin();
         let this = cx.weak_entity();
         ask_later(cx, request, move |answer, cx| {
-            let _ = this.update(cx, |this, cx| this.answered(tab, revision, cursor.is_some(), refresh, answer, cx));
+            let _ = this.update(cx, |this, cx| this.answered(tab, revision, cursor.is_some(), answer, cx));
         });
     }
 
@@ -597,37 +700,7 @@ fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
         }
     }
 
-    fn answered(&mut self, tab: Tab, revision: u64, more: bool, refresh: bool, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
-        if tab == Tab::Emoji {
-            if let Ok(Response::Catalog { items, cursor }) = answer {
-                let page = items.into_iter().map(|item| {
-                    // A Unicode favourite has no file. Wrapping it as `:glyph:` would draw a blank tile.
-                    let glyph = item.file.is_none() && !item.name.starts_with(':') && !item.id.starts_with("emoji:");
-                    Custom {
-                        name: if glyph || item.name.starts_with(':') { item.name } else { format!(":{}:", item.name) },
-                        id: if glyph { String::new() } else { item.id },
-                        file: item.file,
-                        pack: item.pack,
-                        animated: item.animated,
-                    }
-                });
-                emoji_page(&mut self.customs, page.collect(), more);
-                // The virtual list requests just the pictures it needs as rows become visible.
-                if self.tab == Tab::Emoji {
-                    self.requery(cx);
-                }
-                if let Some(cursor) = cursor {
-                    self.ask(Tab::Emoji, String::new(), Some(cursor), refresh, cx);
-                } else if refresh {
-                    // The refetch landed whole: lists a host kept from the old catalog are stale.
-                    self.custom_refreshing = false;
-                    cx.emit(PickerEvent::Refreshed);
-                }
-            } else if refresh {
-                self.custom_refreshing = false;
-            }
-            return;
-        }
+    fn answered(&mut self, tab: Tab, revision: u64, more: bool, answer: std::io::Result<Response>, cx: &mut Context<Self>) {
         let discord_stickers = tab == Tab::Stickers && self.setup.network == Some(Network::Discord);
         let discord_gifs = tab == Tab::Gifs && self.setup.network == Some(Network::Discord);
         let account = self.setup.account.clone();
@@ -680,16 +753,16 @@ fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
         }
     }
 
-    /// A file the picker asked for landed.
+    /// A file the picker asked for landed, failed or was dropped from the queue. The shared
+    /// catalog looks after custom emoji; this keeps the GIF and sticker cells in step.
     pub fn media_landed(&mut self, file: &MediaFile, cx: &mut Context<Self>) {
-        if file.path.is_some() {
-            // A later query may list the same id without its local path.
-            self.fetched.remove(&file.id);
-        }
+        self.fetched.remove(&file.id);
         let mut hit = false;
         let mut set = |held: &mut Option<MediaFile>| {
             if let Some(held) = held.as_mut().filter(|held| held.id == file.id) {
-                held.path = file.path.clone();
+                if file.path.is_some() {
+                    held.path = file.path.clone();
+                }
                 hit = true;
             }
         };
@@ -957,7 +1030,7 @@ fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
             ask_later(cx, request, move |answer, cx| {
                 if matches!(answer, Ok(Response::Ok)) {
                     let _ = this.update(cx, |this, cx| {
-                        this.ask(Tab::Gifs, this.gifs.query.clone(), None, false, cx);
+                        this.ask(Tab::Gifs, this.gifs.query.clone(), None, cx);
                     });
                 }
             });
@@ -1018,7 +1091,7 @@ fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
         ask_later(cx, request, move |answer, cx| {
             if matches!(answer, Ok(Response::Ok)) {
                 let _ = this.update(cx, |this, cx| {
-                    this.ask(Tab::Stickers, String::new(), None, false, cx);
+                    this.ask(Tab::Stickers, String::new(), None, cx);
                 });
             }
         });
@@ -1056,12 +1129,9 @@ fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
         ask_later(cx, request, move |answer, cx| {
             if matches!(answer, Ok(Response::Ok)) {
                 let _ = this.update(cx, |this, cx| match refresh {
-                    Tab::Emoji => {
-                        this.custom_asked = true;
-                        this.ask(Tab::Emoji, String::new(), None, false, cx);
-                    }
-                    Tab::Stickers => this.ask(Tab::Stickers, String::new(), None, false, cx),
-                    Tab::Gifs => this.ask(Tab::Gifs, this.gifs.query.clone(), None, false, cx),
+                    Tab::Emoji => this.reload_catalog(false, cx),
+                    Tab::Stickers => this.ask(Tab::Stickers, String::new(), None, cx),
+                    Tab::Gifs => this.ask(Tab::Gifs, this.gifs.query.clone(), None, cx),
                 });
             }
         });
@@ -1316,7 +1386,7 @@ fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
                     let tab = this.tab;
                     let catalog = this.catalog(tab);
                     let (query, cursor) = (catalog.query.clone(), catalog.cursor.clone());
-                    this.ask(tab, query, cursor, false, cx);
+                    this.ask(tab, query, cursor, cx);
                     cx.notify();
                 }));
             return footer.child(div().flex_1().min_w_0().truncate().child(words)).child(retry).into_any_element();
@@ -1432,8 +1502,8 @@ fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
                         .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.custom_refreshing {
+                                this.reload_catalog(true, cx);
                                 this.custom_refreshing = true;
-                                this.ask(Tab::Emoji, String::new(), None, true, cx);
                                 cx.notify();
                             }
                         }))
@@ -1599,6 +1669,7 @@ fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
                                 .aria_selected(selected)
                                 .size(px(grid.cell))
                                 .flex_none()
+                                .overflow_hidden()
                                 .rounded(px(theme::R_CONTROL))
                                 .flex()
                                 .items_center()
@@ -1628,7 +1699,11 @@ fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
             };
             out.push(element);
         }
-        self.fetch(want, edge, cx);
+        if !want.is_empty() {
+            if let Some(catalog) = self.emoji_catalog.clone() {
+                catalog.update(cx, |catalog, cx| catalog.want(want, edge, cx));
+            }
+        }
         out
     }
 
@@ -1643,7 +1718,7 @@ fn catalog_request_refresh(refresh: bool, cursor: Option<&str>) -> bool {
             let catalog = self.catalog(tab);
             if let Some(cursor) = catalog.next_page() {
                 let query = catalog.query.clone();
-                self.ask(tab, query, Some(cursor), false, cx);
+                self.ask(tab, query, Some(cursor), cx);
             }
         }
         let Some(line) = self.lines.get(ix).cloned() else {
@@ -2232,26 +2307,6 @@ mod tests {
         catalog.begin();
         assert!(catalog.failed.is_none());
         assert_eq!(catalog.items.len(), 1);
-    }
-
-    #[test]
-    fn emoji_pages_append_past_duplicates_and_the_first_page_replaces() {
-        let custom = |name: &str| Custom { name: name.into(), id: name.into(), file: None, pack: String::new(), animated: false };
-        let mut customs = vec![custom(":a:")];
-        emoji_page(&mut customs, vec![custom(":a:"), custom(":b:")], true);
-        assert_eq!(customs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), [":a:", ":b:"]);
-        emoji_page(&mut customs, vec![custom(":c:")], true);
-        assert_eq!(customs.len(), 3);
-        emoji_page(&mut customs, vec![custom(":only:")], false);
-        assert_eq!((customs.len(), customs[0].name.as_str()), (1, ":only:"));
-    }
-
-    #[test]
-    fn catalog_refresh_only_invalidates_the_first_page() {
-        assert!(Picker::catalog_request_refresh(true, None));
-        assert!(!Picker::catalog_request_refresh(true, Some("200")));
-        assert!(!Picker::catalog_request_refresh(false, None));
-        assert!(!Picker::catalog_request_refresh(false, Some("200")));
     }
 
     #[test]

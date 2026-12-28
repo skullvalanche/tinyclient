@@ -2,6 +2,7 @@
 //! events, and Discord's GIF search. An empty GIF query is favourites, trending categories, then
 //! one page of trending; a search is hits, then suggested terms. The shell debounces typing.
 
+use super::super::slack::emoji::standard;
 use super::super::{CatalogPage, Refusal};
 use super::model::{self, GuildEmoji, GuildSticker};
 use super::{refusal, Discord, Pickable};
@@ -750,6 +751,21 @@ fn emoji_token(raw: &str) -> EmojiToken {
     EmojiToken::Unicode(text.to_owned())
 }
 
+/// Discord's frecency and favourite lists name a standard emoji by its gemoji name (`grin`,
+/// `skull_and_crossbones`) or hold its glyph. A name the picker knows becomes its glyph; a bare
+/// word that is not one is dropped instead of being drawn as text across its cell.
+fn standard_emoji(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(glyph) = standard(text) {
+        return Some(glyph);
+    }
+    // A glyph is never plain ASCII; anything else was an unknown name.
+    (!text.is_ascii()).then(|| text.to_owned())
+}
+
 fn emoji_allowed(info: &super::GuildInfo, emoji: &Pickable, everywhere: bool, space: Option<&str>, guild: &str) -> bool {
     if !everywhere && Some(guild) != space {
         return false;
@@ -780,10 +796,8 @@ fn offer_emoji(
     space: Option<&str>,
 ) -> Option<(CatalogItem, Option<(MediaFile, String)>)> {
     match emoji_token(raw) {
-        EmojiToken::Unicode(glyph) => {
-            if glyph.is_empty() {
-                return None;
-            }
+        EmojiToken::Unicode(raw) => {
+            let glyph = standard_emoji(&raw)?;
             Some((
                 CatalogItem { id: glyph.clone(), name: glyph, file: None, pack: pack.to_owned(), animated: false, set: String::new(), locked: false },
                 None,
@@ -951,6 +965,16 @@ mod tests {
         assert!(matches!(emoji_token("emoji:5101"), EmojiToken::Custom { id, animated: false, .. } if id == "5101"));
         assert!(matches!(emoji_token("a:party:5103"), EmojiToken::Custom { animated: true, id, .. } if id == "5103"));
         assert!(matches!(emoji_token("😀"), EmojiToken::Unicode(glyph) if glyph == "😀"));
+    }
+
+    #[test]
+    fn standard_emoji_names_from_frecency_become_glyphs_and_unknown_words_are_skipped() {
+        assert_eq!(standard_emoji("grin").as_deref(), Some("😁"));
+        assert_eq!(standard_emoji("heart").as_deref(), Some("❤️"));
+        assert_eq!(standard_emoji("😀").as_deref(), Some("😀"));
+        assert_eq!(standard_emoji("1️⃣").as_deref(), Some("1️⃣"));
+        assert_eq!(standard_emoji("not_an_emoji_name"), None);
+        assert_eq!(standard_emoji("  "), None);
     }
 
     #[test]

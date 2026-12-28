@@ -49,6 +49,13 @@ impl List {
         List { trigger, cells, selected: 0 }
     }
 
+    /// Searches the same query again as the account's custom emoji land, keeping the chosen row
+    /// when it still exists.
+    pub fn refresh(&mut self, recent: &[String], customs: &[Custom]) {
+        self.cells = emoji::search(&self.trigger.query, recent, customs, ROWS);
+        self.selected = self.selected.min(self.cells.len().saturating_sub(1));
+    }
+
     pub fn step(&mut self, down: bool) {
         let count = self.cells.len();
         if count > 0 {
@@ -148,5 +155,18 @@ mod tests {
         assert_eq!(list.selected, list.cells.len() - 1);
         list.step(true);
         assert_eq!(list.selected, 0);
+    }
+
+    #[test]
+    fn a_refreshed_list_keeps_the_chosen_row_and_clamps_it_when_results_shrink() {
+        let before = [Custom { name: ":tada_marten:".into(), id: "1".into(), file: None, pack: "Moss".into(), animated: false }];
+        let mut list = List::new(Trigger { start: 0, query: "tada".into() }, &[], &before);
+        list.selected = list.cells.len() - 1;
+        list.refresh(&[], &before);
+        assert_eq!(list.selected, list.cells.len() - 1);
+        let after = [Custom { name: ":tada_alone:".into(), id: "2".into(), file: None, pack: "Moss".into(), animated: false }];
+        list.refresh(&[], &after);
+        assert!(list.selected < list.cells.len());
+        assert!(list.cells.iter().any(|cell| emoji::text_of(cell, 0, &after) == ":tada_alone:"));
     }
 }
